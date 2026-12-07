@@ -55,6 +55,41 @@ def test_manifest_item():
         check("不写不存在的产物", all("srt" not in a for a in item2["artifacts"]))
 
 
+def test_output_naming():
+    print("[N] 成稿命名：主题口径与历史口径")
+    import av_to_transcript_and_minutes as pipe
+    from minutes_sidecar import find_minutes
+    media = Path("D:/rec/录音机-20261207-0911.m4a")
+    # 业务规则：给了主题就出「原文-<主题>-<日期>」，日期取录音名里的 8 位录制日
+    check("主题原文名", pipe.output_stem(media, True, "白胚检测") == "原文-白胚检测-20261207",
+          pipe.output_stem(media, True, "白胚检测"))
+    check("主题名不含「会议」", "会议" not in pipe.output_stem(media, True, "白胚检测"))
+    # 主题自带横线时不能被截断：日期只掐最后一段
+    check("主题含横线完整保留",
+          pipe.output_stem(media, True, "白胚-检测-闭环") == "原文-白胚-检测-闭环-20261207",
+          pipe.output_stem(media, True, "白胚-检测-闭环"))
+    # 未给主题：保持历史命名，既有调用方与缓存目录结构不被打断
+    check("无主题回落历史名",
+          pipe.output_stem(media, True) == "会议原文-录音机-20261207-0911")
+    check("无主题转写名", pipe.output_stem(media, False) == "转写文稿-录音机-20261207-0911")
+    # 主题为空/全空白等同于未给，避免产出「原文--20261207」这种残缺名
+    check("空主题回落", pipe.output_stem(media, True, "  ") == "会议原文-录音机-20261207-0911")
+    # 路径分隔符必须清掉：它直接拼进文件名，一个斜杠就会把产物写到别的目录
+    check("非法字符清洗", "/" not in pipe.output_stem(media, True, "a/b:c*d"))
+
+    # 纪要发现：主题口径与历史口径都要认，且不能靠「去掉首个 - 前缀」反推
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / "纪要-白胚检测-20261207.docx").write_bytes(b"PK")
+        got = find_minutes(d, None, "原文-白胚检测-20261207")
+        check("主题口径找到纪要", got is not None and got.name == "纪要-白胚检测-20261207.docx", got)
+        # 主题自带横线仍要命中
+        (d / "纪要-白胚-检测-20261207.docx").write_bytes(b"PK")
+        got2 = find_minutes(d, None, "原文-白胚-检测-20261207")
+        check("含横线主题找到纪要",
+              got2 is not None and got2.name == "纪要-白胚-检测-20261207.docx", got2)
+
+
 def test_mcp_params():
     print("[2] MCP：参数白名单与命令拼装")
     import mcp_server as m
@@ -1110,6 +1145,7 @@ def main():
     test_worker_timeout()
     test_qwen_oom_safe()
     test_mcp_jobs_prune()
+    test_output_naming()
     print(f"\n合计 {passed + failed}，PASS {passed}，FAIL {failed}")
     return 0 if failed == 0 else 1
 

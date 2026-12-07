@@ -169,7 +169,9 @@ def test_pipeline_helpers():
     check("单人素材不出概览", av.speaker_summary(single) == "")
 
     md = av.meeting_md(payload, "demo")
-    check("概览在原文正文之前", md.index("发言概览") < md.index("[00:00]"), md[:120])
+    # 业务规则：原文只放发言本体，统计块不进成稿（2026-12-07 用户裁决）
+    check("原文不含发言概览", "发言概览" not in md and "占比" not in md, md[:120])
+    check("原文首行是发言本体", md.split("\n\n")[1].startswith("[00:00] 张三："), md[:160])
     check("原文保留时间戳与说话人", "[01:00] 李四：第二段" in md, md[-200:])
 
     with tempfile.TemporaryDirectory() as td:
