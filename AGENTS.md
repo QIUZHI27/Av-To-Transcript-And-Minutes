@@ -2,6 +2,73 @@
 
 通用规则见全局 `~/.zcode/AGENTS.md`。
 
+<!-- SHARED-RULES:BEGIN -->
+**本节是两仓共用的规则，逐字一致。权威源在 meeting-notes-expert 仓；改规则只改这里，
+再到 av-to-transcript-and-minutes 跑 `python scripts/check_shared_rules.py --fix` 同步过去。**
+
+### 分支与 PR（不直接推 main）
+
+1. 从最新 `main` 建分支：`feat/` `fix/` `refactor/` + 简短描述。
+2. 本地提交，跑门禁（见下），全绿才可推。
+3. 推分支 → `gh pr create --base main`。
+4. 等 CI 或本地等价检查全绿后再合。
+
+`gh pr merge --delete-branch` 在本账号下不生效（已踩三次），合并后须手工
+`git push origin --delete <分支>`，并用 `git ls-remote --heads origin` 核对远端分支确实消失。
+
+### 提交前门禁
+
+**判据统一，命令按仓不同**：改动类型决定跑哪一组，全部 exit 0 才算可提。
+
+| 改了什么 | 必须跑 |
+| --- | --- |
+| 任何 Python 文件 | `python -m py_compile <改动的文件>` |
+| 纪要技能（在 meeting-notes-expert 仓跑） | `python tests/test_all.py` + `python scripts/validate_minutes.py --selftest` |
+| 管线或 tools/（在 av-to-transcript-and-minutes 仓跑） | `python tests/test_tools_units.py` + 相关脚本的 `--selftest` |
+| 识别参数或转写逻辑 | 另跑 `python tests/test_quality_baseline.py`，对照 DER ≤ 0.25 / CER ≤ 0.30 |
+| 出稿版式判据（references/formatting.md 的 profile 或出稿链） | 另在 `article-format` 技能目录跑 `python scripts/run_profile_regression.py` |
+
+**不许把「部分通过」说成通过**：某项因环境缺依赖失败（如本机无 demucs、无 GPU），
+要在交付说明里写明是哪一项、为什么、以及改动前后是否同样失败，不能略过不提。
+
+### 版本与变更记录
+
+**有版本号就有一致性约束**，按各仓的载体执行：
+
+| 仓 | 版本载体 | 变更记录 |
+| --- | --- | --- |
+| meeting-notes-expert | `SKILL.md` front-matter `version` | `CHANGELOG.md` 首条版本号必须与其一致 |
+| av-to-transcript-and-minutes | `pyproject.toml` 的 `version` | `memory/agent-log.md`（本机，不入库） |
+
+改口径、加章节、改出稿链、改缓存键这类**会改变产物的改动**必须升版本并写变更记录，
+记录含三样：动因（为什么改）、改动（改了什么）、验证（跑了什么、结果如何）。
+纯注释、纯文档措辞、纯测试补充不升版本。
+
+### 技能副本同步（仅当改的是纪要技能）
+
+权威源是**独立仓库** `meeting-notes-expert`，实际生效的是 `~/.zcode/skills/meeting-notes-expert`。
+只改用户级副本会导致下次重装丢失改动；只改本仓而不同步，本机行为不变。
+
+下列命令都在 **av-to-transcript-and-minutes** 仓里跑（它持有这两个检查脚本）：
+
+```bash
+python scripts/check_skill_sync.py            # 技能独立仓库 ↔ 用户级安装，不一致 exit 1
+python scripts/check_skill_sync.py --fix      # 用独立仓库版覆盖用户级
+python scripts/check_shared_rules.py          # 两仓 AGENTS.md 共享段逐字比对
+python scripts/check_shared_rules.py --fix    # 用技能仓版覆盖管线仓共享段
+```
+
+两个脚本的跨仓比对在 CI 里会自动 SKIP（只签出单仓），所以**本地门禁必须跑**。
+
+**版本反超保护**：用户级版本比独立仓库新时 `--fix` 会被拒绝，不会被降级覆盖。
+历史上出过用户级长期停在 v1.8.1 未被发现的事故，所以这一项要机检，不靠记忆。
+
+### 禁止入库
+
+真实会议原文、纪要成品、录音、`hotwords.txt` / `replace_dict.txt` 类业务词表、
+含本机盘符路径的接续记录，一律不入库。样例用脱敏构造的 fixture。
+<!-- SHARED-RULES:END -->
+
 ## 核心资产
 
 | 资产 | 位置 | 说明 |
@@ -17,11 +84,11 @@
 
 1. 改代码前先看 `git status`：本机存在未提交的业务改进，勿盲目 reset。
 2. 本地运行：`python av_to_transcript_and_minutes.py --help`；系统依赖 FFmpeg 需在 PATH。
-3. 真实词表（`hotwords.txt` / `replace_dict.txt`）含业务信息，永不入库，用 `*.example.txt` 模板。
+3. 真实词表（`hotwords.txt` / `replace_dict.txt`）含业务信息，永不入库，用 `*.example.txt` 模板（禁入库口径见「共享规则」）。
 4. 改动影响识别参数后，跑 `python tests/test_quality_baseline.py` 对照门槛（DER ≤ 0.25、CER ≤ 0.30）。
-5. 提交前跑 CI 等价检查：`python -m py_compile` 全脚本，再依次跑 `skills/funasr-transcribe/scripts/` 下各 `test_*.py` 与 `tests/test_tools_units.py`。
+5. 提交前门禁按「共享规则」里的表执行；本仓相关的那两行是 `py_compile` + `tests/test_tools_units.py` + 各脚本 `--selftest`。
 6. 依赖用 uv 管理：`uv sync` 按 `uv.lock` 安装（torch 走 cu130 索引）；改依赖改 `pyproject.toml` 后重跑 `uv lock`，不要手改 `uv.lock`。判断装对没有看版本后缀有没有 `+cu130`，只看版本号会漏掉 CPU 版。
-7. **纪要技能是独立项目**（`github.com/ADC1920/meeting-notes-expert`），本仓不再携带副本。改动该技能请到独立仓库进行；本仓只保留 `scripts/check_skill_sync.py`，用于比对「独立仓库 / 用户级安装」两处是否一致（`--fix` 把独立仓库版覆盖到用户级）。历史上出过用户级长期停在 v1.8.1 未被发现的事故。
+7. **纪要技能是独立项目**（`github.com/ADC1920/meeting-notes-expert`），本仓不携带副本。改动该技能请到独立仓库进行；同步与一致性机检见「共享规则」。
 8. 项目代码**不硬依赖技能路径**：`tools/minutes_quality.py` 与 `tools/meeting_index.py` 按「`MEETING_SKILL_DIR` → `~/.zcode/skills` → `~/.agents/skills` → `~/.claude/skills` → 本仓副本」定位，技能未安装时降级而非崩溃。改这类定位逻辑时保持同样顺序，别把仓库副本放回首位。
 
 ## 工具层（tools/）
@@ -31,7 +98,7 @@
 | `speaker_timeline.py` | `python tools/speaker_timeline.py <json\\|docx> -o 时间轴.html` | 说话人泳道图；输出是 HTML 片段，喂给支持内联渲染的宿主 |
 | `meeting_index.py` | `python tools/meeting_index.py add <目录>` / `search <词>` | 跨会议检索；中文走 trigram，两字词退 LIKE |
 | `mcp_server.py` | `python tools/mcp_server.py` | MCP 工具服务（stdio），需 `uv sync --extra mcp` |
-| `validate_minutes.py` | 加 `--export <json>` | 纪要导出结构化 JSON（待办表、决策列表） |
+| `validate_minutes.py` | 加 `--export <json>` | 纪要导出结构化 JSON（行动项表、决策列表）；会议类新稿无行动项表 |
 | `minutes_quality.py` | `python tools/minutes_quality.py <纪要> --source <原文>` | 纪要导出 + 校验的统一入口；出稿时同目录有纪要会自动触发 |
 | `minutes_eval.py` | `python tools/minutes_eval.py <纪要> --source <原文> [--gate]` | 质量评测门禁（编造数字/溯源率/节齐全度）；语义类指标只列不判 |
 
@@ -71,12 +138,14 @@
 | 会议结论 | 最终定了哪几件事 + 前提，两到三句 | 复述决策正文 |
 | 关键决策 | 定了什么，肯定句式，一条一事 | 展开依据、背景、状态、备选方案 |
 | 会议内容 | 为什么这么定、口径与数字怎么来的、示例 | 复述已写进决策的结论 |
-| 待定与开放问题 | 真未决的、卡在哪 | 重复待办里已有的任务 |
+| 待定与开放问题 | 真未决的、卡在哪 | 重复会议内容里已写的分工 |
 | 风险与顾虑 | 真风险与顾虑 | 把已定的兜底安排写成风险 |
 
-**判据**：拆开决策节与内容节，同一句话不应在两处出现。任务索引（待办写「设计 20% 扣减名目」、待定写「名目尚未形成」）不算重复，因为各管一件事。
+**判据**：拆开决策节与内容节，同一句话不应在两处出现。任务与状态各管一件事（内容里写「由某某设计 20% 扣减名目」、待定写「名目尚未形成」）不算重复。
 
-**成稿目标**：正文（不含基本信息与待办表）约 2000 字量级；页数控制在 4 页内。超过说明有重复没剔净，先回去查跨节重复，不要靠删信息压长度。
+**成稿目标**：正文（不含基本信息）约 2000 字量级；页数控制在 4 页内。超过说明有重复没剔净，先回去查跨节重复，不要靠删信息压长度。
+
+**会议类骨架无待办节**（2026-12-07 用户裁决，技能 v1.24.0）：会上定的「谁／做什么／何时」写进「会议内容」的叙述句，不再另立任务表。历史稿与复盘／分层／通用骨架不受影响。
 
 **机检**：`tools/check_minutes_dup.py`（管线收尾已自动调用，日志出 `[纪要去重]`）。判据是句子级 trigram containment——「决策句被内容句包含」接近 1.0 才报，换了主谓的同义改写约 0.4 不报。删哪一处仍由人判：保留更靠前的一节。
 
@@ -89,7 +158,7 @@
 ## 本机专属目录（已 gitignore）
 
 - `archive/` 旧版本归档，`samples/` 纪要样例，`out/` video2code 产物，`.v2c/` 插件工作区，`.tmp/` 中间产物。
-- `memory/agent-log.md` 与含本机盘符路径的接续记录只留本机，不入库。
+- `memory/agent-log.md` 与含本机盘符路径的接续记录只留本机，不入库（禁入库口径见「共享规则」）。
 - 用户主目录下另有两处本机数据，在项目外故 gitignore 不覆盖，也都不入库：
   - `~/.av2m/meetings.db` 跨会议检索索引（`tools/meeting_index.py`，可用 `AV2M_INDEX` 覆盖）
   - `~/.av2m/jobs/` MCP 任务状态（`tools/mcp_server.py`，可用 `AV2M_JOBS` 覆盖）

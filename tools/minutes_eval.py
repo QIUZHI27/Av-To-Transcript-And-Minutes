@@ -12,16 +12,17 @@
   忠实度类
     fact_coverage       纪要里的数字有多少能在原文找到          越高越可信
     invented_numbers    原文里找不到的数字个数                  应为 0
-    owner_groundedness  待办责任人能在原文找到的比例            应为 1.0
+    owner_groundedness  行动项责任人能在原文找到的比例            应为 1.0
 
   覆盖度类
     decision_density    原文每千字对应几条决策                  过低=漏判定
-    action_density      原文每千字对应几条待办                  过低=漏提取
+    action_density      原文每千字对应几条行动项                过低=漏提取
+                        （会议类新稿无行动项表，该项恒为 0，不视为漏提取）
     section_presence    必填节齐全度                            应为 1.0
 
   结构类
-    owner_filled        待办表责任人非「待定」的比例             仅供参考，不设门槛
-    due_filled          待办表完成时间非「待定」的比例           仅供参考，不设门槛
+    owner_filled        行动项表责任人非「待定」的比例            仅供参考，不设门槛
+    due_filled          行动项表完成时间非「待定」的比例          仅供参考，不设门槛
 
 刻意不做的：语义忠实度（「这句话有没有曲解原意」）、语用错误分类
 （过度自信转述 / 无依据量化 / 说话人张冠李戴，见 MeetingProbe 的失败 taxonomy）。
@@ -62,13 +63,13 @@ GATES = {
     "source_coverage_min": 0.8,
 }
 
-# 骨架识别用：出现其中任一节就按会议纪要口径评。含「关键决策」与「待办事项」，
-# 因为它们虽然已改为条件节（无内容就整节删除），但出现时仍能可靠说明这是会议稿。
+# 骨架识别用：出现其中任一节就按会议纪要口径评。含「待办事项」是为了认历史稿——
+# 2026-12-07 起新稿不再出该节，但历史归档件带它时仍是会议稿，不能误判成通用总结。
 MEETING_SECTIONS = ("会议结论", "关键决策", "待办事项", "会议内容")
 # 必填节：与技能 v1.18 起的 sections.json 一致——meeting.required 只有这两项。
-# 「关键决策」「待办事项」都是条件节：无决议删决策节、无待办删待办节都是合法形态。
-# 旧口径把四项全当必填，导致按新规则删掉决策节的合格稿被判 section_presence=0.75 FAIL
-# （实测：一份无决议的五方磋商纪要因此被误判）。
+# 「关键决策」是条件节：无决议删决策节合法；「待办事项」2026-12-07 起为 legacy，
+# 新稿整节不出现，历史稿带它照常校验。旧口径把四项全当必填，导致按新规则删掉
+# 决策节的合格稿被判 section_presence=0.75 FAIL（实测：一份无决议的五方磋商纪要）。
 MEETING_REQUIRED = ("会议结论", "会议内容")
 # 通用总结（访谈/播客/讲座）的必填节，见 SKILL.md「通用骨架」。
 GENERIC_REQUIRED = ("核心结论", "关键要点", "内容详情")
@@ -185,7 +186,8 @@ def _body_without_list_numbers(data: dict) -> str:
     for key, text in sections.items():
         if key == "待办事项":
             # 待办表整节跳过：它的数字全在表格的序号列里，任务本体已在 action_items 中
-            # 单独参与责任人溯源；数字层面的核对交由待办正文里的数字各自判断
+            # 单独参与责任人溯源；数字层面的核对交由待办正文里的数字各自判断。
+            # 仅历史稿会有这一节；会议类新稿无表，循环自然不吃到它。
             continue
         # 去掉行首列表序号（"1. " / "1）"）与表格前的序号列
         cleaned = re.sub(r"(?m)^\s*\d+[.、)]\s+", "", text)
@@ -324,16 +326,21 @@ def render_report(rep: dict) -> str:
         f"必填节齐全度                {m['section_presence']:<9}"
         f"≥{g['section_presence_min']:<10}"
         f"{'PASS' if rep['checks']['section_presence'] else 'FAIL'}",
-        f"待办出处覆盖率              {m['source_coverage']:<9}"
+        f"行动项出处覆盖率            {m['source_coverage']:<9}"
         f"≥{g['source_coverage_min']:<10}"
         f"{'PASS' if rep['checks']['source_coverage'] else 'FAIL'}",
         "-" * 60,
         f"参考项（不设门槛）：决策 {m['n_decisions']} 条（密度 {m['decision_density']}/千字）、"
-        f"待办 {m['n_action_items']} 条（密度 {m['action_density']}/千字）",
+        f"行动项 {m['n_action_items']} 条（密度 {m['action_density']}/千字）",
         f"                责任人填写率 {m['owner_filled']:.0%}、"
         f"完成时间填写率 {m['due_filled']:.0%}、"
         f"状态填写率 {m['status_filled']:.0%}",
     ]
+    if m["n_action_items"] == 0:
+        # 会议类新稿本来就没有行动项表（2026-12-07 起分工写进会议内容），
+        # 0 条不是漏提取，报告里点明，免得读者照旧口径判成缺陷。
+        rows.append("说明：本稿无行动项表（会议类新稿已取消待办节），"
+                    "行动项相关指标按无表形态计，不代表漏提取。")
     if m["invented_number_list"]:
         rows.append(f"编造数字明细：{'、'.join(m['invented_number_list'])}")
     rows.append("")
@@ -452,6 +459,35 @@ def selftest() -> int:
         rep6 = evaluate(p6, src)
         ck("删条件节不扣分", rep6["metrics"]["section_presence"] == 1.0,
            str(rep6["metrics"]["section_presence"]))
+
+        # 新稿形态：会议类骨架 2026-12-07 起无待办表，分工写进会议内容。
+        # 这类稿必须能判 pass，且行动项相关指标按无表形态计（不是漏提取）。
+        new_style = """# 会议纪要：新稿
+
+## 会议基本信息
+
+会议主题：新稿
+会议时间：2026-12-07
+会议性质：工作推进
+
+## 会议结论
+
+本次确定 3000 万销售额目标。
+
+## 会议内容
+
+### 销售目标
+
+会议明确由李四在 2026-12-20 前核对毛利率口径，目标销售额 3000 万。
+"""
+        p7 = Path(td) / "new_style.md"
+        p7.write_text(new_style, encoding="utf-8")
+        rep7 = evaluate(p7, src)
+        ck("无待办表新稿判 pass", rep7["verdict"] == "pass", str(rep7["checks"]))
+        ck("无待办表新稿行动项为 0", rep7["metrics"]["n_action_items"] == 0,
+           str(rep7["metrics"]["n_action_items"]))
+        ck("无待办表新稿必填节齐全", rep7["metrics"]["section_presence"] == 1.0,
+           str(rep7["metrics"]["section_presence"]))
 
     print("SELFTEST", "PASS" if not fails else f"FAIL（{len(fails)} 项）")
     return 0 if not fails else 1

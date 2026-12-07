@@ -40,6 +40,10 @@ jobs:
         run: python benchmark_quality.py --selftest
       - name: 技能双副本同步工具自检（零依赖，不碰本机用户目录）
         run: python scripts/check_skill_sync.py --selftest
+      # 跨仓共享规则段比对在 CI 里必然 SKIP（只签出本仓），实际比对留在本地门禁；
+      # 这里跑自检，确认「插入/比对/修复/缺标记报错」这套逻辑本身没坏。
+      - name: 两仓共享规则机检自检（零依赖）
+        run: python scripts/check_shared_rules.py --selftest
 
   # 纪要技能job：装 python-docx + jsonschema，跑本仓纪要工具自检。
   # 2026-10-22 新增——此前 meeting-notes-expert 的脚本完全不在 CI 覆盖面内，

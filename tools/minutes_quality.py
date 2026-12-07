@@ -5,8 +5,9 @@
 管线只负责产出会议原文，纪要是会话内 AI 按 meeting-notes-expert 模板写的。
 因此这里不生成纪要，只做两件下游需要的事：
 
-  1. 导出：把纪要 md/docx 解析成结构化 JSON（基本信息/各节/待办表/决策列表），
-     供任务同步与跨会议检索消费；
+  1. 导出：把纪要 md/docx 解析成结构化 JSON（基本信息/各节/行动项表/决策列表），
+     供任务同步与跨会议检索消费。会议类新稿无行动项表（分工写进会议内容），
+     该字段为空数组；复盘与分层骨架仍带表。
   2. 校验：跑 meeting-notes-expert 自带的校验器，把 FAIL/WARN 转成机器可读结论。
 
 两条实现都复用技能里的 `validate_minutes.py`，不另写解析器——两套解析必然漂移。
@@ -73,7 +74,7 @@ def export(path: Path, out: Path | None = None) -> dict:
     """导出结构化纪要；默认写同目录 `<stem>.json`。
 
     返回统计与 JSON 内容，但调用方打印时只取 json/action_items/decisions 三个计数，
-    不要把 data 整体串进日志——整份待办与决策会把一行日志撑成几百字（实测）。
+    不要把 data 整体串进日志——整份行动项与决策会把一行日志撑成几百字（实测）。
     """
     mod = _load_validator()
     data = mod.export_structured(Path(path))
@@ -193,7 +194,7 @@ def main(argv=None) -> int:
         except Exception as e:
             print(f"[导出] 失败：{e}", file=sys.stderr)
             return 1
-        print(f"[导出] {data['json']}（待办 {data['action_items']} 条，"
+        print(f"[导出] {data['json']}（行动项 {data['action_items']} 条，"
               f"决策 {data['decisions']} 条）")
     if ns.check:
         res = check(path, Path(ns.source) if ns.source else None, ns.strict)
