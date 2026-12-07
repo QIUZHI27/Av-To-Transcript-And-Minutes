@@ -866,13 +866,15 @@ def emit_error(json_out: bool, code: int, message: str) -> None:
         print(message, file=sys.stderr)
 
 
-def manifest_item(media: Path, out_dir: Path, status: str, detail, seconds: float) -> dict:
+def manifest_item(media: Path, out_dir: Path, status: str, detail, seconds: float,
+                  topic: str = None) -> dict:
     """一条素材的处理记录。产物按实际存在列出，不按预期列出——
     清单的价值在于「这份成稿确实在磁盘上」，写预期产物就等于失去核对能力。
-    `--flat` 模式下成稿落在素材同目录，故两处都查。"""
+    `--flat` 模式下成稿落在素材同目录，故两处都查。
+    topic 与出稿同名规则共用 output_stem()：清单列的名字必须和实际产物一致，
+    否则带主题出稿时清单里只剩一条都不存在的旧名。"""
     stem_dir = out_dir / media.stem
-    stem = media.stem
-    names = (f"会议原文-{stem}", f"转写文稿-{stem}")
+    names = (output_stem(media, True, topic), output_stem(media, False, topic))
     artifacts = []
     for base in names:
         for ext in (".md", ".docx", ".srt", ".vtt", ".rttm"):
@@ -961,6 +963,39 @@ def write_rttm(lines, path: Path, uri: str) -> int:
         rows.append(f"SPEAKER {uri} 1 {start:.3f} {end - start:.3f} <NA> <NA> {label} <NA> <NA>")
     path.write_text("".join(r + "\n" for r in rows), encoding="utf-8")
     return len(rows)
+
+
+# 成稿命名规则（2026-12-07 用户裁决）：给了主题就出「原文-<主题>-<日期>」/「纪要-<主题>-<日期>」，
+# 否则沿用旧名「会议原文-<录音名>」。日期取录音文件名里的 8 位录制日，取不到时用文件 mtime。
+# 只在这一处生成名字，三处调用点（出稿判定、转写主流程、manifest）都走它，
+# 分头拼字符串必然漂移——改一次名字要改四个地方，实测漏过两处。
+_TOPIC_DATE_RE = re.compile(r"(20\d{6})")
+
+
+def topic_date_stem(media: Path) -> str:
+    """录音文件名里的 8 位日期；取不到时回落文件修改日期。"""
+    m = _TOPIC_DATE_RE.search(media.stem)
+    if m:
+        return m.group(1)
+    try:
+        return time.strftime("%Y%m%d", time.localtime(media.stat().st_mtime))
+    except OSError:
+        return time.strftime("%Y%m%d")
+
+
+def output_stem(media: Path, meeting: bool, topic: str = None) -> str:
+    """成稿文件名主干（不含扩展名）。
+
+    topic 给定时产出「原文-<主题>-<日期>」/「纪要-<主题>-<日期>」；未给定时保持历史命名，
+    避免既有调用方与缓存目录结构被打断。主题里的路径分隔符与首尾空白要清掉——
+    它直接拼进文件名，一个斜杠就会让产物落到别处。
+    """
+    if topic:
+        clean = re.sub(r'[\\/:*?"<>|]', "_", topic).strip()
+        if clean:
+            kind = "原文" if meeting else "转写"
+            return f"{kind}-{clean}-{topic_date_stem(media)}"
+    return f"会议原文-{media.stem}" if meeting else f"转写文稿-{media.stem}"
 
 
 def _fmt_dur(ms) -> str:
@@ -1258,7 +1293,10 @@ def meeting_md(payload: dict, stem: str, low_conf: float = None,
         for p in paras[1:]:
             body.append(p)
     joined = "\n\n".join(body) if body else "（未检测到语音）"
-    return f"# 会议原文：{stem}\n\n{speaker_summary(payload)}{joined}\n"
+    # 原文只放发言本体，不带「发言概览」统计块（2026-12-07 用户裁决）。
+    # 概览里的段数/占比/重叠时长属于分析结论，混在逐字原文里会让读者把统计
+    # 当原文的一部分引用；需要时由 speaker_summary() 单独调用，不默认进成稿。
+    return f"# 会议原文：{stem}\n\n{joined}\n"
 
 
 def render_docx(md_path: Path, docx_path: Path, stem_dir: Path, verbose: bool = False) -> bool:
@@ -1292,7 +1330,10 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
     media_dir：素材所在目录，仅用于发现落在那里的纪要（默认 None 时只查工作子目录）
     返回 'done' / 'skip' / 'novoice' / 'redocx'（md 已在，仅补排版）"""
     opts = opts or {}
-    out_stem = f"会议原文-{stem}" if (meeting or opts.get("split_channels")) else f"转写文稿-{stem}"
+    # 命名统一走 output_stem()：主题模式出「原文-<主题>-<日期>」，否则沿用旧名。
+    # 这里只有 stem 字符串，故按名字里的日期还原口径（与 topic_date_stem 同一正则）。
+    out_stem = output_stem(Path(stem), bool(meeting or opts.get("split_channels")),
+                           opts.get("topic"))
     md_path = stem_dir / f"{out_stem}.md"
     docx_path = stem_dir / f"{out_stem}.docx"
     srt_path = stem_dir / f"{out_stem}.srt"
@@ -1571,8 +1612,10 @@ def separate_one(media: Path, out_dir: Path, force: bool, do_asr: bool = True,
     demucs_model = opts.get("demucs_model") or "htdemucs"
     marker = stem_dir / ".demucs_model"
     same_model = marker.is_file() and marker.read_text(encoding="utf-8").strip() == demucs_model
-    out_stem = (f"会议原文-{media.stem}" if (meeting or opts.get("split_channels"))
-                else f"转写文稿-{media.stem}")
+    # 成稿名与出稿侧共用同一规则：幂等判定按名字找 md/docx，两边拼法不一致
+    # 会让带主题出稿的素材每次重跑都被判成"没做过"，白走一遍分离与识别。
+    out_stem = output_stem(media, bool(meeting or opts.get("split_channels")),
+                           opts.get("topic"))
     md_exists = (stem_dir / f"{out_stem}.md").exists()
     docx_exists = (stem_dir / f"{out_stem}.docx").exists()
     # md 为完成标记；但只有 md 而缺 docx（首跑时未装 article-format）不算完成，
@@ -1917,6 +1960,10 @@ def main():
                          "与 --cache-max-age 可同时用，取并集")
     ap.add_argument("--prune-cache", action="store_true",
                     help="只清缓存不转写：按 --cache-max-age / --cache-max-size 清理后退出")
+    ap.add_argument("--topic", default=None, metavar="主题",
+                    help="成稿命名主题：给出时产出「原文-<主题>-<日期>」/「纪要-<主题>-<日期>」，"
+                         "日期取录音文件名里的 8 位录制日；不给则沿用「会议原文-<录音名>」。"
+                         "纪要沿用同一主题命名，由会话内 AI 按此规则落盘")
     ap.add_argument("--flat", action="store_true",
                     help="平铺输出：成稿直接放到素材同目录，并删除工作子目录"
                          "（含中间件、md 底稿、.demucs_model 标记与拆轨产物）")
@@ -2093,6 +2140,8 @@ def main():
             "engine": args.asr_engine if args.asr_engine != "qwen" else None,
             "extra": extra, "verbose": args.verbose, "clean": args.clean,
             "flat": args.flat, "dict_hash": dict_hash,
+            # 成稿命名主题：只影响文件名，不进缓存键（改名不该触发重转）
+            "topic": args.topic,
             "demucs_model": args.demucs_model, "split_channels": args.split_channels,
             "no_diarize": args.no_diarize,
             # rttm 只由主管线写（不进 ASR 子进程：它的产物会在工作目录里重复一份）
@@ -2178,7 +2227,8 @@ def main():
             print(f"[失败] {v.name}：{detail}")
         seconds = round(time.time() - item_t0, 1)
         print(f"    用时 {seconds} 秒（{idx}/{total}）")
-        items.append(manifest_item(v, out_dir, status, detail, seconds))
+        items.append(manifest_item(v, out_dir, status, detail, seconds,
+                                   topic=args.topic))
 
     elapsed = time.time() - run_t0
     print(f"\n汇总：完成 {ok} / 补排版 {redocx} / 补字幕 {resrt} / 无人声 {novoice} / 跳过 {skip} / 失败 {fail}"

@@ -27,19 +27,40 @@ from pathlib import Path
 def find_minutes(stem_dir, media_dir, out_stem):
     """定位纪要文件：先工作子目录，再素材所在目录。
 
-    meeting-notes-expert v1.23.0 起纪要固定交付到录音目录
-    （`<录音目录>/会议纪要-<录音名>.docx`），所以非 flat 模式也必须查 media_dir——
-    只看工作子目录会让新落点下的纪要永远发现不了。
+    meeting-notes-expert v1.23.0 起纪要固定交付到录音目录，所以非 flat 模式也必须查
+    media_dir——只看工作子目录会让新落点下的纪要永远发现不了。
+
+    纪要名有两种口径（2026-12-07 起）：主题模式「纪要-<主题>-<日期>」，历史
+    「会议纪要-<录音名>」。不用「去掉 out_stem 第一个 - 前缀」反推——主题名可能自带
+    横线，切出来的 stem 与录音名对不上，纪要就永远发现不了。改为按目录扫候选名，
+    主题名精确匹配优先，其次任何「纪要-*.docx」（同一目录通常只有一个待处理会议）。
     """
-    stem = out_stem.split("-", 1)[-1]
     dirs = [stem_dir]
     if media_dir is not None and media_dir != stem_dir:
         dirs.append(media_dir)
+    stem = out_stem.split("-", 1)[-1]
+    # 「原文-<主题>-<日期>」→ 主题 = 去掉「原文-」前缀与末尾「-<8位日期>」
+    theme = None
+    if out_stem.startswith("原文-"):
+        rest = out_stem[len("原文-"):]
+        parts = rest.rsplit("-", 1)
+        if len(parts) == 2 and parts[1].isdigit():
+            theme = parts[0]
     for d in dirs:
+        if theme:
+            for ext in (".md", ".docx"):
+                p = d / f"纪要-{theme}{ext}"
+                if p.is_file():
+                    return p
         for ext in (".md", ".docx"):
             p = d / f"会议纪要-{stem}{ext}"
             if p.is_file():
                 return p
+        # 兜底：目录里任意「纪要-*.docx/md」，同一目录通常只有一个待处理会议
+        for ext in (".docx", ".md"):
+            hits = sorted(d.glob(f"纪要-*{ext}"))
+            if hits:
+                return hits[0]
     return None
 
 
