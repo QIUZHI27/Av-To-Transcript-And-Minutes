@@ -233,7 +233,7 @@ python tools/minutes_quality.py 会议纪要-x.docx --export --check --source �
 
 导出结构为 schema_version 2，关键字段：
 
-- `action_items[]`：`task` / `owner` / `due` / `priority` / `status` / `strength`（软性承诺）/ `source`（原文锚点）
+- `action_items[]`：`task` / `owner` / `due` / `priority` / `status` / `strength`（软性承诺）/ `source`（原文锚点）。**会议类新稿（2026-12-07 起）不再有待办节，该字段为空数组**；分工写进「会议内容」的叙述句。历史稿与复盘／分层骨架仍正常导出。
 - `decisions[]`：`{text, source}` 对象数组；`decision_texts[]` 保留纯文本形态供旧消费方使用
 - `document_status`：`complete` / `degraded` / `failed`，与 `processing_warnings[]` 一起下发，不必翻日志判断这份纪要残不残
 

@@ -1008,6 +1008,44 @@ def test_check_minutes_dup():
         check("不同内容不误报", dup.find_dups(dup.read_any(p2)) == [])
 
 
+def test_shared_rules_check():
+    """两仓 AGENTS.md 共享规则段：漂移必须被抓住，修复后必须一致。
+
+    对应规则：两仓共用的规则（PR 流程/门禁/版本/同步）只能有一份真相源，
+    技能仓写、管线仓同步。这条是「规则 4 —— 机检代替模型记忆」的落地。
+    """
+    print("[24] 两仓 AGENTS.md 共享规则段机检")
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import check_shared_rules as sr
+
+    # 规则一：无标记时能插到锚点之后，且不破坏仓特有内容
+    doc = "# 规则\n\n通用规则见全局 `~/.zcode/AGENTS.md`。\n\n## 仓特有\n\n内容。\n"
+    body = "\n## 共享\n\n规则正文。\n"
+    filled = sr.replace_shared(doc, body)
+    check("无标记可插入", filled is not None and sr.BEGIN in filled)
+    check("插入不丢仓特有内容", "## 仓特有" in (filled or ""))
+    check("可取出共享段", sr.normalize(sr.extract_shared(filled)) == sr.normalize(body))
+
+    # 规则二：漂移必须被发现（内容改了就不相等）
+    drifted = filled.replace("规则正文。", "规则被改坏了。")
+    check("漂移能被识别",
+          sr.normalize(sr.extract_shared(drifted)) != sr.normalize(body))
+
+    # 规则三：--fix 的替换是幂等的，不会重复插入标记
+    fixed = sr.replace_shared(drifted, body)
+    check("修复后只一份标记", fixed.count(sr.BEGIN) == 1, f"count={fixed.count(sr.BEGIN)}")
+    check("修复后内容还原", sr.normalize(sr.extract_shared(fixed)) == sr.normalize(body))
+
+    # 规则四：缺标记与缺锚点都要能识别，不能静默当作一致
+    check("缺标记返回 None", sr.extract_shared("# 无标记\n") is None)
+    check("缺锚点无法插入", sr.replace_shared("# 没有锚点\n", body) is None)
+    check("CRLF 不比出假差异",
+          sr.normalize("\r\n## 共享\r\n\r\n规则正文。\r\n") == sr.normalize(body))
+
+    # 规则五：机检自身要能跑通（--selftest 全绿），否则规则等于没检
+    check("机检自检通过", sr.selftest() == 0)
+
+
 def test_worker_timeout():
     """常驻 worker 卡死必须超时回退，不能无声挂住整批。"""
     print("[23] 常驻转写进程：卡死超时与回退")
@@ -1142,6 +1180,7 @@ def main():
     test_strip_minutes_sources()
     test_clean_delivered_minutes()
     test_check_minutes_dup()
+    test_shared_rules_check()
     test_worker_timeout()
     test_qwen_oom_safe()
     test_mcp_jobs_prune()
