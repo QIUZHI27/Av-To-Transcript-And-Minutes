@@ -70,3 +70,13 @@ docs/design-specs/*.docx
 
 # 合成测试素材：音频本体与标注都是可复现产物，由 scripts/make_fixtures.py 现场生成
 # （.tmp/fixtures/ 已被上面的 .tmp/ 覆盖，此处仅作说明；如需改放别处请同步本规则）
+
+# 用户级任务状态与按主题命名的会议材料
+.av-*.json
+manifest.json
+*.vtt
+*.rttm
+原文-*
+纪要-*
+转写-*
+声道_*.wav

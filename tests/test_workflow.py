@@ -1,0 +1,103 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import av_to_transcript_and_minutes as pipe
+import run_state as state
+
+
+class Workflow(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.src = self.root / "录音.wav"
+        self.src.write_bytes(b"abc")
+        self.out = self.root / "out"
+        self.folder = self.out / "录音"
+        self.md = self.folder / "会议原文-录音.md"
+
+    def test_source_ownership(self):
+        other = self.root / "B" / self.src.name
+        other.parent.mkdir()
+        other.write_bytes(self.src.read_bytes())
+        a = state.workspace(self.src, self.out, "direct")
+        b = state.workspace(other, self.out, "direct")
+        c = state.workspace(self.src, self.out, "htdemucs")
+        self.assertEqual(a, state.workspace(self.src, self.out, "direct"))
+        self.src.write_bytes(b"axc")
+        d = state.workspace(self.src, self.out, "direct")
+        self.assertEqual(len({item[0] for item in (a, b, c, d)}), 4)
+
+    def test_old_outputs(self):
+        self.folder.mkdir(parents=True)
+        self.md.write_text("保留", encoding="utf8")
+        self.assertNotEqual(state.workspace(self.src, self.out, "direct")[0], self.out)
+        self.assertEqual(self.md.read_text(encoding="utf8"), "保留")
+
+    def test_keys(self):
+        self.assertNotEqual(pipe.asr_cache_name(engine="cloud"), pipe.asr_cache_name(engine="qwen"))
+        self.assertNotEqual(pipe.asr_cache_name(engine="auto"), pipe.asr_cache_name(engine="qwen"))
+        self.assertNotEqual(pipe.asr_cache_name(extra=["a b"]), pipe.asr_cache_name(extra=["a","b"]))
+        for key in ("names", "hotwords", "raw_transcript", "low_conf_mark", "engine", "corrections"):
+            self.assertNotEqual(state.job_key({}), state.job_key({key: "changed"}))
+        self.assertEqual(state.job_key({}), state.job_key({"extra": ["--max-line", "12"]}))
+        self.assertNotEqual(state.alignment_key({}), state.alignment_key({"max_line": 12}))
+
+    def test_dict(self):
+        path = self.root / "词典"
+        path.write_text("# 注释\n么=>小\n么哒=>测试\n", encoding="utf-8-sig")
+        rules = state.corrections(path, "么哒=>魔搭")
+        self.assertEqual(state.correct({"text":"么哒社区"}, rules)["text"], "魔搭社区")
+
+    def test_minutes(self):
+        (self.root / "纪要-周会-20261201.docx").touch()
+        self.assertIsNone(pipe._find_minutes(self.root, None, "原文-周会-20261202"))
+
+    def test_gpu_guard(self):
+        with patch.dict(sys.modules, {"torch": None}):
+            with self.assertRaisesRegex(RuntimeError, "GPU 检查失败"):
+                state.require_cuda()
+
+    def test_cache_and_flat(self):
+        state.workspace(self.src, self.out, "direct")
+        wav = self.folder / "人声_转写用.wav"
+        wav.write_bytes(b"wave")
+        (self.folder / "人声.wav").touch()
+        (self.folder / ".av-loudness.json").write_text("{}")
+        cache = self.folder / pipe.asr_cache_name()
+        cache.write_text(json.dumps({"lines": [{"spk": 0, "start_ms": 0, "end_ms": 3333,
+                         "text": "欢迎来到么哒社区。"}], "_source_fp": pipe.audio_fingerprint(wav)}))
+        original = cache.read_bytes()
+        def process(**opts):
+            return pipe.separate_one(self.src, self.out, False, meeting=True,
+                                     no_separate=True, opts=opts)
+        with patch.object(pipe, "article_skill", return_value=None), \
+             patch.object(pipe, "probe_audio_codec", return_value="wav"), \
+             patch.object(pipe, "estimate_snr_db", return_value=None), \
+             patch.object(pipe, "asr_worker", side_effect=AssertionError("不应启动识别")):
+            self.assertEqual(process(), "done")
+            self.assertEqual(process(), "skip")
+            self.assertEqual(process(corrections=[("么哒", "魔搭")]), "done")
+            self.assertIn("魔搭", self.md.read_text("utf8"))
+            self.assertEqual(original, cache.read_bytes())
+            self.assertEqual(process(names="0=小王"), "done")
+            self.assertIn("小王", self.md.read_text("utf8"))
+            self.assertIn("么哒", self.md.read_text("utf8"))
+            private = self.folder / "手写.md"
+            private.write_text("keep")
+            self.assertEqual(process(flat=True, rttm=True), "done")
+            self.assertTrue(self.src.with_name("会议原文-录音.rttm").is_file())
+            self.assertEqual(private.read_text(), "keep")
+            self.md.write_text("edit")
+            with self.assertRaisesRegex(RuntimeError, "手工修改"):
+                process(names="0=小李")
+            self.assertEqual(self.md.read_text(), "edit")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -87,6 +87,8 @@ if _PYDANTIC_OK:
         emotion: bool = Field(False, description="标注每段语音的情绪")
         denoise: bool = Field(False, description="人声增强前处理，适用嘈杂或带背景音乐的素材")
         split_channels: bool = Field(False, description="按声道拆分后分别转写，适用双轨录音")
+        require_gpu: bool = Field(False, description="CUDA 实测失败时停止")
+        auto_separate: bool = Field(False, description="按信噪比判断纯音频是否需要分离")
         no_separate: bool = Field(False, description="跳过人声/背景音分离，纯人声素材可省大量时间")
 
         # —— 带值参数 ——
@@ -126,6 +128,8 @@ if _PYDANTIC_OK:
             job_id，agent 拿到的是 queued，要等轮询到 failed 才知道参数错了——
             而错误原因埋在 run.log 里。这与「参数错误应在 schema 校验阶段失败」的原则冲突。
             """
+            if self.auto_separate and self.no_separate:
+                raise ValueError("auto_separate 与 no_separate 互斥")
             if self.meeting and self.no_diarize:
                 raise ValueError("meeting 与 no_diarize 互斥：--meeting 需要说话人分离产出说话人标签")
             lo, hi = self.min_speakers, self.max_speakers
@@ -143,7 +147,8 @@ _BOOL_FLAGS = {
     "meeting": "--meeting", "no_diarize": "--no-diarize", "srt": "--srt",
     "vtt": "--vtt", "rttm": "--rttm", "itn": "--itn", "emotion": "--emotion",
     "denoise": "--denoise", "split_channels": "--split-channels",
-    "no_separate": "--no-separate",
+    "no_separate": "--no-separate", "require_gpu": "--require-gpu",
+    "auto_separate": "--auto-separate",
 }
 _VALUE_FLAGS = {
     "diarize_engine": "--diarize-engine", "num_speakers": "--num-speakers",
