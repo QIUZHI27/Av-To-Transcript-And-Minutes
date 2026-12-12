@@ -40,7 +40,7 @@
   --vad firered           改 VAD 后端（默认 fsmn）
   --asr-extra "--min-seg 300"  其余 qwen_asr 参数原样透传
   --clean                 完成后删除中间件（三份 wav 与转写缓存 json），只留成稿
-  --flat                  平铺输出：成稿直接放素材同目录，删工作子目录与 md 底稿
+  --flat                  平铺输出：成稿另存素材同目录，保留工作目录与 md 底稿
   --log                   本次运行输出落 <输出目录>/run.log
   --verbose               实时透传子进程输出，排查卡顿与失败原因用
 
@@ -51,7 +51,7 @@
 
 完成判定与续跑：
   md 与 docx 齐备才算完成；只有 md 而缺 docx（首跑时未装 article-format）时只补排版，
-  不重跑分离与转写。转写按配置分文件缓存，阈值/热词/人名/字幕/识别引擎/额外参数任一不同
+  不重跑分离与转写。转写按配置分文件缓存，阈值/热词/识别引擎/识别参数任一不同
   即互不复用；--force 才全部重跑。注意 --clean 会删掉缓存 json 与中间 wav：之后若要换参数
   重转，会重新走一遍分离（这是有意取舍，用 --clean 换磁盘空间）。
 """
@@ -64,6 +64,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -85,9 +86,8 @@ def child_env(**overrides) -> dict:
     与父进程解码编码两端必须同时锁定，缺一端就丢日志。"""
     env = os.environ | {"PYTHONIOENCODING": "utf-8",
                         "HF_HUB_DISABLE_SYMLINKS_WARNING": "1"}
-    # demucs/qwen_asr 子进程抗显存碎片(前瞻);Windows 暂不支持 expandable_segments
-    # (2026-10-11 实测告警后回落,无副作用),保留待 PyTorch 支持后自动生效
-    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    if os.name != "nt":
+        env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     env.update(overrides)
     return env
 
@@ -96,7 +96,7 @@ def run_child(cmd: list, verbose: bool = False, env: dict = None):
     """统一子进程调用：默认捕获输出并按 UTF-8 解码（errors=replace 兜底不崩）；
     verbose=True 时输出实时透传终端（排查卡顿与失败原因用）"""
     if verbose:
-        return subprocess.run(cmd, check=True, env=env, shell=False)
+        return subprocess.run(cmd, check=True, env=env, shell=False, stdout=sys.__stderr__)
     return subprocess.run(cmd, check=True, capture_output=True, text=True,
                           encoding="utf-8", errors="replace", env=env, shell=False)
 
@@ -246,47 +246,13 @@ def clean_intermediates(stem_dir: Path) -> list:
     return removed
 
 
-def flatten_outputs(stem_dir: Path, media: Path, out_stem: str) -> None:
-    """平铺模式（--flat）收尾：成稿 docx（及 srt）移到素材同目录，删除整个工作子目录
-    （含中间件 wav/缓存 json、md 提炼底稿、.demucs_model 标记与拆轨产物）。
-    默认 separated_out 工作目录清空后一并移除；-o 指定的目录不删。
-
-    没有搬出任何成稿时**不删目录**：docx 排版可能因 article-format 缺失而跳过，
-    此时 md 是本次唯一成果，直接 rmtree 会把它一并删掉（实测：未装排版技能 + --flat
-    → 只剩中间件也没了，稿子凭空消失）。"""
-    moved = []
-    for ext in (".docx", ".srt", ".vtt", ".rttm"):
-        src_file = stem_dir / f"{out_stem}{ext}"
-        if src_file.exists():
-            target = media.parent / f"{out_stem}{ext}"
-            try:
-                if target.exists():
-                    target.unlink()
-                shutil.move(str(src_file), str(target))
-                moved.append(target.name)
-            except OSError:
-                pass
-    # 人名标记要一起搬走：留在工作目录会被下面的 rmtree 删掉，下次重跑就会把
-    # 「标记缺失」误判成「改过名」，白重出一遍稿。命名加前缀避免与成稿混淆。
-    stamp_src = stem_dir / ".names_used"
-    if stamp_src.is_file():
-        try:
-            shutil.move(str(stamp_src), str(media.parent / f".{out_stem}.names_used"))
-        except OSError:
-            pass
-    if not moved:
-        print(f"[提示] {media.stem}：未产出 docx/字幕/说话人日志，跳过平铺清理以免删掉 md 成稿"
-              f"（工作目录保留：{stem_dir}）", file=sys.stderr)
-        return
-    shutil.rmtree(stem_dir, ignore_errors=True)
-    parent = stem_dir.parent
-    try:
-        if parent.name == "separated_out" and parent.is_dir() and not any(parent.iterdir()):
-            parent.rmdir()
-    except OSError:
-        pass
-    if moved:
-        print(f"[平铺] {media.stem}：成稿已移入素材目录 → {', '.join(moved)}")
+def flatten_outputs(stem_dir: Path, media: Path, out_stem: str,
+                    extensions=(".docx", ".srt", ".vtt", ".rttm")) -> None:
+    """仅发布本次请求的成稿。保留工作目录中的 md、缓存和用户文件。"""
+    for ext in extensions:
+        src = stem_dir / f"{out_stem}{ext}"
+        if src.is_file():
+            state.publish_flat(src, media.parent / src.name)
 
 
 _DEGRADED_SEEN = set()
@@ -309,80 +275,61 @@ def _degraded(what: str, exc: Exception) -> None:
     print(f"[降级] {what}：{type(exc).__name__}: {exc}", file=sys.stderr)
 
 
+def _audio_stats(path: Path):
+    """分块统计单声道峰值、整体 RMS 和 20ms 帧电平，只保留每帧一个数。"""
+    import numpy as np
+    import soundfile as sf
+    with sf.SoundFile(str(path)) as audio:
+        win = max(1, int(audio.samplerate * 0.02))
+        peak = total = count = 0
+        levels = []
+        for data in audio.blocks(blocksize=win * 1024, dtype="float32", always_2d=True):
+            mono = data.mean(axis=1)
+            if not mono.size:
+                continue
+            peak = max(peak, float(np.max(np.abs(mono))))
+            sq = mono ** 2
+            count += mono.size
+            total += float(sq.sum(dtype=np.float64))
+            frames = sq[:mono.size // win * win].reshape(-1, win)
+            levels.append(np.sqrt(frames.mean(axis=1)))
+    if not count:
+        return None
+    rms = np.concatenate(levels)
+    rms = rms[rms > 0]
+    def db(x):
+        return 20 * math.log10(max(x, 1e-9))
+    noise, speech = (map(db, np.percentile(rms, [10, 90])) if rms.size >= 5 else (None, None))
+    return db(peak), db(math.sqrt(total / count)), noise, speech
+
+
 def wav_rms_db(path: Path):
-    """读 wav 算整体 RMS（dBFS）；读不到或空文件返回 None"""
     try:
-        import numpy as np
-        import soundfile as sf
-        data, _ = sf.read(str(path), dtype="float32", always_2d=True)
-        if data.size == 0:
-            return None
-        mono = data.mean(axis=1)
-        rms = float(np.sqrt((mono ** 2).mean()))
-        return 20 * math.log10(max(rms, 1e-9))
+        stats = _audio_stats(path)
+        return stats[1] if stats else None
     except Exception as exc:
         _degraded("整体音量探测", exc)
         return None
 
 
 def estimate_snr_db(path: Path):
-    """粗估信噪比（dB）：20ms 分帧算 RMS，取 90 分位当语音、10 分位当底噪。
-    只用分位数做相对判断，不做绝对声压校准；样本不足或读不到返回 None。"""
     try:
-        import numpy as np
-        import soundfile as sf
-        data, sr = sf.read(str(path), dtype="float32", always_2d=True)
-        if data.size == 0:
-            return None
-        mono = data.mean(axis=1)
-        win = max(int(sr * 0.02), 1)
-        n = len(mono) // win
-        if n < 5:
-            return None
-        frames = mono[:n * win].reshape(n, win)
-        rms = np.sqrt((frames ** 2).mean(axis=1))
-        rms = rms[rms > 0]
-        if rms.size < 5:
-            return None
-        speech = float(np.percentile(rms, 90))
-        noise = float(np.percentile(rms, 10))
-        return 20 * math.log10(max(speech, 1e-9) / max(noise, 1e-9))
+        stats = _audio_stats(path)
+        if stats and stats[2] is not None:
+            return stats[3] - stats[2]
     except Exception as exc:
         _degraded("信噪比估算", exc)
-        return None
+    return None
 
 
 def measure_loudness(path: Path):
-    """粗测整体响度，用于决定是否要做响度归一化。
-
-    返回 (峰值 dBFS, 语音段 RMS dBFS)；读不到返回 None。
-    峰值取绝对值最大采样，RMS 取 90 分位帧能量（与 estimate_snr_db 同口径，
-    避免被段间静音拉低）。不做 EBU R128 积分响度——那要 ffmpeg loudnorm 跑一遍，
-    而这里只需判断"是否明显偏小"，轻量测量足够，且省掉一次全量解码。
-    """
     try:
-        import numpy as np
-        import soundfile as sf
-        data, sr = sf.read(str(path), dtype="float32", always_2d=True)
-        if data.size == 0:
-            return None
-        mono = data.mean(axis=1)
-        peak = float(np.abs(mono).max())
-        win = max(int(sr * 0.02), 1)
-        n = len(mono) // win
-        if n < 5:
-            return None
-        frames = mono[:n * win].reshape(n, win)
-        rms = np.sqrt((frames ** 2).mean(axis=1))
-        rms = rms[rms > 0]
-        if rms.size < 5:
-            return None
-        speech_rms = float(np.percentile(rms, 90))
-        to_db = lambda v: 20 * math.log10(max(v, 1e-9))
-        return to_db(peak), to_db(speech_rms)
+        stats = _audio_stats(path)
+        if stats and stats[3] is not None:
+            return stats[0], stats[3]
     except Exception as exc:
         _degraded("峰值与语音电平探测", exc)
-        return None
+    return None
 
 
 def maybe_normalize_loudness(vocals_asr: Path, stem: str) -> bool:
@@ -423,11 +370,11 @@ def maybe_normalize_loudness(vocals_asr: Path, stem: str) -> bool:
 def decode_16k_mono_tmp(media: Path):
     """ffmpeg 把任意容器解码为 16k mono wav 临时文件（供分离前 SNR 探测，视频/音频通用）。
     失败返回 None，不阻断主流程。"""
-    import tempfile
     out = Path(tempfile.gettempdir()) / f"snr_probe_{media.stem[:40]}_{os.getpid()}.wav"
     r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(media), "-ac", "1",
                         "-ar", "16000", str(out)], capture_output=True)
     if r.returncode != 0 or not out.is_file():
+        out.unlink(missing_ok=True)
         return None
     return out
 
@@ -575,8 +522,8 @@ def asr_cache_name(threshold=None, diarize_engine=None, hotwords=None, names=Non
         parts.append(str(tag))
     if single:
         parts.append("不分人")
-    if engine == "aed":
-        parts.append("aed")
+    if engine and engine != "qwen":
+        parts.append(engine)
     if diarize_engine == "pyannote":
         parts.append("pyannote")
     if threshold is not None:
@@ -584,11 +531,11 @@ def asr_cache_name(threshold=None, diarize_engine=None, hotwords=None, names=Non
     if loudnorm:
         parts.append("响度归一")
     if hotwords:
-        parts.append("热词" + hashlib.sha256(hotwords.encode("utf-8")).hexdigest()[:6])
+        parts.append("热词" + hashlib.sha256(hotwords.encode("utf-8")).hexdigest()[:16])
     if dict_hash:
         parts.append("词典" + dict_hash)
     if extra:
-        parts.append("扩展" + hashlib.sha256(" ".join(extra).encode("utf-8")).hexdigest()[:6])
+        parts.append("扩展" + state.digest(extra)[:16])
     if cloud_whole:
         # 云端整文件 vs 逐段是两条文本口径不同的路径（句子按词级时间戳重切到发言块），
         # 必须分开缓存；否则升级后命中旧的逐段结果，让人以为整文件没生效。
@@ -679,8 +626,11 @@ def _align_srt_only(vocals: Path, cache_json: Path, opts: dict):
         cmd += ["--align-engine", align_engine]
     if opts.get("language"):
         cmd += ["--language", str(opts["language"])]
-    if opts.get("max_line"):
-        cmd += ["--max-line", str(opts["max_line"])]
+    for key in ("max_line", "min_dur", "max_cps"):
+        if opts.get(key) is not None:
+            cmd += ["--" + key.replace("_", "-"), str(opts[key])]
+    result_path = vocals.with_suffix(".json")
+    result_path.unlink(missing_ok=True)
     print(f"[补字幕] {vocals.name}：缓存已有转写，只跑对齐不重转", file=sys.stderr)
     try:
         run_child(cmd, verbose=bool(opts.get("verbose")), env=child_env())
@@ -689,13 +639,10 @@ def _align_srt_only(vocals: Path, cache_json: Path, opts: dict):
         print(f"[补字幕] {vocals.name}：对齐失败，本次产出无字幕（转写结果不受影响）",
               file=sys.stderr)
         return _read_json(cache_json)
-    payload = _read_json(cache_json)
-    for ext in (".srt", ".vtt"):
-        raw = vocals.with_suffix(ext)
-        if payload and raw.exists():
-            keep = vocals.parent / (vocals.stem + ext)
-            if raw != keep:
-                shutil.move(str(raw), str(keep))
+    payload = _read_json(result_path)
+    result_path.unlink(missing_ok=True)
+    if not _schema_ok(payload) or not payload.get("sentences"):
+        raise RuntimeError("对齐子进程未返回有效字幕，原转写缓存已保留")
     return payload
 
 
@@ -703,6 +650,7 @@ def _align_srt_only(vocals: Path, cache_json: Path, opts: dict):
 # 超时与回退）与识别引擎无关，任何「一次加载、多次调用」的子进程协议都适用。
 # 环境构造与降级日志由这里注入，模块本身不反向依赖主管线。
 sys.path.insert(0, str(SCRIPT_DIR / "tools"))
+import run_state as state  # noqa: E402
 from asr_worker import AsrWorker, WorkerPool  # noqa: E402
 
 _worker_pool = WorkerPool()
@@ -767,8 +715,8 @@ def call_asr(vocals: Path, opts: dict, force: bool = False, tag: str = None):
         idx = key_extra.index("--cloud-model")
         if idx + 1 < len(key_extra):
             cloud_model = key_extra[idx + 1]
-    if cloud_model == "auto" and "--cloud-url" in key_extra:
-        cloud_model = "filetrans"        # 与 qwen_asr 的 auto 解析规则一致
+    if cloud_model == "auto":
+        cloud_model = "filetrans" if "--cloud-url" in key_extra else "message"        # 与 qwen_asr 的 auto 解析规则一致
     cloud_whole = (opts.get("engine") == "cloud" and not opts.get("no_diarize")
                    and cloud_model == "message"
                    and "--cloud-chunked" not in key_extra)
@@ -787,14 +735,22 @@ def call_asr(vocals: Path, opts: dict, force: bool = False, tag: str = None):
         两条分支都先按本次 names 覆盖显示名：缓存里的 spk_name 是上次跑时的值，直接
         拿去出稿会让「改了名字但命中缓存」的素材显示旧名字（改名不进缓存键的必然结果）。
         """
-        payload = apply_name_overrides(payload, opts.get("names"))
+        if opts.get("runtime") is not None:
+            opts["runtime"].setdefault("asr", "cache")
         if not (opts.get("srt") or opts.get("vtt")):
-            return payload
-        subs = (payload or {}).get("sentences")
+            return apply_name_overrides(payload, opts.get("names"))
+        if payload.get("_alignment") != state.alignment_key(opts):
+            payload.pop("sentences", None)
+            _write_json(cache_json, payload)
+        subs = payload.get("sentences")
         if not subs:
-            # 补对齐会重新读缓存并返回新对象，覆盖要放在它之后再做一次
-            return apply_name_overrides(_align_srt_only(vocals, cache_json, opts),
-                                        opts.get("names"))
+            payload = _align_srt_only(vocals, cache_json, opts)
+            if not payload or not payload.get("sentences"):
+                return payload
+            payload["_alignment"] = state.alignment_key(opts)
+            _write_json(cache_json, payload)
+            subs = payload["sentences"]
+        apply_name_overrides(payload, opts.get("names"))
         written = write_cached_subtitles(subs, opts, vocals.parent, vocals.stem)
         if written:
             print(f"[补字幕] {vocals.name}：按缓存 sentences 补写 {', '.join(written)}",
@@ -803,6 +759,8 @@ def call_asr(vocals: Path, opts: dict, force: bool = False, tag: str = None):
 
     if cache_json.exists() and not force:
         payload = _read_json(cache_json)
+        if not isinstance(payload, dict):
+            payload = None
         if payload is not None and not _schema_ok(payload):
             # 结构版本不认识：字段含义可能已变，复用它等于拿错数据当结果
             print(f"[缓存] {cache_json.name} 结构版本 {payload.get('schema_version')} "
@@ -820,14 +778,18 @@ def call_asr(vocals: Path, opts: dict, force: bool = False, tag: str = None):
                   file=sys.stderr)
         else:
             print(f"[缓存] {cache_json.name} 无法解析，按未命中重转", file=sys.stderr)
+    if opts.get("runtime") is not None:
+        opts["runtime"]["asr"] = "inference"
     raw_json = vocals.parent / (vocals.stem + ".json")  # qwen_asr 固定输出名：<音频名>.json
     raw_srt = vocals.with_suffix(".srt")
     cfg_path = vocals.parent / "_asr_job.json"
     # 只透传 qwen_asr 认识的键：opts 里的 extra / verbose 不是它的参数，混进去会被判"未知项"退出
     cfg = {k: opts[k] for k in ASR_JOB_KEYS if opts.get(k) not in (None, False)}
+    cfg.pop("names", None)  # 显示名只在出稿层覆盖，清空姓名时可恢复声纹身份
     cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
     raw_json.unlink(missing_ok=True)
     raw_srt.unlink(missing_ok=True)
+    vocals.with_suffix(".vtt").unlink(missing_ok=True)
     cmd = [sys.executable, str(asr_script()), str(vocals)]
     if not opts.get("no_diarize"):
         cmd.append("--diarize")
@@ -836,22 +798,30 @@ def call_asr(vocals: Path, opts: dict, force: bool = False, tag: str = None):
     # 最坏情形与改造前等价。verbose 模式必须走逐文件（要实时看子进程输出）。
     # cmd[3:] 是音频路径之后的参数；音频单独传，避免 worker 侧重复拼一个位置参数。
     res = None
-    if not opts.get("verbose"):
-        res = asr_worker(asr_script()).run(vocals, cmd[3:])
-    if res is None:
-        run_child(cmd, verbose=bool(opts.get("verbose")), env=child_env())
-    elif not res[0]:
+    try:
+        if not opts.get("verbose"):
+            res = asr_worker(asr_script()).run(vocals, cmd[3:])
+        if res is None:
+            run_child(cmd, verbose=bool(opts.get("verbose")), env=child_env())
+        elif not res[0]:
+            raise RuntimeError(f"转写失败：{res[1]}")
+    finally:
         cfg_path.unlink(missing_ok=True)
-        raise RuntimeError(f"转写失败：{res[1]}")
-    cfg_path.unlink(missing_ok=True)
     # 补写源指纹：下次命中时据此判断素材是否被换过
-    payload = _read_json(raw_json) or {"lines": []}
+    payload = _read_json(raw_json)
+    if not _schema_ok(payload) or not any(k in payload for k in ("lines", "text", "segments")):
+        raise RuntimeError("识别未生成有效 JSON，保留原缓存")
+    if payload.get("sentences"):
+        payload["_alignment"] = state.alignment_key(opts)
     payload["_source_fp"] = source_fp
     _write_json(cache_json, payload)
     raw_json.unlink(missing_ok=True)
     # 写缓存后统一再过一遍覆盖：子进程按 --names 写好了 spk_name，但分轨与云端
     # 通道各有自己的赋值路径，这里以 spk 下标为准收口，避免不同通道行为不一致。
-    return apply_name_overrides(payload, opts.get("names"))
+    payload = apply_name_overrides(payload, opts.get("names"))
+    if payload.get("sentences") and opts.get("names"):
+        write_cached_subtitles(payload["sentences"], opts, vocals.parent, vocals.stem)
+    return payload
 
 
 def emit_error(json_out: bool, code: int, message: str) -> None:
@@ -1332,7 +1302,7 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
     opts = opts or {}
     # 命名统一走 output_stem()：主题模式出「原文-<主题>-<日期>」，否则沿用旧名。
     # 这里只有 stem 字符串，故按名字里的日期还原口径（与 topic_date_stem 同一正则）。
-    out_stem = output_stem(Path(stem), bool(meeting or opts.get("split_channels")),
+    out_stem = opts.get("_output") or output_stem(Path(stem), bool(meeting or opts.get("split_channels")),
                            opts.get("topic"))
     md_path = stem_dir / f"{out_stem}.md"
     docx_path = stem_dir / f"{out_stem}.docx"
@@ -1343,18 +1313,11 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
     # 否则 --srt 在已处理素材上完全无声失效（首次运行后补字幕永远拿不到文件）。
     # srt 与 vtt 各自独立判定：只缺 vtt 时要补一次对齐，不能因为 srt 在就跳过。
     # rttm 不依赖对齐，补它的成本是纯文本写盘（缓存里有 lines 就够）。
-    needs_srt = ((opts.get("srt") and not srt_path.exists())
+    needs_srt = (opts.get("_new_subs") or (opts.get("srt") and not srt_path.exists())
                  or (opts.get("vtt") and not vtt_path.exists())
                  or (opts.get("rttm") and not rttm_path.exists()))
-    # 改名没进缓存键，于是「成稿在、缓存也在」会整份 skip，新名字根本没机会覆盖到稿子里
-    # （实测：改 --names 重跑无任何变化）。用标记文件记住上次出稿用的 names，
-    # 与本轮不同则视为未完成，走下面的重出稿路径——识别与分离命中缓存，只重新渲染。
-    names_stamp = _names_stamp_path(opts, stem_dir, out_stem)
-    # stamp 同时编码 names 与 raw_transcript：两者都是纯渲染层参数，不进缓存键，
-    # 若只记 names，切换 --raw-transcript 会在「md 已存在」分支被整份 skip，新格式没机会落地。
-    cur_names = f"{opts.get('names') or ''}|{'raw' if opts.get('raw_transcript') else 'readable'}"
-    renamed = cur_names != _read_stamp(names_stamp)
-    if md_path.exists() and not force and not needs_srt and not renamed:
+    refresh = opts.get("_refresh", True)
+    if md_path.exists() and not force and not refresh and not needs_srt:
         # md 已在：docx 齐备或排版技能缺失才算完成；只差 docx（首跑时技能未装）则只补排版，
         # 不重跑分离与转写——旧行为要到 --force 全量重跑，连 Demucs 一起白烧
         if docx_path.exists() or article_skill() is None:
@@ -1362,43 +1325,22 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
         print(f"[补排版] {stem}：md 已在，仅补 article-format docx")
         render_docx(md_path, docx_path, stem_dir, bool(opts.get("verbose")))
         return "redocx"
-    # renamed 时落到这里继续走下面的转写路径：单任务直接调用本函数（不经 separate_one）
-    # 也能正确重出稿。日志由 separate_one 打印，此处不重复。
-    if needs_srt and md_path.exists():
-        wants = [n for n, w in (("字幕", opts.get("srt") or opts.get("vtt")),
-                                ("说话人日志", opts.get("rttm"))) if w]
-        print(f"[补文件] {stem}：md 已在，仅补{'/'.join(wants) or '附属产物'}"
-              f"（复用缓存转写，不重跑分离与识别）")
+    supplement = needs_srt and md_path.exists() and not refresh and not force
     vocals = stem_dir / "人声.wav"
     # demucs 在静音段输出低电平伪影（非真静音），VAD 能量门限会失效切不出段——
     # 先过噪声门：低于 -40dB 归零、人声直通，恢复段间真静音（实测 VAD 1 段 → 2 段）
     vocals_asr = stem_dir / "人声_转写用.wav"
-    if force or not vocals_asr.exists():
+    normalized = stem_dir / ".av-loudness.json"
+    if force or not vocals_asr.exists() or not normalized.exists():
         print(f"[噪声门] {stem}：agate 清理分离伪影")
         run_child(["ffmpeg", "-y", "-i", str(vocals), "-af",
                    "agate=threshold=-40dB:ratio=99:attack=2:release=100",
                    str(vocals_asr)], env=child_env())
         # 响度归一化紧跟噪声门：两者都改波形，放在一起只解码一遍；
         # 条件触发（明显偏小才做），结果写进缓存键避免与未归一化的旧缓存混用
-        if maybe_normalize_loudness(vocals_asr, stem):
-            opts = dict(opts, loudnorm=True)
-
-    # 纯补字幕：只跑对齐，不动 md/docx（转写内容没变，重写 md 会覆盖用户可能已手工修改的稿）
-    if needs_srt and md_path.exists() and vocals_asr.exists():
-        payload = call_asr(vocals_asr, opts, force=False)
-        if opts.get("rttm") and not rttm_path.exists():
-            n = write_rttm(payload.get("lines"), rttm_path, out_stem)
-            print(f"[补文件] {stem}：RTTM 说话人日志已生成（{n} 行）")
-        raw_srt = vocals_asr.with_suffix(".srt")
-        if raw_srt.exists():
-            raw_srt.replace(srt_path)
-        if srt_path.exists():
-            print(f"[补字幕] {stem}：字幕已生成 {srt_path.name}")
-            return "resrt"
-        if rttm_path.exists() and not opts.get("srt") and not opts.get("vtt"):
-            return "resrt"
-        print(f"[补字幕] {stem}：未能产出字幕（对齐器不可用或音频过短）", file=sys.stderr)
-        return "skip"
+        _write_json(normalized, {"active": maybe_normalize_loudness(vocals_asr, stem)})
+    if state.read_state(normalized).get("active"):
+        opts = dict(opts, loudnorm=True)
 
     print(f"[转写] {stem}：说话人分离转写中（首次较慢；命中缓存直接复用）")
     # 降噪评估：粗估信噪比并给建议。不自动开降噪——实测白噪声场景无收益甚至更差，
@@ -1407,6 +1349,8 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
     if snr is not None and snr < 15:
         print(f"[提示] {stem}：估计信噪比约 {snr:.0f} dB（偏低），可试 --denoise；"
               f"但白噪声场景实测无收益，仅真实含 BGM/强噪素材值得试", file=sys.stderr)
+    for suffix in (".srt", ".vtt"):
+        vocals_asr.with_suffix(suffix).unlink(missing_ok=True)
     payload = None
     if opts.get("split_channels"):
         payload = split_channels_payload(stem_dir, force, opts)
@@ -1415,6 +1359,11 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
                   file=sys.stderr)
     if payload is None:
         payload = call_asr(vocals_asr, opts, force)
+    payload = state.correct(payload, opts.get("corrections"))
+    if (opts.get("corrections") or opts.get("split_channels")) and payload.get("sentences"):
+        write_cached_subtitles(payload["sentences"], opts, stem_dir, vocals_asr.stem)
+    if opts.get("runtime", {}).get("asr") == "inference" and payload.get("_runtime"):
+        opts["runtime"].update(payload["_runtime"])
     # 说话人结果自检：默认 campp 在语音段不足 2 段时会跳过聚类，把所有人归到说话人 0；
     # 这时给出可执行的下一步，而不是让用户拿着错误的单一说话人继续用
     spk_ids = {l.get("spk") for l in (payload.get("lines") or [])}
@@ -1430,13 +1379,6 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
                if use_labels else transcript_md(payload, stem))
     if not md_body:
         return "novoice"
-    md_path.write_text(md_body, encoding="utf-8")
-    # 记下本次出稿用的 names：下次判定「是否只是改了名」就靠它。
-    # 放工作子目录，--flat 收尾时随成稿一起搬走（见 flatten_outputs 的搬移清单）。
-    try:
-        names_stamp.write_text(cur_names, encoding="utf-8")
-    except OSError:
-        pass
     # rttm 直接从 payload.lines 写（不转存子进程产物）：缓存命中时子进程没跑，
     # lines 却是每次都有的，一份数据源覆盖"首次运行"与"事后补文件"两条路径
     if opts.get("rttm"):
@@ -1450,9 +1392,21 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
         if not want:
             continue
         raw = vocals_asr.with_suffix(ext)
-        if raw.exists():
-            raw.replace(stem_dir / f"{out_stem}{ext}")
-    if render_docx(md_path, docx_path, stem_dir, bool(opts.get("verbose"))):
+        if not raw.is_file():
+            raise RuntimeError(f"未生成请求的 {ext}，请检查对齐模型。转写缓存已保留")
+        raw.replace(stem_dir / f"{out_stem}{ext}")
+    if supplement:
+        return "resrt"
+    # 先生成完整的两份成稿，排版失败不会把旧 Word 与新 Markdown 混在一起。
+    with tempfile.TemporaryDirectory(dir=stem_dir, prefix=".render-") as temp:
+        folder = Path(temp)
+        draft = folder / md_path.name
+        draft.write_text(md_body, encoding="utf-8")
+        ready = render_docx(draft, folder / docx_path.name, folder, bool(opts.get("verbose")))
+        if ready:
+            (folder / docx_path.name).replace(docx_path)
+        draft.replace(md_path)
+    if ready:
         print(f"[排版] {stem}：article-format 规范 docx 已生成")
     # 纪要不是管线产物（会话内 AI 按模板写），但同目录若已有纪要，顺手导出结构化 JSON
     # 并跑一次质量校验：这一步把「给人看的纪要」和「给程序用的字段」接上，
@@ -1526,18 +1480,21 @@ def split_channels_payload(stem_dir: Path, force: bool, opts: dict):
     # spk_name 透传过来——单声道分轨里说话人恒为 0，两路都会拿到 names[0]，
     # 结果「李四」的发言被标成「张三」（实测）
     name_map = _parse_names(opts.get("names"))
-    lines = []
+    lines, sentences = [], []
     for idx, p in enumerate(ch_paths):
         if (wav_rms_db(p) or -999) < -60:      # 整条声道接近静音，跳过
             continue
         payload = call_asr(p, opts, force, tag=f"ch{idx}")
+        for cue in payload.get("sentences") or []:
+            sentences.append(dict(cue, spk=idx, spk_name=name_map.get(idx)))
         for ln in (payload.get("lines") or []):
             item = dict(ln)
             item["spk"] = idx                  # 声道号即说话人号
             item["spk_name"] = name_map.get(idx)
             lines.append(item)
     lines.sort(key=lambda x: x.get("start_ms", 0))
-    return {"lines": lines}
+    sentences.sort(key=lambda x: x.get("start_ms", 0))
+    return {"lines": lines, "sentences": sentences}
 
 
 def _parse_names(names) -> dict:
@@ -1554,25 +1511,6 @@ def _parse_names(names) -> dict:
     return out
 
 
-def _names_stamp_path(opts: dict, stem_dir: Path, out_stem: str) -> Path:
-    """记名字改动用的人名标记文件路径。
-
-    `--flat` 收尾会把标记搬到素材目录并改名（见 flatten_outputs），
-    所以平铺模式下读写的都是那份带前缀的；工作模式下用工作子目录里的短名。
-    """
-    if opts.get("flat"):
-        return stem_dir.parent / f".{out_stem}.names_used"
-    return stem_dir / ".names_used"
-
-
-def _read_stamp(path: Path) -> str:
-    """读人名标记；文件缺失或读失败按空串处理（视为未标注过）。"""
-    try:
-        return path.read_text(encoding="utf-8").strip() if path.is_file() else ""
-    except OSError:
-        return ""
-
-
 def apply_name_overrides(payload: dict, names) -> dict:
     """按当前 --names 覆盖 lines 的显示名，就地改并返回同一 payload。
 
@@ -1586,7 +1524,7 @@ def apply_name_overrides(payload: dict, names) -> dict:
     先把 names 加进去、后来去掉，仍能还原出库里认出的那个人。
     """
     name_map = _parse_names(names)
-    lines = payload.get("lines") or []
+    lines = (payload.get("lines") or []) + (payload.get("sentences") or [])
     if not name_map:
         # 本次不指定名字：还原成声纹身份（若有），否则保留缓存里的原值
         for ln in lines:
@@ -1604,7 +1542,7 @@ def apply_name_overrides(payload: dict, names) -> dict:
 def separate_one(media: Path, out_dir: Path, force: bool, do_asr: bool = True,
                  meeting: bool = False, opts: dict = None,
                  no_separate: bool = False) -> str:
-    opts = opts or {}
+    opts = dict(opts or {})
     stem_dir = out_dir / media.stem
     is_audio = media.suffix.lower() in AUDIO_EXTS
     separated = (stem_dir / "人声.wav").exists() and (stem_dir / "背景音.wav").exists()
@@ -1616,60 +1554,56 @@ def separate_one(media: Path, out_dir: Path, force: bool, do_asr: bool = True,
     # 会让带主题出稿的素材每次重跑都被判成"没做过"，白走一遍分离与识别。
     out_stem = output_stem(media, bool(meeting or opts.get("split_channels")),
                            opts.get("topic"))
-    md_exists = (stem_dir / f"{out_stem}.md").exists()
-    docx_exists = (stem_dir / f"{out_stem}.docx").exists()
-    # md 为完成标记；但只有 md 而缺 docx（首跑时未装 article-format）不算完成，
-    # 交给下游走"仅补排版"分支，避免补装技能后只能 --force 全量重跑
-    article = md_exists and (docx_exists or article_skill() is None)
-    # 平铺模式：成稿已摊到素材同目录（md 已删）时同样视为完成，保证幂等
-    if opts.get("flat") and (media.parent / f"{out_stem}.docx").exists():
-        article = True
+    stamp = stem_dir / (".av-job-" + state.digest(out_stem)[:20] + ".json")
+    previous = state.read_state(stamp)
+    job = state.job_key(opts)
+    opts["_output"] = out_stem
+    opts["_refresh"] = previous.get("job") != job
+    requested = ["." + key for key in ("srt", "vtt", "rttm") if opts.get(key)]
+    extensions = [".docx", *requested]
+    md = stem_dir / (out_stem + ".md")
+    dest = media.parent if opts.get("flat") else stem_dir
     if do_asr:
-        all_done = article
-    else:
-        # --no-separate 只产出「人声.wav」（无背景音），完成判定要对齐实际产物
-        all_done = (stem_dir / "人声.wav").exists() if no_separate else separated
-    # 要求了附属产物而它还没出时不算完成：否则 --srt/--vtt/--rttm 在已处理素材上会完全失效
-    # （补文件永远被 skip 挡住）。它们是独立产物，不该由 md 是否存在决定其生命周期。
-    # 三种产物各自判定：只缺 vtt 或只缺 rttm 都要放行，不能因为 srt 在就判完成。
-    if do_asr:
-        for ext, want in ((".srt", opts.get("srt")), (".vtt", opts.get("vtt")),
-                          (".rttm", opts.get("rttm"))):
-            if not want:
-                continue
-            if (stem_dir / f"{out_stem}{ext}").exists():
-                continue
-            if opts.get("flat") and (media.parent / f"{out_stem}{ext}").exists():
-                continue
-            all_done = False
-    # 改名没进缓存键，就绕过了上面所有"成稿是否存在"的判定：成稿在、缓存也在，
-    # 于是整份被 skip，新名字根本没机会覆盖到稿子里（实测：改 --names 重跑无任何变化）。
-    # 用标记文件记住上次出稿用的 names，与本轮不同则判未完成——识别与分离会命中缓存，
-    # 代价只是重新渲染，不是重转。
-    names_stamp = _names_stamp_path(opts, stem_dir, out_stem)
-    if do_asr and all_done and not force:
-        if str(opts.get("names") or "") != _read_stamp(names_stamp):
-            print(f"[改名] {media.stem}：说话人标注已变更，重出稿（复用转写缓存，不重转）",
-                  file=sys.stderr)
-            all_done = False
-    if all_done and not force:
-        # 跳过分支也要过一遍纪要旁挂：纪要往往在转写之后才写出来，
-        # 只挂在出稿路径上会让「转写完成后补写的纪要」永远等不到导出，除非 --force 全重跑。
-        # 素材目录始终传入，纪要在录音目录时也能被发现（v1.23.0 纪要交付口径）。
-        handle_minutes_sidecars(stem_dir, media.parent, out_stem,
-                                stem_dir / f"{out_stem}.md")
-        if opts.get("clean"):
-            removed = clean_intermediates(stem_dir)
-            if removed:
-                print(f"[清理] {media.stem}：移除中间件 {len(removed)} 个（--clean）")
         if opts.get("flat"):
-            flatten_outputs(stem_dir, media, out_stem)
+            for ext in extensions:
+                target = dest / (out_stem + ext)
+                if target.exists() and previous.get("published", {}).get(ext) != state.file_hash(target):
+                    raise RuntimeError(f"平铺目标已存在且归属不明或已手工修改，已保留 {target}")
+        ready = md.is_file() and (article_skill() is None or (dest / (out_stem + ".docx")).is_file())
+        for ext in requested:
+            expected = state.digest([job, state.alignment_key(opts) if ext != ".rttm" else None])
+            if previous.get("extras", {}).get(ext) != expected:
+                opts["_new_subs"] = True
+            if not (dest / (out_stem + ext)).is_file():
+                opts["_new_subs"] = True
+                ready = False
+        all_done = ready and not opts["_refresh"] and not opts.get("_new_subs")
+        if not force and (opts["_refresh"] or not md.is_file()):
+            for ext in (".md", ".docx"):
+                target = stem_dir / (out_stem + ext)
+                if target.is_file() and state.file_hash(target) != previous.get("files", {}).get(ext):
+                    raise RuntimeError(f"已有手工修改，已保留 {target}，请换输出目录")
+    else:
+        all_done = (stem_dir / "人声.wav").exists() if no_separate or opts.get("split_channels") else separated and same_model
+    if do_asr and opts.get("flat") and not opts["_refresh"] and not force:
+        for ext in extensions:
+            src = stem_dir / (out_stem + ext)
+            if ext == ".docx" and not (dest / src.name).exists() and src.is_file():
+                state.publish_flat(src, dest / src.name)
+                previous.setdefault("published", {})[ext] = state.file_hash(src)
+                _write_json(stamp, previous)
+    if all_done and not force:
+        if do_asr:
+            handle_minutes_sidecars(stem_dir, media.parent, out_stem, md)
+            if opts.get("clean"):
+                clean_intermediates(stem_dir)
         return "skip"
     stem_dir.mkdir(parents=True, exist_ok=True)
 
     # 音轨预检：无音轨的文件要到拆轨阶段才失败，而 ffmpeg 的原始输出会把真原因埋在末尾，
     # 这里提前给出可理解的结论
-    if not probe_audio_codec(media):
+    codec = probe_audio_codec(media)
+    if not codec:
         what = ("音频文件无法解析音轨（可能损坏或不是有效音频）" if is_audio
                 else "视频里没有音轨")
         raise AudioTrackMissing(what)
@@ -1677,7 +1611,7 @@ def separate_one(media: Path, out_dir: Path, force: bool, do_asr: bool = True,
     # 1) FFmpeg 拆轨（仅视频输入；音频输入源即完整音频，跳过）
     if not is_audio:
         video_out = stem_dir / f"无声视频{media.suffix}"
-        audio_ext = AUDIO_EXT.get(probe_audio_codec(media), ".mka")
+        audio_ext = AUDIO_EXT.get(codec, ".mka")
         audio_out = stem_dir / f"完整音轨{audio_ext}"
         if force or not video_out.exists():
             print(f"[拆轨] {media.name}：提取视频流（无损 copy）")
@@ -1714,48 +1648,63 @@ def separate_one(media: Path, out_dir: Path, force: bool, do_asr: bool = True,
         # 分离前对原始素材粗估信噪比（分位法；校准：纯人声 25.9 dB、人声+0.15 粉噪 14.6 dB），
         # 明显纯净时提示可 --no-separate 省 Demucs。只提示不自动跳——判据是相对估计，
         # 误判的代价是转写变差，宁多跑一次分离（与已证伪的「人声/背景音能量差」判据不同）。
-        probe = decode_16k_mono_tmp(media)
+        probe = None if opts.get("auto_separate") else decode_16k_mono_tmp(media)
         if probe is not None:
             snr0 = estimate_snr_db(probe)
             probe.unlink(missing_ok=True)
             if snr0 is not None and snr0 >= 25:
                 print(f"[提示] {media.name}：原始素材估计信噪比约 {snr0:.0f} dB（较纯净），"
                       f"可加 --no-separate 跳过 Demucs 提速")
-        tmp = out_dir / "_demucs_tmp"
-        shutil.rmtree(tmp, ignore_errors=True)
-        print(f"[分离] {media.name}：Demucs({demucs_model}) 人声/背景音分离（GPU，耗时随时长增长）")
-        # demucs 的进度条有实际参考价值，始终实时透传（不捕获）
-        # HF_HUB_OFFLINE=1：demucs 默认先试 HuggingFace 元数据（不可达时重试约 30 秒才失败回落
-        # 官方源）；离线模式使其立即失败并直接走 dl.fbaipublicfiles.com 兜底，省等待
-        run_child([demucs_bin, "-n", demucs_model, "--two-stems=vocals",
-                   "-o", str(tmp), str(media)], verbose=True,
-                  env=child_env(HF_HUB_OFFLINE="1"))
-        # demucs 固定输出 vocals.wav / no_vocals.wav，移入输出目录时改成自说明中文名
-        rename = {"vocals.wav": "人声.wav", "no_vocals.wav": "背景音.wav"}
-        # demucs 把模型名写进输出子目录，单模型与 bag 都取实际目录名，避免硬编码
-        produced = [d for d in (tmp.iterdir()) if d.is_dir()] if tmp.is_dir() else []
-        src_dir = produced[0] if produced else (tmp / demucs_model)
-        for f in (src_dir / media.stem).glob("*.wav"):
-            shutil.move(str(f), str(stem_dir / rename.get(f.name, f.name)))
-        shutil.rmtree(tmp, ignore_errors=True)
+        with tempfile.TemporaryDirectory(dir=out_dir, prefix="_demucs_") as scratch:
+            tmp = Path(scratch)
+            print(f"[分离] {media.name}：Demucs({demucs_model}) 人声/背景音分离（GPU，耗时随时长增长）")
+            # demucs 的进度条有实际参考价值，始终实时透传（不捕获）
+            # HF_HUB_OFFLINE=1：demucs 默认先试 HuggingFace 元数据（不可达时重试约 30 秒才失败回落
+            # 官方源）；离线模式使其立即失败并直接走 dl.fbaipublicfiles.com 兜底，省等待
+            run_child([demucs_bin, *(["--device", "cuda:0"] if opts.get("require_gpu") else []), "-n", demucs_model, "--two-stems=vocals",
+                       "-o", str(tmp), str(media)], verbose=True,
+                      env=child_env(HF_HUB_OFFLINE="1"))
+            # demucs 固定输出 vocals.wav / no_vocals.wav，移入输出目录时改成自说明中文名
+            rename = {"vocals.wav": "人声.wav", "no_vocals.wav": "背景音.wav"}
+            # demucs 把模型名写进输出子目录，单模型与 bag 都取实际目录名，避免硬编码
+            produced = [d for d in (tmp.iterdir()) if d.is_dir()] if tmp.is_dir() else []
+            src_dir = produced[0] if produced else (tmp / demucs_model)
+            for f in (src_dir / media.stem).glob("*.wav"):
+                shutil.move(str(f), str(stem_dir / rename.get(f.name, f.name)))
         marker.write_text(demucs_model, encoding="utf-8")
         # 曾想用「人声与背景音的能量差」自动判断素材本来就干净（好提示用户跳过分离），
         # 对照实验证明不可行：纯人声 TTS 差值 15.1 dB、人声+440Hz 背景乐 12.7 dB，
         # 两者只差 2.4 dB，该判据区分不出有没有背景，故不实现（避免给出误导性建议）。
-        # 需要跳过分离时仍由用户手动加 --no-separate。
+        # 默认仍保留分离，自动判断需显式开启。
 
     # 3) 人声转文字 + 文章/纪要排版（--no-asr 可跳过）
     if do_asr:
         result = transcribe_and_write_article(stem_dir, media.stem, force, meeting, opts,
                                               media_dir=media.parent)
-        # resrt=只补字幕：不触发 --flat 的目录清理（md/docx 早就摊出去了或本就在原位），
-        # 但 --clean 该照做，否则补字幕顺带留下的中间件会一直占盘
-        if opts.get("clean") and result in ("done", "redocx", "resrt"):
-            removed = clean_intermediates(stem_dir)
-            if removed:
-                print(f"[清理] {media.stem}：移除中间件 {len(removed)} 个（--clean）")
-        if opts.get("flat") and result in ("done", "redocx"):
-            flatten_outputs(stem_dir, media, out_stem)
+        if result in ("done", "redocx", "resrt"):
+            if result == "resrt" and article_skill() and not (stem_dir / (out_stem + ".docx")).exists():
+                render_docx(md, stem_dir / (out_stem + ".docx"), stem_dir, bool(opts.get("verbose")))
+            if opts.get("flat"):
+                flatten_outputs(stem_dir, media, out_stem, extensions)
+            record = {"job": job, "extras": {}, "files": {}, "published": previous.get("published", {})}
+            if result in ("resrt", "redocx"):
+                record["files"] = previous.get("files", {})
+                if (result == "redocx" or ".docx" not in record["files"]) and md.with_suffix(".docx").is_file():
+                    record["files"][".docx"] = state.file_hash(md.with_suffix(".docx"))
+            else:
+                for ext in (".md", ".docx"):
+                    target = stem_dir / (out_stem + ext)
+                    if target.is_file():
+                        record["files"][ext] = state.file_hash(target)
+            for ext in extensions:
+                target = dest / (out_stem + ext)
+                if target.is_file():
+                    if opts.get("flat"):
+                        record["published"][ext] = state.file_hash(target)
+                    record["extras"][ext] = state.digest([job, state.alignment_key(opts) if ext != ".rttm" else None])
+            _write_json(stamp, record)
+            if opts.get("clean"):
+                clean_intermediates(stem_dir)
         return result
     return "done"
 
@@ -1841,6 +1790,11 @@ def main():
                     help="目录监视模式：持续扫 DIR，发现新素材（大小稳定后）自动跑完整管线；"
                          "本进程只做投递，实际转写起子进程。幂等由管线自身的完成判定与缓存键保证")
     ap.add_argument("-o", "--output", help="输出目录（默认 <输入>/separated_out）")
+    ap.add_argument("--require-gpu", action="store_true",
+                    default=os.environ.get("AV2M_REQUIRE_GPU") == "1",
+                    help="先实测 CUDA，失败立即停止，禁止自动回落 CPU")
+    ap.add_argument("--auto-separate", action="store_true",
+                    help="仅对估计信噪比至少 35 dB 的纯音频跳过 Demucs，不确定时保留分离")
     ap.add_argument("--force", action="store_true", help="已处理过的也重跑")
     ap.add_argument("--no-asr", action="store_true", help="只拆轨+人声分离，不转写不生成文稿")
     ap.add_argument("--no-separate", action="store_true",
@@ -1919,7 +1873,7 @@ def main():
                          "auto=输出目录 speaker_db.json（有则复用无则建库、命中自动更新）；也可给显式 JSON 路径")
     ap.add_argument("--replace", default=None,
                     help="专名/错词确定性纠错（如 '小蜜=>小米,开饭时间=>开放时间'）——"
-                         "比 --hotwords 的 prompt 偏置可靠；变更后自动用新缓存重转")
+                         "比 --hotwords 的 prompt 偏置可靠；变更后可用原始识别缓存重出稿")
     ap.add_argument("--denoise", action="store_true",
                     help="转写前跑 ZipEnhancer 降噪（仅真实含 BGM/强噪素材；干净素材不加更好）")
     ap.add_argument("--vad", choices=["auto", "fsmn", "firered"], default="auto",
@@ -1932,7 +1886,7 @@ def main():
                          # argparse 会对 help 做 % 格式化，字面百分号须写成 %%
                          "AED 的方言精度明显低于普通话（CER 2.89%% vs 方言集均值 11.55%%）")
     ap.add_argument("--max-line", type=int, default=None,
-                    help="单条字幕最大字数（默认 28，配合 --srt 使用）")
+                    help="单条字幕最大字数（至少 8，默认 28，配合 --srt / --vtt 使用）")
     ap.add_argument("--merge-gap", type=int, default=None,
                     help="相邻同说话人合并间隔 ms（默认 800，0 关闭）")
     ap.add_argument("--asr-extra", default=None,
@@ -1965,8 +1919,7 @@ def main():
                          "日期取录音文件名里的 8 位录制日；不给则沿用「会议原文-<录音名>」。"
                          "纪要沿用同一主题命名，由会话内 AI 按此规则落盘")
     ap.add_argument("--flat", action="store_true",
-                    help="平铺输出：成稿直接放到素材同目录，并删除工作子目录"
-                         "（含中间件、md 底稿、.demucs_model 标记与拆轨产物）")
+                    help="成稿另存素材同目录，保留 md 与缓存。加 --clean 清理中间件")
     ap.add_argument("--log", action="store_true",
                     help="把本次运行输出追加写入 <输出目录>/run.log，便于批量跑完回溯")
     ap.add_argument("--replace-file", nargs="?", const="auto", default=None,
@@ -1979,6 +1932,12 @@ def main():
                          "进度与日志仍走 stderr，人类可读输出默认不变。"
                          "退出码固定：0 成功 / 1 有素材失败 / 2 参数错误 / 20 输入不存在 / 30 参数冲突")
     args = ap.parse_args()
+    if args.max_line is not None and args.max_line < 8:
+        emit_error(args.json_out, EXIT_USAGE, "--max-line 至少为 8，避免短句硬切失效")
+        return EXIT_USAGE
+    if args.auto_separate and args.no_separate:
+        emit_error(args.json_out, EXIT_CONFLICT, "--auto-separate 与 --no-separate 互斥")
+        return EXIT_CONFLICT
     if args.meeting and args.no_diarize:
         emit_error(args.json_out, EXIT_CONFLICT,
                    "--meeting 需要说话人分离产出说话人标签，不能与 --no-diarize 同用")
@@ -2045,7 +2004,8 @@ def main():
             out_abs = out_dir
         medias = sorted(
             p for p in src.rglob("*")
-            if p.suffix.lower() in MEDIA_EXTS and not _is_under(p, out_abs))
+            if p.is_file() and p.suffix.lower() in MEDIA_EXTS and not _is_under(p, out_abs)
+            and not (p.parent / ".av-source.json").is_file())
     if not medias:
         emit_error(args.json_out, EXIT_INPUT_MISSING, "没找到视频/音频文件")
         return EXIT_INPUT_MISSING
@@ -2065,14 +2025,14 @@ def main():
     else:
         diarize_engine = args.diarize_engine
     # auto 持久化文件：声纹库仍放输出目录（跨素材共享）；纠错词典与热词表改放管线根目录固定位置
-    # ——平铺模式（--flat）会删除整个工作子目录，词典放输出目录会被一并删掉、积累失效。
+    # 项目级词表跨素材复用。
     speaker_db_arg = str(out_dir / "speaker_db.json") if args.speaker_db == "auto" else args.speaker_db
     default_dict = SCRIPT_DIR / "replace_dict.txt"
     if args.replace_file is None:
         # 未显式指定时：固定词典存在则自动加载（无需每次带参数）
         replace_file_arg = str(default_dict) if default_dict.is_file() else None
     elif args.replace_file == "auto":
-        replace_file_arg = str(default_dict)
+        replace_file_arg = str(default_dict) if default_dict.is_file() else None
     else:
         replace_file_arg = args.replace_file
     replace_save_arg = str(default_dict) if args.replace_save == "auto" else args.replace_save
@@ -2084,13 +2044,22 @@ def main():
                      if ln.strip() and not ln.startswith("#")]
             if words:
                 args.hotwords = ",".join(words)
-    # 纠错词典内容哈希进缓存指纹：词典更新后旧缓存不复用，保证修正结果一致
+    # 引擎内纠错需要单独的识别缓存，普通替换只影响成稿。
     dict_hash = None
     if replace_file_arg:
         try:
             dict_hash = hashlib.sha256(Path(replace_file_arg).read_bytes()).hexdigest()[:8]
         except OSError:
             dict_hash = None
+    # 普通确定性替换留在出稿层，--fuzzy / 写回词典保留引擎原有行为。
+    rules = []
+    if not args.replace_save and not args.asr_extra:
+        try:
+            rules = state.corrections(replace_file_arg, args.replace)
+        except (OSError, UnicodeError) as exc:
+            emit_error(args.json_out, EXIT_USAGE, f"无法读取纠错词典 {exc}")
+            return EXIT_USAGE
+        args.replace = replace_file_arg = dict_hash = None
     # 额外 ASR 参数：显式项 + --asr-extra 合并，统一进命令行与缓存键
     # VAD 后端先在这里解析成确定名字：子进程的 auto 会按它自己的 --diarize 判断，
     # 而管线这里还知道 no_diarize，两处判断口径必须统一在管线这一侧，否则
@@ -2135,7 +2104,21 @@ def main():
             emit_error(args.json_out, EXIT_USAGE,
                        f"--asr-extra 不允许传入管线保留参数：{bad}")
             return EXIT_USAGE
-    opts = {"threshold": args.threshold, "diarize_engine": diarize_engine,
+    gpu = {}
+    if args.require_gpu:
+        if any(t.split("=")[0] == "--device" for t in extra):
+            emit_error(args.json_out, EXIT_CONFLICT, "--require-gpu 不允许额外指定设备")
+            return EXIT_CONFLICT
+        try:
+            gpu = state.require_cuda()
+        except RuntimeError as exc:
+            emit_error(args.json_out, EXIT_FAILED, str(exc))
+            return EXIT_FAILED
+        os.environ["AV2M_REQUIRE_GPU"] = "1"
+        print(f"[GPU] {gpu['gpu']} | {gpu['torch']} | cuda:0", file=sys.stderr)
+    opts = {"auto_separate": args.auto_separate, "corrections": rules, "require_gpu": args.require_gpu,
+            "min_dur": args.min_dur, "max_cps": args.max_cps,
+            "threshold": args.threshold, "diarize_engine": diarize_engine,
             "hotwords": args.hotwords, "names": args.names, "srt": args.srt, "vtt": args.vtt,
             "engine": args.asr_engine if args.asr_engine != "qwen" else None,
             "extra": extra, "verbose": args.verbose, "clean": args.clean,
@@ -2181,10 +2164,20 @@ def main():
         item_t0 = time.time()
         print(f"\n[{idx}/{total}] {v.name}")
         status, detail = "failed", None
+        work_root = out_dir
+        runtime = {}
         try:
-            r = separate_one(v, out_dir, args.force, do_asr=not args.no_asr,
-                             meeting=args.meeting, opts=opts,
-                             no_separate=args.no_separate)
+            direct = args.no_separate or args.split_channels
+            if args.auto_separate and not direct and v.suffix.lower() in AUDIO_EXTS:
+                snr = estimate_snr_db(v)
+                direct = snr is not None and snr >= 35
+                print(f"[自动分离] {v.name} 信噪比 {snr} dB，{'跳过' if direct else '使用'} Demucs")
+            mode = "split" if args.split_channels else "direct" if direct else args.demucs_model
+            work_root, _ = state.workspace(v, out_dir, mode)
+            runtime["separation"] = mode
+            r = separate_one(v, work_root, args.force, do_asr=not args.no_asr,
+                             meeting=args.meeting, opts=dict(opts, runtime=runtime),
+                             no_separate=direct)
             status = r
             if r == "skip":
                 skip += 1
@@ -2194,13 +2187,13 @@ def main():
                 print(f"[无人声] {v.name}（转写为空，仅出拆轨+分离件）")
             elif r == "redocx":
                 redocx += 1
-                print(f"[补排版] {v.name} → {out_dir / v.stem}")
+                print(f"[补排版] {v.name} → {work_root / v.stem}")
             elif r == "resrt":
                 resrt += 1
-                print(f"[补字幕] {v.name} → {out_dir / v.stem}")
+                print(f"[补字幕] {v.name} → {work_root / v.stem}")
             else:
                 ok += 1
-                print(f"[完成] {v.name} → {out_dir / v.stem}")
+                print(f"[完成] {v.name} → {work_root / v.stem}")
         except AudioTrackMissing as e:
             # 素材本身没有音轨（或音频损坏）：不算处理失败，单独归类
             invalid += 1
@@ -2218,7 +2211,9 @@ def main():
             else:
                 print(f"[失败] {v.name}：{e}")
         except KeyboardInterrupt:
-            print("\n用户中断"); break
+            print("\n用户中断")
+            fail += 1
+            break
         except Exception as e:
             # 兜底：缺 ffmpeg/demucs（FileNotFoundError）、缓存 JSON 损坏等不再中断整批
             fail += 1
@@ -2227,8 +2222,31 @@ def main():
             print(f"[失败] {v.name}：{detail}")
         seconds = round(time.time() - item_t0, 1)
         print(f"    用时 {seconds} 秒（{idx}/{total}）")
-        items.append(manifest_item(v, out_dir, status, detail, seconds,
-                                   topic=args.topic))
+        item = manifest_item(v, work_root, status, detail, seconds, topic=args.topic)
+        if status in ("failed", "no_audio_track", "novoice") or args.no_asr:
+            item["artifacts"] = []
+        else:
+            current = output_stem(v, args.meeting or args.split_channels, args.topic)
+            wanted = {".md", ".docx"} | {"." + e for e in ("vtt", "srt", "rttm") if opts.get(e)}
+            item["artifacts"] = [a for a in item["artifacts"] if Path(a).stem == current
+                                 and Path(a).suffix in wanted]
+            if args.flat:
+                item["artifacts"] = [str(v.parent / Path(a).name) if Path(a).suffix != ".md"
+                                     and (v.parent / Path(a).name).is_file() else a
+                                     for a in item["artifacts"]]
+        item["runtime"] = runtime
+        item["work_dir"] = str(work_root / v.stem)
+        if args.meeting and status in ("done", "resrt", "redocx", "skip"):
+            name = output_stem(v, True, args.topic)
+            source = work_root / v.stem / (name + ".md")
+            if source.is_file():
+                found = _find_minutes(source.parent, v.parent, name)
+                item["minutes"] = {"source": str(source), "skill": "meeting-notes-expert",
+                                   "status": "found" if found else "awaiting_summary",
+                                   "target": str(found or source.with_name(
+                                       ("纪要-" if name.startswith("原文-") else "会议纪要-")
+                                       + name.split("-", 1)[1] + ".md"))}
+        items.append(item)
 
     elapsed = time.time() - run_t0
     print(f"\n汇总：完成 {ok} / 补排版 {redocx} / 补字幕 {resrt} / 无人声 {novoice} / 跳过 {skip} / 失败 {fail}"
@@ -2243,18 +2261,20 @@ def main():
     try:
         manifest = {
             "schema_version": 1,
+            "gpu_check": gpu,
             "run_started_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(run_t0)),
             "duration_seconds": round(elapsed, 1),
             "output_dir": str(out_dir),
             "summary": {"completed": ok, "redocx": redocx, "resrt": resrt, "novoice": novoice,
                         "skipped": skip, "failed": fail, "no_audio_track": invalid},
-            "options": {k: opts.get(k) for k in ("engine", "diarize_engine", "hotwords",
-                                                 "names", "demucs_model", "no_diarize")
+            "options": {k: opts.get(k) for k in ("engine", "diarize_engine", "require_gpu",
+                                                 "auto_separate", "demucs_model", "no_diarize")
                         if opts.get(k) not in (None, False)},
             "items": items,
         }
-        (out_dir / "manifest.json").write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        manifest["options"]["engine"] = args.asr_engine
+        _write_json(out_dir / "manifest.json", manifest)
         print(f"[清单] 已写入 {out_dir / 'manifest.json'}")
     except OSError as e:
         print(f"[提示] 运行清单写入失败（不影响成稿）：{e}", file=sys.stderr)

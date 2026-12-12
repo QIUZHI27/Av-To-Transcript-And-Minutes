@@ -113,7 +113,7 @@ def main() -> int:
         mod.flatten_outputs(stem_dir, media, "转写文稿-录音")
         check("有成稿时 docx 搬到素材目录",
               (work / "转写文稿-录音.docx").is_file(), "docx 未搬出")
-        check("有成稿时工作目录被清理", not stem_dir.exists(), "工作目录残留")
+        check("平铺后保留工作底稿", (stem_dir / "转写文稿-录音.md").read_text(encoding="utf8") == "# x\n")
 
     # ---- 目录扫描必须排除输出目录 ----
     # 默认输出落在 <输入>/separated_out，其拆轨产物同为 MEDIA_EXTS；不排除的话

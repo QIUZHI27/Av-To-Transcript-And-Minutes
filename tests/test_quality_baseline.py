@@ -155,14 +155,11 @@ def _der_simple(ref_segs, hyp_segs):
 
 
 def find_hyp_json(media: Path):
-    """管线产物布局是 <out_dir>/<media_stem>/转写结果*.json（两层层级）。
-    不用 --flat：回归要读结构化 json，平铺收尾会连它一起删掉。"""
-    work = FIXTURES / media.stem / media.stem
-    cands = [c for c in work.glob("转写结果*.json") if not c.name.endswith(".ref.json")]
-    if not cands:
-        # 兜底：布局万一调整过，退回递归找，别让回归因路径变化误报管线失败
-        cands = [c for c in (FIXTURES / media.stem).rglob("转写结果*.json")
-                 if not c.name.endswith(".ref.json")]
+    """只读取本次清单对应的目录，避免误取同名旧样本。"""
+    root = FIXTURES / media.stem
+    item = json.loads((root / "manifest.json").read_text(encoding="utf8"))["items"][0]
+    work = Path(item["work_dir"])
+    cands = list(work.glob("转写结果*.json"))
     return max(cands, key=lambda p: p.stat().st_mtime) if cands else None
 
 
@@ -201,14 +198,15 @@ def test_dialog_der(der_max):
     check("分出 2 个说话人", got_spk == 2, f"实得 {got_spk}")
 
     d = der(ref_segs, hyp_segs)
+    print(f"  DER={d}")
     check(f"DER ≤ {der_max}", d is not None and d <= der_max, f"DER={d}")
 
     # 文本正确性：TTS 原文里的关键数字必须出现（转写质量的最低底线）。
     # 中文数字与阿拉伯数字的写法差异不算识别错误：云端引擎会把"百分之十五"
-    # 规范成"12.3%"这类写法（用旧版代码跑同一素材同样如此，非本次改动引入），
+    # 规范成"15%"这类写法，
     # 因此断言按数值语义比对，而不是只认字面读法。
     text = "".join(l.get("text", "") for l in lines)
-    for kw, numeric in (("百分之十五", ("15%", "15％", "12.3%")),
+    for kw, numeric in (("百分之十五", ("15%", "15％")),
                         ("百分之二十三", ("23%", "23％")),
                         ("库存周转率", ())):
         ok = (kw in text or norm_text(kw) in norm_text(text)
@@ -246,6 +244,7 @@ def test_single_cer(cer_max):
     hyp = "".join(l.get("text", "") for l in lines) if lines else (payload.get("text") or "")
     ref = "今天讨论三件事，第一是季度目标，第二是人员安排，第三是预算调整。"
     c = cer(ref, hyp)
+    print(f"  CER={c}")
     check(f"CER ≤ {cer_max}", c is not None and c <= cer_max, f"CER={c}  hyp={hyp[:50]}")
     check("转写非空", bool(norm_text(hyp)), repr(hyp[:30]))
 

@@ -20,7 +20,24 @@
 python av_to_transcript_and_minutes.py <视频/音频文件或文件夹> [-o 输出目录] [--meeting] [--srt] …
 ```
 
-v2.7 ｜ Windows / Linux / macOS ｜ Python 3.10+ ｜ FFmpeg 需在 PATH
+v2.8.0 ｜ Windows / Linux / macOS ｜ Python 3.10+ ｜ FFmpeg 需在 PATH
+
+## Windows 本地使用
+
+双击根目录的 **会议转写.cmd** 选择音视频，或把文件、文件夹拖到脚本上。使用项目的 Python、Qwen 和 GPU，输出保存在素材旁的 `separated_out`。多选文件依次处理，目录输入共用一次管线运行。目录内同名素材、替换过内容的录音或切换人声处理模式时，程序会按来源另建 `source-<摘要>` 子目录。首次处理旧版目录也会另存，请通过清单查找新文件。
+
+- 会议入口强制检查 CUDA。命令行可传 `--require-gpu` 或设置 `AV2M_REQUIRE_GPU=1`。未启用保护时保留原有设备选择行为。
+- 入口对音频启用 `--auto-separate`，20 ms 帧的 90% 与 10% 分位电平相差至少 35 dB 时跳过 Demucs。这个启发式判断不能区分背景音乐和人声。含音乐的素材建议直接用命令行默认分离，纯人声可显式用 `--no-separate`。视频在自动模式下仍做人声分离。
+- `manifest.json` 记录最近一次运行。每项的 `work_dir` 指向实际工作目录，`runtime` 记录分离方式、缓存或推理状态。本地识别时的峰值是该 ASR 进程的 PyTorch 分配量，不包含独立 Demucs 进程。`minutes` 标明提炼原文与目标稿名，交由 AI 按 meeting-notes-expert 生成纪要。再次运行时只校验精确同名的关联纪要。
+- `--flat` 另存 Word 和请求的字幕或说话人日志，保留工作目录及 Markdown。`--clean` 可清理可重建中间件。已有成稿手工修改后，建议改用新的输出目录。`--force` 会覆盖工作目录中的成稿。
+- 普通 `--replace` 和词典中的显式替换可从原始识别缓存重出稿，原始 JSON 仍保留识别文本。配合 `--asr-extra` 或 `--replace-save` 时沿用引擎内纠错。`--max-line` 最小值为 8。跨字幕边界的长词可能需要人工复核。
+
+复现本机的可选依赖组合可运行以下命令。AED 还需要本机 FireRedASR2S 源码与模型，MCP 服务需单独配置。
+
+~~~powershell
+uv sync --locked --python 3.12 --extra mcp --extra aed --extra fuzzy
+.\.venv\Scripts\python.exe av_to_transcript_and_minutes.py "录音.wav" --meeting --require-gpu --auto-separate
+~~~
 
 ## 核心能力
 
@@ -57,7 +74,7 @@ v2.7 ｜ Windows / Linux / macOS ｜ Python 3.10+ ｜ FFmpeg 需在 PATH
 
 ### 专名质量
 
-根目录放 `hotwords.txt`（热词，每行一个）与 `replace_dict.txt`（纠错词典，每行 `错=>对`）即自动加载，无需参数。热词走识别阶段偏置，词典走识别后确定性替换，内容都进缓存指纹，改动后旧缓存自动不复用。
+根目录放 `hotwords.txt`（热词，每行一个）与 `replace_dict.txt`（纠错词典，每行 `错=>对`）即自动加载，无需参数。热词走识别阶段偏置，词典走识别后确定性替换，热词变化会重新识别，普通替换变化只需重出稿。
 
 `--replace` 做临时确定性替换，`--replace-save` 把本次条目合并写回词典，专名修正可跨次积累。同音异字可配 `--asr-extra "--fuzzy"` 启用拼音模糊匹配（需 pypinyin 与 rapidfuzz）。模板见 `*.example.txt`。
 
@@ -66,7 +83,7 @@ v2.7 ｜ Windows / Linux / macOS ｜ Python 3.10+ ｜ FFmpeg 需在 PATH
 ### 批量、续跑与可观测
 
 - 输入文件夹时递归处理所有音视频；单个失败只计一次并继续，收尾退出码非零
-- 转写结果按参数指纹缓存，阈值、热词、人名、识别引擎、额外 ASR 参数、词典内容、响度归一化状态任一不同即互不复用
+- 转写结果按识别参数缓存，改姓名和普通纠错只重新出稿，字幕参数变化只重新对齐
 - 长音频分批转写，每批完成即原子落盘，中途 OOM 或断电后重跑只补未完成批（`--asr-extra "--no-resume"` 关闭）
 - 批量时拉起常驻转写子进程，主引擎只加载一次；worker 异常自动回退逐文件子进程
 - `--watch DIR` 目录监视，发现新素材（大小稳定后）自动跑完整管线
@@ -362,7 +379,7 @@ MCP 暴露 10 个工具，覆盖从投递到验收的完整链路：
 
 三个设计要点：
 
-- **参数自描述**。`transcribe_start` 的 `options` 是 Pydantic 模型，22 个字段的类型与合法枚举值全部进 `inputSchema`，`additionalProperties: false`。agent 拼错参数在 schema 校验阶段就失败，不必等运行时。
+- **参数自描述**。`transcribe_start` 的 `options` 是 Pydantic 模型，24 个字段的类型与合法枚举值全部进 `inputSchema`，`additionalProperties: false`。agent 拼错参数在 schema 校验阶段就失败，不必等运行时。
 - **结构化输出**。每个工具声明 `outputSchema` 并返回结构化结果，字段名是稳定契约。工具还带 `readOnlyHint`/`destructiveHint`/`idempotentHint` 注解，将来要做只读模式可直接按注解过滤注册。
 - **大结果不塞上下文**。成稿挂在 `meeting://{stem}/transcript`、`/minutes`、`/timeline` 三个资源模板上，agent 按需读取；逐段内容用分页，不会把上万字稿件一次压进对话。
 

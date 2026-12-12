@@ -1,6 +1,6 @@
 [project]
 name = "av-to-transcript-and-minutes"
-version = "2.6.0"
+version = "2.8.0"
 description = "音视频 → 转写文稿 / 会议纪要：拆轨、人声分离、说话人分离、转写、字幕、ITN、docx 一条命令"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -31,6 +31,10 @@ cloud = ["dashscope", "requests", "oss2"]
 # 1.x 的 FastMCP 与 2.x 的 MCPServer 都已适配（见 build_server 的兼容导入）。
 # 上限卡 3.0：若 3.x 再改一次类名，宁可装不上，也不要装上了却静默起不来。
 mcp = ["mcp>=1.0,<3.0"]
+aed = [
+    "kaldi-native-fbank>=1.15,<2",
+    "textgrid>=1.5,<2",
+]
 
 [tool.uv]
 # 本仓库是脚本集合不是可安装包：uv 只负责按本文件解析并锁定依赖，不构建 wheel。

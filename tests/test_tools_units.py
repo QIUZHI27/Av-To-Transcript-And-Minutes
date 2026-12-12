@@ -537,7 +537,9 @@ def test_mcp_tool_contracts():
     ts = by_name["transcribe_start"]
     defs = ts.parameters.get("$defs") or {}
     opts = defs.get("TranscribeOptions") or {}
-    check("options 展开为具名字段", len(opts.get("properties") or {}) == 22,
+    props = opts.get("properties") or {}
+    check("GPU 与自动分离可显式设置", {"require_gpu", "auto_separate"} <= set(props))
+    check("options 展开为具名字段", len(props) == 24,
           str(len(opts.get("properties") or {})))
     check("options 禁止额外字段", opts.get("additionalProperties") is False)
 
@@ -708,12 +710,13 @@ def test_cli_json_contract():
 
 
 def test_mcp_minutes_tools():
-    print("[16] MCP：纪要导出与评测工具（真实样例）")
+    print("[16] MCP：纪要导出与评测工具（兼容历史行动项表）")
     import mcp_server as m
 
     sample = ROOT / "samples" / "会议纪要.md"
-    if not sample.is_file():
-        print("  SKIP 缺少 samples/会议纪要.md")
+    import minutes_quality
+    if minutes_quality._skill_dir() is None:
+        print("  SKIP 未安装纪要校验器")
         return
     if not _has_mcp_sdk():
         print("  SKIP 未安装 mcp SDK（uv sync --extra mcp）")
@@ -722,6 +725,30 @@ def test_mcp_minutes_tools():
     server = m.build_server()
     with tempfile.TemporaryDirectory() as td:
         out = Path(td) / "minutes.json"
+        if not sample.is_file():
+            sample = Path(td) / "会议纪要.md"
+            sample.write_text("""# 会议纪要：试运行
+
+## 会议结论
+
+同意启动试运行。
+
+## 关键决策
+
+- 先上线测试环境。
+
+## 会议内容
+
+### 试运行安排
+
+测试组负责记录结果。
+
+## 待办事项
+
+| 序号 | 待办事项 | 责任人/责任部门 | 完成时间 | 优先级 | 状态 | 备注 |
+|---|---|---|---|---|---|---|
+| 1 | 记录试运行结果 | 测试组 | 周五 | 中 | 未开始 | 出处：00:10 测试组 |
+""", encoding="utf8")
         # 导出：必须真产出 JSON 且计数回填，agent 不必解析 stdout
         fn = server._tool_manager.get_tool("export_minutes").fn
         r = fn(minutes=str(sample), out=str(out))

@@ -54,11 +54,8 @@ import argparse, atexit, json, os, re, shutil, sys, tempfile, time
 from pathlib import Path
 import numpy as np
 
-# 显存碎片优化(前瞻):expandable_segments 可减少长音频批量推理下 PyTorch 缓存分配器的
-# 碎片虚高;2026-10-11 实测 Windows 暂不支持(告警 "not supported on this platform" 后
-# 回落默认分配器,无副作用,每进程一条告警),保留此设置待 PyTorch 支持后自动生效。
-# 须在 torch 初始化前设置,用户已显式设置时不覆盖
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+if os.name != "nt":
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 REPO_ID = "Qwen/Qwen3-ASR-1.7B-hf"
 MS_CACHE = Path(os.path.expanduser("~")) / ".cache" / "modelscope" / "models" / "Qwen--Qwen3-ASR-1.7B-hf" / "snapshots" / "master"
@@ -364,7 +361,7 @@ def analyze_emotion(audio_path, device):
     try:
         from funasr import AutoModel
         emo = AutoModel(model="iic/emotion2vec_plus_large", device=device, disable_update=True)
-        r = emo.generate(input=str(audio_path), cache={}, granularity="utterance")
+        r = emo.generate(input=audio_array(audio_path), fs=16000, cache={}, granularity="utterance")
         pairs = sorted(zip(r[0]["labels"], r[0]["scores"]), key=lambda x: -x[1])[:3]
         return [{"label": str(l), "score": round(float(s), 4)} for l, s in pairs]
     except Exception as e:
@@ -1008,6 +1005,14 @@ def resolve_vad_backend(choice, for_diarization=False):
     return "fsmn" if for_diarization else "firered"
 
 
+def audio_array(path):
+    """FunASR 直接读取 16 kHz 数组，绕开 Windows 上依赖 FFmpeg 共享库的 TorchCodec。"""
+    if not isinstance(path, (str, Path)) or not Path(path).is_file():
+        return path
+    import librosa
+    return librosa.load(str(path), sr=16000, mono=True)[0]
+
+
 def run_vad(audio_path, backend, device):
     """返回 [[start_ms, end_ms], ...]；fsmn 走 funasr，firered 走 fireredvad"""
     if backend == "firered":
@@ -1042,7 +1047,7 @@ def run_vad(audio_path, backend, device):
     # 聚类」于是静默退化成单说话人，会议原文丢失全部说话人标签。显式传值时动态逻辑自动关闭。
     vad = AutoModel(model="fsmn-vad", device=device, disable_update=True,
                     max_end_silence_time=VAD_MAX_END_SILENCE_MS)
-    return [[int(s), int(e)] for s, e in vad.generate(input=str(audio_path))[0]["value"]]
+    return [[int(s), int(e)] for s, e in vad.generate(input=audio_array(audio_path), fs=16000)[0]["value"]]
 
 
 def aed_aligns_from(parsed):
@@ -1093,7 +1098,7 @@ def align_batch(fa_model, wav_paths, texts):
             out.append({"tokens": [], "ts": []})
             continue
         try:
-            res = fa_model.generate(input=([wav], [text]), data_type=("sound", "text"))
+            res = fa_model.generate(input=([audio_array(wav)], [text]), data_type=("sound", "text"))
             item = res[0]
             out.append({"tokens": item["text"].split(), "ts": item["timestamp"]})
         except Exception as e:
@@ -1114,9 +1119,15 @@ def load_aligner(device):
     import torch
     from transformers import AutoProcessor, Qwen3ASRForTokenClassification
     t0 = time.time()
+    config = json.loads((ALIGNER_MS / "config.json").read_text(encoding="utf8"))
+    if "thinker_config" in config and "audio_config" not in config:
+        raise ValueError("当前权重为 thinker 架构，与 transformers 分类头不兼容")
     processor = AutoProcessor.from_pretrained(str(ALIGNER_MS))
-    model = Qwen3ASRForTokenClassification.from_pretrained(
-        str(ALIGNER_MS), dtype=torch.bfloat16).to(torch.device(device))
+    model, info = Qwen3ASRForTokenClassification.from_pretrained(
+        str(ALIGNER_MS), dtype=torch.bfloat16, output_loading_info=True)
+    if info.get("missing_keys") or info.get("mismatched_keys"):
+        raise ValueError("强制对齐模型存在缺失或尺寸不匹配的权重")
+    model.to(torch.device(device))
     model.eval()
     return model, processor, time.time() - t0
 
@@ -1135,7 +1146,7 @@ def align_batch_qwen(model, processor, wav_paths, texts, language=None, batch=8)
     live = [i for i, t in enumerate(texts) if (t or "").strip()]
 
     def _run_once(idx):
-        chunk_a = [wav_paths[j] for j in idx]
+        chunk_a = [audio_array(wav_paths[j]) for j in idx]
         chunk_t = [texts[j] for j in idx]
         chunk_l = ([lang[j] for j in idx] if isinstance(lang, list)
                    else [None] * len(chunk_a))
@@ -2223,7 +2234,10 @@ def run_align_only(args, src, log, t0, audio_path, out_json, out_srt):
     if not legacy.is_file():
         sys.exit(f"--align-only 指定的转写结果不存在: {legacy}")
     payload = json.loads(legacy.read_text(encoding="utf-8"))
-    lines = payload.get("lines") or []
+    lines = payload.get("lines") or payload.get("segments") or []
+    if not lines and payload.get("text"):
+        import soundfile as sf
+        lines = [{"start_ms": 0, "end_ms": int(sf.info(str(src)).duration * 1000), "text": payload["text"]}]
     if not lines:
         sys.exit(f"--align-only 结果里没有 lines 字段，无法对齐: {legacy}")
     import numpy as np, soundfile as sf
@@ -2457,6 +2471,20 @@ def run_single(argv=None):
                 args.device = "cuda:0"
         except ImportError:
             pass  # torch 未装=只能走纯云端通道（omni/filetrans）
+    if os.getenv("AV2M_REQUIRE_GPU") == "1" and not str(args.device).startswith("cuda"):
+        sys.exit("已要求 GPU，当前转写进程未取得 CUDA 设备")
+    if str(args.device).startswith("cuda"):
+        import torch
+        torch.cuda.init()
+        torch.cuda.reset_peak_memory_stats(args.device)
+
+    def save_result(payload):
+        runtime = {"device": str(args.device)}
+        if str(args.device).startswith("cuda"):
+            runtime["peak_allocated_mib"] = round(torch.cuda.max_memory_allocated(args.device) / 2**20, 1)
+        payload["_runtime"] = runtime
+        out_json.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
     # --engine auto：按语言路由。中/英/粤在 AED 上实测更准、嘈杂素材更稳；其余语言
     # （尤其日文，AED 会输出中文乱码）留在 Qwen。未指定语言时无法预知，保守走 Qwen。
     if args.engine == "auto":
@@ -2481,7 +2509,7 @@ def run_single(argv=None):
     # 没有就回落 message（本地文件直传，实测 90 分钟素材 170 秒，比本地 AED 快约 10 倍）。
     # filetrans 只收公网可访问 URL，本机没有天然出口，故 auto 是默认值而不是硬指 filetrans：
     # 这样配好 OSS/图床后无需改代码，自动走更快的通道。
-    if args.cloud_model == "auto":
+    if args.engine == "cloud" and args.cloud_model == "auto":
         if args.cloud_url:
             args.cloud_model = "filetrans"
             print("[提示] 检测到 --cloud-url，使用 filetrans（云端整文件，最快）", file=sys.stderr)
@@ -2793,7 +2821,7 @@ def run_single(argv=None):
                                     for u in units]}
             if aligns is not None:
                 payload["sentences"] = subtitle_units(units, aligns, args.max_line, args.min_dur, args.max_cps)
-            out_json.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            save_result(payload)
             if aligns is not None:
                 write_subtitles(payload["sentences"], args, out_srt, use_speaker=False)
             log(f"[3] 完成 (总耗时 {time.time()-t0:.0f}s), 结构化结果: {out_json}"
@@ -2819,7 +2847,7 @@ def run_single(argv=None):
         if aligns:
             payload["sentences"] = subtitle_units([u], aligns, args.max_line, args.min_dur, args.max_cps)
             write_subtitles(payload["sentences"], args, out_srt, use_speaker=False)
-        out_json.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        save_result(payload)
         log(f"[2] 完成 (总耗时 {time.time()-t0:.0f}s), 结构化结果: {out_json}"
             + (f", 字幕: {out_srt}" if payload.get("sentences") else ""))
         return
@@ -3100,7 +3128,7 @@ def run_single(argv=None):
     if getattr(args, "rttm", False):
         n = write_rttm(lines, audio_path.with_suffix(".rttm"), uri=audio_path.stem)
         log(f"[6b] RTTM 说话人日志 {n} 行: {audio_path.with_suffix('.rttm')}")
-    out_json.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    save_result(payload)
     log(f"[6] 结构化结果已保存: {out_json}" + (f", 字幕: {out_srt}" if aligns is not None else "")
         + f"  (总耗时 {time.time()-t0:.0f}s)")
 
