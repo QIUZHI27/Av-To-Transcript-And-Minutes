@@ -1823,6 +1823,14 @@ def watch_dir(watch_dir: Path, passthrough: list, poll_s: float = 5.0) -> int:
 
 
 def main():
+    try:
+        return _main()
+    finally:
+        # 包括批处理中断、清单生成异常等提前离开主流程的路径。
+        shutdown_asr_worker()
+
+
+def _main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     # stderr 同样锁 UTF-8：提示类信息（说话人、显存、排版失败）此前走 GBK，
@@ -2376,8 +2384,6 @@ def main():
             print(f"[清单] 已写入 {out_dir / 'manifest.json'}")
     except OSError as e:
         print(f"[提示] 运行清单写入失败（不影响成稿）：{e}", file=sys.stderr)
-
-    shutdown_asr_worker()
 
     if log_handle is not None:
         print(f"===== 运行结束 {time.strftime('%Y-%m-%d %H:%M:%S')} =====")

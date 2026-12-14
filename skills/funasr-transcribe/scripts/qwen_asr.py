@@ -2533,9 +2533,11 @@ def run_worker():
             continue
         try:
             job = json.loads(line)
+            if not isinstance(job, dict):
+                raise ValueError("任务必须是 JSON 对象")
         except ValueError as e:
-            print(json.dumps({"ok": False, "error": f"清单不是合法 JSON: {e}", "stdout": ""}),
-                  ensure_ascii=False, flush=True)
+            print(json.dumps({"ok": False, "error": f"任务格式错误: {e}", "stdout": ""},
+                             ensure_ascii=False), flush=True)
             continue
         if job.get("op") == "shutdown":
             break

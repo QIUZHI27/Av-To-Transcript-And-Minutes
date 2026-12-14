@@ -102,6 +102,126 @@ class Workflow(unittest.TestCase):
         self.assertEqual(worker.proc.pid, pid)
         self.assertEqual(worker.run(self.src, []), (True, None, "1"))
         self.assertEqual(worker.jobs, 1)
+        proc = worker.proc
+        worker.close()
+        self.assertEqual(proc.returncode, 0)
+        self.assert_worker_released(worker, proc)
+
+    def assert_worker_released(self, worker, proc):
+        # 持有 Popen 引用，避免垃圾回收替实现关管道而掩盖泄漏。
+        self.assertIsNone(worker.proc)
+        self.assertIsNotNone(proc.returncode)
+        self.assertTrue(proc.stdin.closed)
+        self.assertTrue(proc.stdout.closed)
+
+    def test_worker_failure_releases_pipes_before_fallback(self):
+        script = self.root / "worker.py"
+        for mode, reply in (("timeout", "time.sleep(60)"), ("eof", "sys.exit(1)"),
+                            ("protocol", "print('bad', flush=True)"),
+                            ("wrong_type", "print('[]', flush=True)")):
+            with self.subTest(mode=mode):
+                script.write_text("import sys, time\nfor line in sys.stdin:\n    " + reply + "\n",
+                                  encoding="utf-8")
+                worker = pipe.AsrWorker(script, timeout_s=0.2 if mode == "timeout" else 5)
+                self.addCleanup(worker.close)
+                self.assertTrue(worker.preload())
+                proc = worker.proc
+                self.assertIsNone(worker.run(self.src, []))
+                self.assertTrue(worker.broken)
+                self.assert_worker_released(worker, proc)
+                self.assertIsNone(worker.run(self.src, []))
+                self.assertFalse(worker.preload())
+
+    def test_worker_pool_switch_and_repeated_shutdown(self):
+        script = self.root / "worker.py"
+        script.write_text("import sys\nsys.stdin.readline()\n", encoding="utf-8")
+        pool = pipe.WorkerPool()
+        self.addCleanup(pool.shutdown)
+        first = pool.get(script)
+        self.addCleanup(first.close)
+        self.assertTrue(first.preload())
+        proc = first.proc
+        self.assertIs(pool.get(script), first)
+        other = self.root / "other.py"
+        other.write_bytes(script.read_bytes())
+        second = pool.get(other)
+        self.assert_worker_released(first, proc)
+        self.assertTrue(second.preload())
+        proc = second.proc
+        pool.shutdown()
+        pool.shutdown()
+        self.assert_worker_released(second, proc)
+
+    def test_worker_shutdown_after_batch_exception(self):
+        script = self.root / "worker.py"
+        script.write_text("import sys\nsys.stdin.readline()\n", encoding="utf-8")
+        pool = pipe.WorkerPool()
+        self.addCleanup(pool.shutdown)
+        worker = pool.get(script)
+        self.assertTrue(worker.preload())
+        proc = worker.proc
+        with patch.object(pipe, "_worker_pool", pool), patch.object(
+                pipe, "_main", side_effect=RuntimeError("batch failed")):
+            with self.assertRaisesRegex(RuntimeError, "batch failed"):
+                pipe.main()
+        self.assert_worker_released(worker, proc)
+
+    def test_worker_broken_input_and_shutdown_timeout(self):
+        script = self.root / "worker.py"
+        script.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+        worker = pipe.AsrWorker(script, timeout_s=5)
+        self.addCleanup(worker.close)
+        self.assertTrue(worker.preload())
+        proc = worker.proc
+        wait = proc.wait
+
+        def short_wait(timeout):
+            # 只缩短主动退出的等待，强杀后仍真实等待进程结束。
+            return wait(timeout=0 if timeout == 10 else timeout)
+
+        with patch.object(proc, "wait", side_effect=short_wait):
+            worker.close()
+        self.assert_worker_released(worker, proc)
+        self.assertTrue(worker.preload())
+        proc = worker.proc
+        proc.stdin.close()
+        self.assertIsNone(worker.run(self.src, []))
+        self.assert_worker_released(worker, proc)
+
+    def test_worker_job_error_still_reuses_process(self):
+        script = self.root / "worker.py"
+        script.write_text(
+            "import sys, json\nfor line in sys.stdin:\n"
+            "    if json.loads(line).get('op') == 'shutdown': break\n"
+            "    print(json.dumps({'ok': False, 'error': 'bad audio'}), flush=True)\n",
+            encoding="utf-8")
+        worker = pipe.AsrWorker(script, timeout_s=5)
+        self.addCleanup(worker.close)
+        self.assertEqual(worker.run(self.src, []), (False, "bad audio", ""))
+        proc = worker.proc
+        self.assertEqual(worker.run(self.src, []), (False, "bad audio", ""))
+        self.assertIs(worker.proc, proc)
+        self.assertFalse(worker.broken)
+        worker.kill()
+        worker.kill()
+        self.assert_worker_released(worker, proc)
+
+    def test_real_worker_rejects_bad_input_then_shuts_down(self):
+        script = Path(pipe.__file__).parent / "skills/funasr-transcribe/scripts/qwen_asr.py"
+        worker = pipe.AsrWorker(script, env_factory=lambda: pipe.child_env(AV2M_PRELOAD="0"))
+        self.addCleanup(worker.close)
+        proc = worker._start()
+        for data in ("not-json", "[]"):
+            proc.stdin.write(data + "\n")
+            proc.stdin.flush()
+            line, timed_out = worker._readline_timeout(proc, 10)
+            self.assertFalse(timed_out)
+            reply = json.loads(line)
+            self.assertIs(reply["ok"], False)
+            self.assertTrue(reply["error"])
+        worker.close()
+        self.assertEqual(proc.returncode, 0)
+        self.assert_worker_released(worker, proc)
 
     def test_demucs_gpu_stats(self):
         stats = {"demucs_backend": "cuda_graph", "demucs_peak_mib": 800.5}
