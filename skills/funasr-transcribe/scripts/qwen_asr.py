@@ -201,7 +201,7 @@ def rescue_short_segments(units, audio, ctx, infer):
         sf.write(str(p), audio[a:b], 16000)
         paths.append(str(p))
 
-    parsed = infer(paths, resume=None)
+    parsed = infer(paths)
     confirmed = silent = 0
     for i, p in zip(targets, parsed):
         txt = ((p or {}).get("transcription") or "").strip()
@@ -234,6 +234,31 @@ def resolve_model_path():
 # 主引擎按 device 常驻，第 2 个素材起不再重载几 GB 权重。单文件调用时缓存生命周期
 # 就是进程本身，行为与改动前等价；返回值里的加载耗时按 0 报，便于区分「命中缓存」。
 _MODEL_CACHE = {}
+_PRELOAD = {}
+
+
+def preload_meeting():
+    """在 Demucs 子进程工作时装载本地权重。显存不足时维持先分离后加载的顺序。"""
+    import torch
+    device = "cuda:0"
+    start = time.perf_counter()
+    free, total = torch.cuda.mem_get_info(device)
+    if total < 14 * 2**30 or free < 10 * 2**30:
+        print("[流水线] 显存余量不足，按原顺序加载", file=sys.stderr)
+        return
+    from pyannote.audio import Pipeline
+    import librosa
+    # 触发 librosa 的惰性导入，不提前读取尚未完成的音轨。
+    _ = librosa.load
+    pipe = Pipeline.from_pretrained(str(PYANNOTE_DIR))
+    pipe.to(torch.device(device))
+    _, processor, load_s = load_model(device)
+    _PRELOAD["reader"] = qwen_reader(processor)
+    torch.cuda.synchronize(device)
+    _PRELOAD.update(pipe=pipe, preload_s=round(time.perf_counter() - start, 3),
+                    qwen_load_s=round(load_s, 3))
+    print(f"[流水线] pyannote 与 Qwen 已在 {device} 就绪，耗时 {_PRELOAD['preload_s']}s",
+          file=sys.stderr, flush=True)
 
 
 def _cache_get(key):
@@ -373,8 +398,62 @@ def analyze_emotion(audio_path, device):
         return None
 
 
+class GreedyConfidence:
+    """保留每步贪心 token 的 logp，避免在 GPU 上积存整份词表。"""
+    def __init__(self):
+        self.steps = []
+
+    def __call__(self, input_ids, scores):
+        import torch
+        self.steps.append(torch.log_softmax(scores.float(), dim=-1).amax(dim=-1))
+        return scores
+
+    def probabilities(self, ids, eos):
+        import torch
+        logp = torch.stack(self.steps, dim=1)
+        if logp.shape != ids.shape:
+            raise ValueError("置信度步数与生成序列不符")
+        if eos is None:
+            return logp.mean(dim=1).exp().tolist()
+        # 保留首个 EOS 本身，排除其后按批补齐的所有 token。
+        stop = (torch.isin(ids, torch.as_tensor(eos, device=ids.device))
+                if isinstance(eos, (list, tuple)) else ids.eq(eos))
+        active = stop.cumsum(dim=1) - stop.long() == 0
+        mean = logp.masked_fill(~active, 0).sum(dim=1) / active.sum(dim=1).clamp_min(1)
+        return mean.exp().tolist()
+
+
+def qwen_reader(processor):
+    """推理线程解码时，下一批模板使用独立的分词状态。"""
+    import copy
+    try:
+        reader = copy.copy(processor)
+        reader.tokenizer = copy.deepcopy(processor.tokenizer)
+        return reader
+    except Exception as exc:
+        print(f"[降级] 无法隔离分词器（{type(exc).__name__}），使用同步处理", file=sys.stderr)
+        return None
+
+
+def qwen_inputs(processor, audio_paths, language, hotwords):
+    """用原来的解码和特征提取器，在主机上准备一批输入，避免提前占用显存。"""
+    import soundfile as sf
+    audio_inputs = []
+    for p in audio_paths:
+        data, sr = sf.read(str(p), dtype="float32", always_2d=False)
+        if data.ndim > 1:
+            data = data.mean(axis=1)
+        if sr != 16000:
+            import librosa
+            data = librosa.resample(data, orig_sr=sr, target_sr=16000)
+        audio_inputs.append(data)
+    return processor.apply_transcription_request(
+        audio=audio_inputs, language=language, prompt=hotwords, return_tensors="pt")
+
+
 def transcribe_batch(model, processor, audio_paths, language=None, hotwords=None, max_new_tokens=2048,
-                     t2s=None, matcher=None, punc=None, engine="qwen", aed_ctx=None, itn=None):
+                     t2s=None, matcher=None, punc=None, engine="qwen", aed_ctx=None, itn=None,
+                     prepared=None):
     """批量转写,返回 [{"language","transcription"}, ...]
     Qwen 引擎: 支持 language/hotwords 偏置、自带标点与语言识别
     AED 引擎: 忽略 language/hotwords（模型无此接口）；输出无标点,经 ct-punc 补；时间戳由 AED 原生提供；
@@ -410,55 +489,24 @@ def transcribe_batch(model, processor, audio_paths, language=None, hotwords=None
                            "timestamp": r.get("timestamp"), "confidence": r.get("confidence")})
         return parsed
     import torch
-    import soundfile as sf
-    # 传 numpy 波形而非文件路径：路径形式会让 processor 内部用 torchcodec 解码，
-    # 而 torchcodec 与静态 FFmpeg 不兼容（装 pyannote.audio 时会一并引入），
-    # 报 libtorchcodec_core*.dll 加载失败。numpy 形式直接进特征提取，绕开这条依赖。
-    audio_inputs = []
-    for p in audio_paths:
-        data, sr = sf.read(str(p), dtype="float32", always_2d=False)
-        if data.ndim > 1:
-            data = data.mean(axis=1)          # 多声道混成单声道，与 processor 内部行为一致
-        if sr != 16000:
-            import librosa
-            data = librosa.resample(data, orig_sr=sr, target_sr=16000)
-        audio_inputs.append(data)
-    inputs = processor.apply_transcription_request(
-        audio=audio_inputs, language=language, prompt=hotwords, return_tensors="pt")
+    inputs = prepared if prepared is not None else qwen_inputs(processor, audio_paths, language, hotwords)
     inputs = {k: (v.to(model.device) if torch.is_tensor(v) else v) for k, v in inputs.items()}
     # 音频特征 extractor 输出 float32,与 bf16 模型权重对齐(实测 conv 层要求同型)
     if "input_features" in inputs and torch.is_tensor(inputs["input_features"]):
         inputs["input_features"] = inputs["input_features"].to(model.dtype)
+    confidence = GreedyConfidence()
     with torch.inference_mode():
         gen = model.generate(**inputs, do_sample=False, max_new_tokens=max_new_tokens,
-                             output_scores=True, return_dict_in_generate=True)
+                             logits_processor=[confidence], output_scores=False, return_dict_in_generate=True)
     in_len = inputs["input_ids"].shape[1]
     out_ids = gen.sequences[:, in_len:]
     parsed = processor.decode(out_ids, return_format="parsed")
-    # 置信度：贪心解码逐步 log softmax，取所选 token 的 logp 按有效长度平均后
-    # 指数回概率域（几何平均概率）。有效长度 = 到第一个 eos（含）的步数，无 eos
-    # 则按全部步数。提示性字段，任何异常静默跳过（下游按缺键处理，不阻断转写）。
-    try:
-        step_lp = torch.stack([
-            torch.log_softmax(sc.float(), dim=-1).gather(
-                1, gen.sequences[:, in_len + si].unsqueeze(1)).squeeze(1)
-            for si, sc in enumerate(gen.scores)
-        ], dim=1)                                   # [batch, steps]
+    eos_id = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
+    if eos_id is None:
         eos_id = getattr(getattr(processor, "tokenizer", None), "eos_token_id", None)
-        n_gen = out_ids.shape[1]
-        if eos_id is not None:
-            eq = out_ids == eos_id
-            has_eos = eq.any(dim=1)
-            lens = torch.where(has_eos, eq.float().argmax(dim=1) + 1,
-                               torch.full((eq.shape[0],), n_gen, device=eq.device, dtype=torch.float))
-        else:
-            lens = torch.full((out_ids.shape[0],), n_gen, device=out_ids.device, dtype=torch.float)
-        mask = (torch.arange(n_gen, device=out_ids.device)[None, :] < lens[:, None]).float()
-        conf = torch.exp((step_lp * mask).sum(dim=1) / lens.clamp(min=1.0)).tolist()
-        for item, c in zip(parsed, conf):
+    if confidence.steps:
+        for item, c in zip(parsed, confidence.probabilities(out_ids, eos_id)):
             item["confidence"] = c
-    except Exception:
-        pass
     for item in parsed:
         if t2s is not None and item.get("language") in ("Chinese", "Cantonese"):
             item["transcription"] = t2s(item["transcription"])
@@ -1486,6 +1534,90 @@ def split_long_segments(segments, max_ms, audio=None, sr=16000, search_ms=1500):
     return out
 
 
+def qwen_batch_limits(free, total):
+    """加载模型后的显存（字节）→ 最大批量、每批填充后音频预算（毫秒）。"""
+    gib = 2**30
+    if total >= 14 * gib and free >= 8 * gib:
+        return 64, 448000
+    if free >= 6 * gib:
+        return 32, 320000
+    if free >= 3 * gib:
+        return 16, 160000
+    return 8, 80000
+
+
+def qwen_batch_plan(durations_ms, batch_size, padded_ms=None):
+    """返回原始下标。自动模式按时长组批，控制最长段 × 段数，显式批大小保持原序。"""
+    if batch_size < 1:
+        raise ValueError("batch_size 必须为正")
+    indices = list(range(len(durations_ms)))
+    if padded_ms is None:
+        return [indices[i:i + batch_size] for i in range(0, len(indices), batch_size)]
+    indices.sort(key=durations_ms.__getitem__, reverse=True)
+    batches = []
+    for i in indices:
+        if (not batches or len(batches[-1]) >= batch_size
+                or durations_ms[batches[-1][0]] * (len(batches[-1]) + 1) > padded_ms):
+            batches.append([])
+        batches[-1].append(i)
+    return batches
+
+
+def run_qwen_batches(paths, batches, infer, log, resume=None, prepare=None):
+    """只向下游发布按原序排列的完整结果。断点、拆批与正常路径使用同一映射。"""
+    if prepare is not None and len(batches) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return _process_batches(paths, batches, infer, log, resume,
+                                    lambda chunk: pool.submit(prepare, chunk))
+    return _process_batches(paths, batches, infer, log, resume, None)
+
+
+def _process_batches(paths, batches, infer, log, resume, submit):
+    out = [None] * len(paths)
+    pending = None
+    for bi, indices in enumerate(batches):
+        results = resume.load_done(bi) if resume is not None and resume.ok else None
+        if (isinstance(results, list) and len(results) == len(indices)
+                and all(isinstance(r, dict) and "transcription" in r for r in results)):
+            log(f"[2c] 断点续跑: 批 {bi + 1}/{len(batches)} 复用已完成结果（{len(results)} 段）")
+        else:
+            chunk = [paths[i] for i in indices]
+            prepared = None
+            if submit is not None:
+                try:
+                    if pending is not None and pending[0] == bi:
+                        prepared = pending[1].result()
+                    else:
+                        prepared = submit(chunk).result()
+                    pending = None
+                    if bi + 1 < len(batches):
+                        pending = (bi + 1, submit([paths[i] for i in batches[bi + 1]]))
+                except Exception as exc:
+                    log(f"[降级] 特征预取失败（{type(exc).__name__}），改为同步准备")
+                    submit = None
+                    pending = None
+
+            def process(part):
+                # OOM 拆批后的片段必须重新准备，不能借用整批的 padding 或索引。
+                if part is chunk and prepared is not None:
+                    return infer(part, prepared)
+                return infer(part)
+
+            results = qwen_transcribe_oom_safe(
+                chunk, process, log, batch_no=bi + 1, total_batches=len(batches),
+                max_depth=max(3, (len(chunk) - 1).bit_length()))
+            if len(results) != len(indices):
+                raise RuntimeError("Qwen 返回条数与输入不符，已停止以免错配说话人")
+            if resume is not None and resume.ok:
+                resume.save_batch(bi, results)
+        for i, result in zip(indices, results):
+            out[i] = result
+    if any(result is None for result in out):
+        raise RuntimeError("Qwen 批次未覆盖全部片段")
+    return out
+
+
 def aed_batch_plan(paths, batch_size, budget_s):
     """AED 批量计划: 顺序分组,批内段数 <= batch_size 且总时长 <= budget_s。
     单段自身超预算时独占一批。显存峰值随批内总音频时长增长,固定 8 段一批时
@@ -1656,10 +1788,7 @@ def qwen_transcribe_oom_safe(audio_paths, infer, log, batch_no=None, total_batch
     与 AED 的差异在信号：AED 内部吞异常、OOM 表现为整批返回空文本；
     Qwen 分支直接抛 torch.cuda.OutOfMemoryError，所以这里抓异常而不是判空。
 
-    为什么必须做这一层：Qwen3-ASR 的置信度计算会为每个生成步保留完整词汇分布
-    （`torch.stack([log_softmax(sc.float(), -1) for sc in gen.scores])`），
-    批内 8 块 × 最长块 token 数 × 151936 词表 × 4B，8GB 卡上跑长素材必炸。
-    2026-12-05 实测 111 分钟 / 1013 块素材在识别第 3 批后 OOM，整个任务白跑。
+    置信度已逐步归约，但 KV 缓存、长片段与并发占用仍可能导致 OOM。
 
     拆批是有损的：同一批内音轨会被 padding 到最长块再一并前向，拆半后每半按自己的
     最长块 padding，显存峰值大致减半。结果按原顺序拼回，与不拆时一致。
@@ -1687,11 +1816,9 @@ def qwen_transcribe_oom_safe(audio_paths, infer, log, batch_no=None, total_batch
             raise
         if depth >= max_depth:
             raise RuntimeError(
-                f"显存不足且已拆到单块仍失败（深度 {depth}）：{exc}\n"
+                f"显存不足且已达到拆批上限（深度 {depth}）：{exc}\n"
                 f"建议改用 --asr-engine cloud，或加 --asr-extra \"--max-unit 20000\" "
                 f"把单块上限压到 20 秒后重跑") from exc
-        if torch is not None:
-            torch.cuda.empty_cache()
         where = f"批 {batch_no}/{total_batches}" if batch_no else "当前批"
         if len(audio_paths) <= 1:
             log(f"[warn] {where} 单块仍显存不足，无法再拆，直接报错")
@@ -1701,11 +1828,14 @@ def qwen_transcribe_oom_safe(audio_paths, infer, log, batch_no=None, total_batch
         mid = len(audio_paths) // 2
         log(f"[warn] {where} 显存不足，拆成 {mid} + {len(audio_paths) - mid} 两块重试"
             f"（深度 {depth + 1}）")
-        left = qwen_transcribe_oom_safe(audio_paths[:mid], infer, log,
-                                        depth=depth + 1, max_depth=max_depth)
-        right = qwen_transcribe_oom_safe(audio_paths[mid:], infer, log,
-                                         depth=depth + 1, max_depth=max_depth)
-        return list(left) + list(right)
+    # 退出 except 后再递归，否则 traceback 仍持有上一批张量。
+    if torch is not None:
+        torch.cuda.empty_cache()
+    left = qwen_transcribe_oom_safe(audio_paths[:mid], infer, log,
+                                    depth=depth + 1, max_depth=max_depth)
+    right = qwen_transcribe_oom_safe(audio_paths[mid:], infer, log,
+                                     depth=depth + 1, max_depth=max_depth)
+    return list(left) + list(right)
 
 
 def absorb_tiny_clusters(embeddings, labels, segments, max_cluster_ms=5000, min_share=0.02):
@@ -1914,8 +2044,66 @@ def _pyannote_embed_segments(embed_infer, waveform, sr, segments, min_ms=500):
     return out
 
 
+def _waveform_runs(waveforms):
+    """相邻波形逐样本相同才共享，不按窗口数量猜测分组（批边界会切开一组）。"""
+    different = np.any(waveforms[1:] != waveforms[:-1], axis=(1, 2))
+    starts = np.r_[True, different]
+    return np.flatnonzero(starts), starts.cumsum() - 1
+
+
+def _share_wespeaker_frames(pipe, stats):
+    """community-1 的每个窗口有多份说话人掩码。只复用掩码池化之前的特征。"""
+    import torch
+    import warnings
+    original = getattr(pipe, "_embedding", None)
+    model = getattr(original, "model_", None)
+    if (type(model).__name__ != "WeSpeakerResNet34" or model.training
+            or not callable(getattr(model, "forward_frames", None))
+            or not callable(getattr(model, "forward_embedding", None))
+            or getattr(getattr(model, "hparams", None), "dither", None) != 0):
+        print("[降级] 声纹后端不支持共享帧，沿用原始推理", file=sys.stderr)
+        return
+    from pyannote.audio.core.inference import BaseInference
+
+    class SharedFrames(BaseInference):
+        enabled = True
+
+        def __getattr__(self, name):
+            return getattr(original, name)
+
+        @torch.inference_mode()
+        def shared(self, waveforms, masks):
+            keep, inverse = _waveform_runs(waveforms.numpy())
+            if len(keep) == len(waveforms):
+                return None
+            device = original.device
+            unique = waveforms.index_select(0, torch.from_numpy(keep))
+            frames = model.forward_frames(unique.to(device))
+            expanded = frames.index_select(0, torch.as_tensor(inverse, device=device))
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message="std.*degrees of freedom")
+                result = model.forward_embedding(expanded, weights=masks.to(device)).cpu().numpy()
+            stats["shared_windows"] = stats.get("shared_windows", 0) + len(inverse) - len(keep)
+            return result
+
+        def __call__(self, waveforms, masks=None):
+            if (self.enabled and masks is not None and waveforms.ndim == 3
+                    and waveforms.device.type == "cpu" and len(waveforms) > 1):
+                try:
+                    result = self.shared(waveforms, masks)
+                    if result is not None:
+                        return result
+                except (TypeError, ValueError, AttributeError, RuntimeError) as exc:
+                    self.enabled = False
+                    print(f"[降级] 共享声纹特征失败（{type(exc).__name__}），沿用原始推理",
+                          file=sys.stderr)
+            return original(waveforms, masks=masks)
+
+    pipe._embedding = SharedFrames()
+
+
 def run_pyannote(src, device, num_speakers=None, min_speakers=None, max_speakers=None,
-                 chunk_s=None, overlap_s=None):
+                 chunk_s=None, overlap_s=None, shared_stats=None, cuda_batch=True):
     """pyannote 说话人分离（community-1 全套本地模型）。
 
     返回 (turns, overlaps)：
@@ -1966,8 +2154,19 @@ def run_pyannote(src, device, num_speakers=None, min_speakers=None, max_speakers
         overlap_s = chunk_s / 2.0
     chunked = chunk_s > 0 and total_s > chunk_s
 
-    pipe = Pipeline.from_pretrained(str(PYANNOTE_DIR))
-    pipe.to(torch.device(device))
+    pipe = _PRELOAD.pop("pipe", None) if str(device) == "cuda:0" else None
+    if pipe is None:
+        pipe = Pipeline.from_pretrained(str(PYANNOTE_DIR))
+        pipe.to(torch.device(device))
+    if shared_stats is not None:
+        _share_wespeaker_frames(pipe, shared_stats)
+    accelerated = False
+    if shared_stats is not None and cuda_batch and str(device).startswith("cuda"):
+        try:
+            import pyannote_cuda
+            accelerated = pyannote_cuda.available(pipe, device)
+        except ImportError as exc:
+            print(f"[降级] 声纹加速模块不可用（{type(exc).__name__}），沿用原分批路径", file=sys.stderr)
 
     # 分块才需要跨块声纹映射；整段不分块时省掉这次模型加载
     embed_infer = None
@@ -2020,7 +2219,20 @@ def run_pyannote(src, device, num_speakers=None, min_speakers=None, max_speakers
         if data.ndim > 1:
             data = data.mean(axis=1)  # 下混单声道
         wav = torch.from_numpy(data[None, :]).float()
-        dia = call_dia(wav, whole_file=not chunked)
+        if accelerated:
+            try:
+                with pyannote_cuda.cuda_windows(pipe, shared_stats):
+                    dia = call_dia(wav, whole_file=not chunked)
+            except (MemoryError, RuntimeError) as exc:
+                if not isinstance(exc, (MemoryError, torch.cuda.OutOfMemoryError)) and "out of memory" not in str(exc).lower():
+                    raise
+                accelerated = False
+                shared_stats["cuda_windows_fallback"] = type(exc).__name__
+                print(f"[降级] 分离显存不足（{type(exc).__name__}），恢复原批量重试", file=sys.stderr)
+            if not accelerated:
+                torch.cuda.empty_cache()
+        if not accelerated:
+            dia = call_dia(wav, whole_file=not chunked)
         base_ms = int(round(cs * 1000))
         raw = [(base_ms + int(round(t.start * 1000)),
                 base_ms + int(round(t.end * 1000)),
@@ -2036,7 +2248,16 @@ def run_pyannote(src, device, num_speakers=None, min_speakers=None, max_speakers
         local_embs_all = {}
         if embed_infer is not None:
             local_segs = [(s - base_ms, e - base_ms) for s, e, _ in raw]
-            local_embs_all = _pyannote_embed_segments(embed_infer, data, sr, local_segs)
+            local_embs_all = None
+            if accelerated and not shared_stats.get("turn_fallback"):
+                try:
+                    local_embs_all = pyannote_cuda.turn_embeddings(
+                        embed_infer, data, sr, local_segs, shared_stats)
+                except (TypeError, ValueError, RuntimeError, AttributeError, KeyError, MemoryError) as exc:
+                    shared_stats["turn_fallback"] = type(exc).__name__
+                    print(f"[降级] 批量跨块声纹失败（{type(exc).__name__}），改用逐段提取", file=sys.stderr)
+            if local_embs_all is None:
+                local_embs_all = _pyannote_embed_segments(embed_infer, data, sr, local_segs)
 
         # 跨块标签映射：优先声纹，声纹不可用时退回时间重合投票。
         # 声纹：本块每个局部标签取"重叠窗口内各段向量"的质心，与全局标签质心比相似度，
@@ -2300,15 +2521,23 @@ def run_worker():
     单任务失败不回传致命错误、不中断循环：批处理里一份坏素材不该让其余全部作废。"""
     import contextlib
     import io
+    if os.environ.pop("AV2M_PRELOAD", "") == "1":
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                preload_meeting()
+        except Exception as exc:
+            print(f"[降级] 预加载失败（{type(exc).__name__}），转写时按需加载", file=sys.stderr)
     for line in sys.stdin:
         line = line.strip()
         if not line:
             continue
         try:
             job = json.loads(line)
+            if not isinstance(job, dict):
+                raise ValueError("任务必须是 JSON 对象")
         except ValueError as e:
-            print(json.dumps({"ok": False, "error": f"清单不是合法 JSON: {e}", "stdout": ""}),
-                  ensure_ascii=False, flush=True)
+            print(json.dumps({"ok": False, "error": f"任务格式错误: {e}", "stdout": ""},
+                             ensure_ascii=False), flush=True)
             continue
         if job.get("op") == "shutdown":
             break
@@ -2418,7 +2647,9 @@ def run_single(argv=None):
     ap.add_argument("--denoise", action="store_true", help="先跑 ZipEnhancer 降噪(含 BGM/强噪时试;白噪声实测无明显收益)")
     ap.add_argument("--threshold", type=float, default=0.75,
                     help="声纹余弦聚类阈值(声音相近漏分调低0.65-0.7,同人被拆调高0.8)")
-    ap.add_argument("--batch-size", type=int, default=8, help="转写批大小(AED 引擎另受批内总时长预算限制,默认每批最多 120s)")
+    ap.add_argument("--batch-size", type=int, help="固定转写批大小（Qwen CUDA 默认按显存和时长组批，其他默认 8）")
+    ap.add_argument("--no-shared-frames", action="store_true", help="关闭 pyannote 重复波形的帧特征复用")
+    ap.add_argument("--no-pyannote-batch", action="store_true", help="沿用 v2.11 的说话人分离路径")
     ap.add_argument("--max-new-tokens", type=int, default=2048, help="单段最大生成 token 数")
     ap.add_argument("--no-resume", action="store_true",
                     help="关闭分批转写的断点续跑（默认每批完成即落盘，重跑跳过已完成批）")
@@ -2478,10 +2709,14 @@ def run_single(argv=None):
         torch.cuda.init()
         torch.cuda.reset_peak_memory_stats(args.device)
 
+    runtime = {"device": str(args.device)}
+    if args.batch_size is not None and args.batch_size < 1:
+        ap.error("--batch-size 必须为正数")
+
     def save_result(payload):
-        runtime = {"device": str(args.device)}
         if str(args.device).startswith("cuda"):
             runtime["peak_allocated_mib"] = round(torch.cuda.max_memory_allocated(args.device) / 2**20, 1)
+            runtime["peak_reserved_mib"] = round(torch.cuda.max_memory_reserved(args.device) / 2**20, 1)
         payload["_runtime"] = runtime
         out_json.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -2619,8 +2854,13 @@ def run_single(argv=None):
     # AED 只吃 16k wav;为统一,两种引擎都先落到工作目录的 16k wav(顺便完成格式归一)
     if use_aed or use_cloud:
         src, preloaded_audio = to_wav16k(src, work_dir)
+    defer_qwen = (not use_aed and not use_cloud and args.diarize
+                  and args.diarize_engine == "pyannote" and str(args.device).startswith("cuda"))
+    pipeline = defer_qwen and os.getenv("AV2M_PIPELINE", "1") != "0"
     if use_aed:
         model, processor, load_s = load_aed_model(args.device)
+    elif defer_qwen:
+        model, processor, load_s = None, None, 0
     elif use_cloud:
         model, processor = None, None   # 云端推理,不加载本地大模型
         load_s = time.time() - t0
@@ -2648,7 +2888,9 @@ def run_single(argv=None):
     if args.engine == "cloud" and args.cloud_model == "filetrans":
         run_cloud_filetrans(args, out_json, out_srt, matcher, t2s, itn_fn, names, log, t0, audio_path)
         return
-    log(f"[1] {('CLOUD:' + args.cloud_model) if use_cloud else args.engine.upper()} 引擎已加载到 {args.device} ({load_s:.0f}s)"
+    log((f"[1] QWEN 已预加载到 {args.device}" if defer_qwen and ("qwen", str(args.device)) in _MODEL_CACHE else
+         f"[1] QWEN 将在说话人分离后加载到 {args.device}" if defer_qwen else
+         f"[1] {('CLOUD:' + args.cloud_model) if use_cloud else args.engine.upper()} 引擎已加载到 {args.device} ({load_s:.0f}s)")
         + ("" if t2s else "（繁->简已关闭）")
         + ("；ITN 已启用" if itn_fn is not None else "")
         + (f"；专名纠错 {len(replace_map)} 条" if replace_map else "")
@@ -2691,14 +2933,18 @@ def run_single(argv=None):
             fa = AutoModel(model="fa-zh", device=args.device, disable_update=True)
             log("[1b] fa-zh 强制对齐模型已加载（中文专用）")
 
-    def _make_resume(units):
+    def _make_resume(units, batches=None):
         """批级断点续跑的 partial 句柄。计划键用分段边界序列（VAD/聚类确定性，跨运行
         稳定）而非临时 wav 路径——unit 文件在随机临时目录里，每次运行路径都不同。
         素材指纹锚定 src0（to_wav16k 之前的真实输入）而不是 src：AED 引擎会先重编码
         到临时目录的 16k wav，同一输入每次编码的字节存在差异，挂在它上面续跑永不命中。"""
         try:
             return PartialBatches(src0, {"units": [[int(u["start_ms"]), int(u["end_ms"])] for u in units],
-                                         "batch_size": args.batch_size, "engine": _engine_tag}, log)
+                                         "batch_size": args.batch_size or 8, "engine": _engine_tag,
+                                         "plan": batches, "language": args.language, "hotwords": hotwords,
+                                         "tokens": args.max_new_tokens, "replace": replace_map,
+                                         "itn": args.itn, "itn_backend": args.itn_backend,
+                                         "no_t2s": args.no_t2s, "fuzzy": args.fuzzy}, log)
         except Exception as exc:
             log(f"[resume] 无法启用断点续跑（{type(exc).__name__}），按普通模式跑")
             return None
@@ -2717,9 +2963,9 @@ def run_single(argv=None):
             return align_batch(fa, wav_paths, texts)
         return None
 
-    def infer(paths, resume=None):
+    def infer(paths, units=None):
         """统一识别入口（按引擎分发,批量）
-        resume: PartialBatches 或 None。提供时本地批量走批级断点续跑
+        units: 原序分段信息。提供时本地批量走批级断点续跑
         （每批完成即落盘，重跑跳过已完成批），云端通道自带任务轮询不适用。"""
         out = []
         if use_cloud:
@@ -2727,12 +2973,14 @@ def run_single(argv=None):
                     "log": log, "hotwords": hotwords}
             out.extend(cloud_transcribe_batch(paths, cctx, t2s=t2s, matcher=matcher, itn=itn_fn))
             return out
+        can_resume = units is not None and not args.no_resume
         if use_aed:
+            resume = _make_resume(units) if can_resume else None
             # 时长感知分批: 段数≤--batch-size 且批内总时长≤AED_BATCH_BUDGET_S;
             # 空结果(疑似 OOM)自动拆小重试
             aed_ctx = {"work_dir": work_dir, "log": log,
                        "min_split_s": AED_MIN_SPLIT_S, "max_depth": AED_MAX_SPLIT_DEPTH}
-            batches = aed_batch_plan(paths, args.batch_size, AED_BATCH_BUDGET_S)
+            batches = aed_batch_plan(paths, args.batch_size or 8, AED_BATCH_BUDGET_S)
             for bi, chunk in enumerate(batches):
                 done = resume.load_done(bi) if resume is not None and resume.ok else None
                 if done is not None:
@@ -2747,24 +2995,29 @@ def run_single(argv=None):
                     resume.save_batch(bi, results)
                 out.extend(results)
         else:
-            bs = max(args.batch_size, 8)
-            batches = [paths[i:i + bs] for i in range(0, len(paths), bs)]
-            for bi, chunk in enumerate(batches):
-                done = resume.load_done(bi) if resume is not None and resume.ok else None
-                if done is not None:
-                    log(f"[2c] 断点续跑: 批 {bi + 1}/{len(batches)} 复用已完成结果（{len(done)} 段）")
-                    out.extend(done)
-                    continue
-                results = qwen_transcribe_oom_safe(
-                    chunk,
-                    lambda c: transcribe_batch(
-                        model, processor, c, args.language,
-                        hotwords, args.max_new_tokens, t2s=t2s, matcher=matcher,
-                        punc=punc, engine=args.engine, itn=itn_fn),
-                    log, batch_no=bi + 1, total_batches=len(batches))
-                if resume is not None and resume.ok:
-                    resume.save_batch(bi, results)
-                out.extend(results)
+            bs, budget = args.batch_size or 8, None
+            durations = ([u["end_ms"] - u["start_ms"] for u in units]
+                         if units is not None else [0] * len(paths))
+            if units is not None and args.batch_size is None and str(args.device).startswith("cuda"):
+                try:
+                    bs, budget = qwen_batch_limits(*torch.cuda.mem_get_info(args.device))
+                except (RuntimeError, AttributeError) as exc:
+                    log(f"[降级] 无法探测显存（{type(exc).__name__}），沿用 8 段一批")
+            batches = qwen_batch_plan(durations, bs, budget)
+            resume = _make_resume(units, batches) if can_resume else None
+            if units is not None:
+                runtime.update(qwen_batches=len(batches), qwen_max_batch=max(map(len, batches), default=0))
+                log(f"[ASR] Qwen 共 {len(batches)} 批，单批最多 {runtime['qwen_max_batch']} 段")
+            prepare = None
+            if pipeline and units is not None and len(batches) > 1:
+                reader = _PRELOAD.pop("reader") if "reader" in _PRELOAD else qwen_reader(processor)
+                if reader is not None:
+                    prepare = lambda c: qwen_inputs(reader, c, args.language, hotwords)
+                    runtime["qwen_prefetch"] = True
+            out = run_qwen_batches(paths, batches, lambda c, ready=None: transcribe_batch(
+                model, processor, c, args.language, hotwords, args.max_new_tokens,
+                t2s=t2s, matcher=matcher, engine=args.engine, itn=itn_fn, prepared=ready),
+                log, resume, prepare)
         if resume is not None and resume.ok:
             resume.clear()
         return out
@@ -2785,8 +3038,7 @@ def run_single(argv=None):
             units = [{"start_ms": int(s), "end_ms": int(e), "text": "", "spk": None, "seg_idx": [i]}
                      for i, (s, e) in enumerate(segments)]
             seg_files = write_unit_wavs(audio, units, work_dir)
-            parsed = infer(seg_files,
-                           resume=(_make_resume(units) if not args.no_resume else None))
+            parsed = infer(seg_files, units)
             punc = None; gc_cuda()   # ct-punc 已用完,置 None 放开闭包 cell 引用(小模型不驻留到转写峰值后)
             for u, p in zip(units, parsed):
                 u["text"] = p["transcription"]
@@ -2853,20 +3105,48 @@ def run_single(argv=None):
         return
 
     # ---- 说话人分离模式:分环实现(与技能 diarize.py 同一逻辑,识别引擎换成 Qwen3-ASR) ----
-    audio = preloaded_audio if preloaded_audio is not None else librosa.load(src, sr=16000, mono=True)[0]
-
+    if not pipeline:
+        audio = preloaded_audio if preloaded_audio is not None else librosa.load(src, sr=16000, mono=True)[0]
     overlaps = []
     if args.diarize_engine == "pyannote":
         # pyannote 路径：分割模型原生给出「片段+说话人」，跳过 VAD/声纹聚类链
-        turns, overlaps = run_pyannote(
-            src, args.device,
-            num_speakers=args.num_speakers,
-            min_speakers=args.min_speakers,
-            max_speakers=args.max_speakers,
-            chunk_s=args.pyannote_chunk_s,
-            overlap_s=args.pyannote_overlap_s)
+        dia_start = time.perf_counter()
+        def diarize():
+            result = run_pyannote(
+                src, args.device,
+                num_speakers=args.num_speakers,
+                min_speakers=args.min_speakers,
+                max_speakers=args.max_speakers,
+                chunk_s=args.pyannote_chunk_s,
+                overlap_s=args.pyannote_overlap_s,
+                shared_stats=runtime if defer_qwen and not args.no_shared_frames else None,
+                cuda_batch=not args.no_pyannote_batch)
+            runtime["diarization_s"] = round(time.perf_counter() - dia_start, 3)
+            return result
+
+        if pipeline:
+            from concurrent.futures import ThreadPoolExecutor
+            if "pipe" in _PRELOAD:
+                runtime.update({k: _PRELOAD.pop(k) for k in ("preload_s", "qwen_load_s")})
+            # 两个消费者分别读取已封口的同一文件，保留原有的独立采样率和下混语义。
+            def read_audio():
+                started = time.perf_counter()
+                data = librosa.load(src, sr=16000, mono=True)[0]
+                return data, round(time.perf_counter() - started, 3)
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(read_audio)
+                turns, overlaps = diarize()
+                audio, runtime["qwen_audio_s"] = future.result()
+        else:
+            turns, overlaps = diarize()
+        if defer_qwen:
+            runtime["diarization_peak_mib"] = round(torch.cuda.max_memory_allocated(args.device) / 2**20, 1)
         if not turns:
             sys.exit("pyannote 未检测到语音")
+        if defer_qwen:
+            model, processor, load_s = load_model(args.device)
+            log(f"[ASR] QWEN 已加载到 {args.device} ({load_s:.1f}s)")
         spk_ids, segments, labels = {}, [], []
         for s, e, spk in turns:
             if spk not in spk_ids:
@@ -2896,10 +3176,9 @@ def run_single(argv=None):
         else:
             labels = np.array(labels)
         log(f"[2] pyannote 分离: {len(turns)} 个片段 -> {len(spk_ids)} 个说话人"
-            + (f"（超长切分后 {len(segments)} 段）" if len(segments) != len(turns) else "")
+            + (f"（超长切分后 {n_before_merge} 段）" if n_before_merge != len(turns) else "")
             + (f"，碎段并入后 {len(segments)} 段（原 {n_before_merge} 段）"
                if len(segments) != n_before_merge else "")
-            + (f"（超长切分后 {len(segments)} 段）" if len(segments) != len(turns) else "")
             + (f"，重叠区间 {len(overlaps)} 处" if overlaps else "")
             + f" (累计 {time.time()-t0:.0f}s)")
     else:
@@ -2991,8 +3270,9 @@ def run_single(argv=None):
                   file=sys.stderr)
     if parsed is None:
         unit_files = write_unit_wavs(audio, units, tmp_dir)
-        parsed = infer(unit_files,
-                       resume=(_make_resume(units) if not args.no_resume else None))
+        infer_start = time.perf_counter()
+        parsed = infer(unit_files, units)
+        runtime["transcription_s"] = round(time.perf_counter() - infer_start, 3)
     punc = None; gc_cuda()   # 转写已完成,置 None 放开闭包 cell 引用
     if len(parsed) != len(units):  # 防御：任何引擎返回短列表都不能让 zip 静默截断
         print(f"[warn] 识别结果 {len(parsed)} 条 / 输入 {len(units)} 条，缺失段按空文本补齐",

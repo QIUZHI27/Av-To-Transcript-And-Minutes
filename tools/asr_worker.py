@@ -57,6 +57,7 @@ class AsrWorker:
         self._env_factory = env_factory or (lambda: None)
         self._on_degraded = on_degraded
         self.proc = None
+        self._reader = None
         self.broken = False
         self.jobs = 0
 
@@ -64,17 +65,25 @@ class AsrWorker:
         if self._on_degraded is not None:
             self._on_degraded(what, exc)
 
-    def _start(self):
+    def preload(self):
+        """立即返回。预加载不占用协议行，首次 run 仍按原超时处理。"""
+        return self._start(preload=True) is not None and not self.broken
+
+    def _start(self, preload=False):
         if self.proc is not None or self.broken:
             return self.proc
         try:
             # stderr 直接继承父进程：worker 的进度/告警/引擎加载日志要进终端与 run.log，
             # 只有协议应答走 stdout 管道（stdout 是协议通道，混入日志会解析失败）
+            env = self._env_factory()
+            if preload:
+                import os
+                env = dict(os.environ if env is None else env, AV2M_PRELOAD="1")
             self.proc = subprocess.Popen(
                 [sys.executable, str(self.script), "--worker"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 text=True, encoding="utf-8", errors="replace",
-                env=self._env_factory(), bufsize=1)
+                env=env, bufsize=1)
         except OSError as e:
             print(f"[提示] 常驻转写进程启动失败，回退逐文件模式：{e}", file=sys.stderr)
             self.broken = True
@@ -85,8 +94,7 @@ class AsrWorker:
         """带超时读一行。返回 (line, timed_out)。
 
         为什么用线程而不是 select：Windows 上 select 只对 socket 有效，管道不支持。
-        线程读的代价是超时后该线程仍在阻塞——但它只持有一个即将被 kill 的进程的
-        管道，kill 后 readline 立即返回，线程随之退出，不会泄漏。
+        超时后先终止子进程，再回收读线程，避免在 readline 持锁时阻塞关闭。
         """
         box = {}
 
@@ -95,12 +103,16 @@ class AsrWorker:
                 box["line"] = proc.stdout.readline()
             except Exception as exc:          # 管道被 kill 时可能抛各类 OSError
                 box["error"] = exc
+            finally:
+                if self.proc is not proc:
+                    self._close_pipe(proc.stdout)
 
-        t = threading.Thread(target=_reader, daemon=True)
+        t = self._reader = threading.Thread(target=_reader, daemon=True)
         t.start()
         t.join(timeout_s)
         if t.is_alive():
             return None, True
+        self._reader = None
         if "error" in box:
             return None, False
         return box.get("line"), False
@@ -121,61 +133,81 @@ class AsrWorker:
         """执行一次转写；返回 (ok, error, stdout)。worker 不可用时返回 None 交给调用方回退。"""
         proc = self._start()
         if proc is None or proc.poll() is not None:
-            self.broken = True
-            return None
+            return self._abort()
         try:
             proc.stdin.write(json.dumps({"audio": str(audio), "args": argv},
                                         ensure_ascii=False) + "\n")
             proc.stdin.flush()
-        except (BrokenPipeError, OSError):
-            self.broken = True
-            return None
+        except (OSError, ValueError):
+            return self._abort()
 
         timeout_s = self._timeout_for(audio)
         line, timed_out = self._readline_timeout(proc, timeout_s)
         if timed_out:
             # 卡死与崩溃必须都标记 broken 并 kill：留着这个进程下次还会再挂一次
-            print(f"[提示] 常驻转写进程 {timeout_s:.0f}s 无应答（疑似卡死），"
-                  f"已终止，本份回退逐文件模式", file=sys.stderr)
-            self.kill()
-            self.broken = True
-            return None
+            print(f"[提示] 常驻转写进程 {timeout_s:g}s 无应答（疑似卡死），"
+                  f"正在终止，本份回退逐文件模式", file=sys.stderr)
+            return self._abort()
         if not line:
             # worker 在任务中途死掉：标记不可用，让调用方回退重跑这一份
             print("[提示] 常驻转写进程已退出，本份回退逐文件模式", file=sys.stderr)
-            self.broken = True
-            return None
+            return self._abort()
         try:
             resp = json.loads(line)
         except ValueError:
-            self.broken = True
-            return None
+            return self._abort()
+        if not isinstance(resp, dict) or not isinstance(resp.get("ok"), bool):
+            return self._abort()
         self.jobs += 1
-        return bool(resp.get("ok")), resp.get("error"), resp.get("stdout") or ""
+        return resp["ok"], resp.get("error"), resp.get("stdout") or ""
+
+    def _abort(self):
+        """协议已不可用，先释放模型和管道，再让调用方回退逐文件模式。"""
+        self.broken = True
+        self.kill()
+        return None
+
+    def _close_pipe(self, stream):
+        try:
+            if stream is not None and not stream.closed:
+                stream.close()
+        except OSError as exc:
+            self._degraded("关闭转写进程管道", exc)
 
     def kill(self):
         """强杀 worker 并清空引用。与 close 的区别：close 是优雅退出，这是异常路径。"""
         proc, self.proc = self.proc, None
         if proc is None:
             return
+        reader, self._reader = self._reader, None
         try:
-            proc.kill()
-        except Exception:
-            pass
+            if proc.poll() is None:
+                proc.kill()
+        except OSError as exc:
+            self._degraded("终止常驻转写进程", exc)
         try:
             proc.wait(timeout=5)
-        except Exception:
-            pass
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self._degraded("等待常驻转写进程退出", exc)
+        finally:
+            # wait 只回收进程，父进程的 PIPE 必须单独关闭。stderr 继承自调用方。
+            self._close_pipe(proc.stdin)
+            if reader is not None and reader.is_alive():
+                reader.join(timeout=1)
+            # 若孙进程仍持有写端，交给读线程在退出时关闭，主线程不能无限等锁。
+            if reader is None or not reader.is_alive():
+                self._close_pipe(proc.stdout)
 
     def close(self):
         if self.proc is None:
             return
         try:
-            self.proc.stdin.write(json.dumps({"op": "shutdown"}) + "\n")
-            self.proc.stdin.flush()
-            self.proc.wait(timeout=10)
-        except Exception:
-            pass
+            if self.proc.poll() is None:
+                self.proc.stdin.write(json.dumps({"op": "shutdown"}) + "\n")
+                self.proc.stdin.flush()
+                self.proc.wait(timeout=10)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            self._degraded("请求常驻转写进程退出", exc)
         finally:
             self.kill()
 
@@ -191,6 +223,7 @@ class WorkerPool:
 
     def get(self, script, **kwargs):
         if self._worker is None or self._worker.script != script:
+            self.shutdown()
             self._worker = AsrWorker(script, **kwargs)
         return self._worker
 

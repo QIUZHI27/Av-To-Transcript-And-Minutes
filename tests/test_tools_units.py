@@ -703,10 +703,13 @@ def test_cli_json_contract():
     check("默认模式错误在 stderr", "不存在" in r4.stderr, r4.stderr[:80])
 
     # --watch 模式下 --json 不该透传给子进程，否则每个子进程各自往 stdout 打 JSON。
-    # 直接验透传过滤逻辑，不启常驻进程（watch 是死循环，起进程测会挂住）。
-    import inspect
-    src = inspect.getsource(av.main)
-    check("watch 分支显式排除 --json", 'if tok == "--json"' in src, "")
+    # 截获投递入口，检查实际参数，不进入常驻循环。
+    from unittest.mock import patch
+    with patch.object(sys, "argv", [entry, "--watch", str(ROOT), "--json", "--meeting"]), \
+            patch.object(av, "watch_dir", return_value=0) as watch:
+        check("watch 分支显式排除 --json", av.main() == 0 and
+              watch.call_count == 1 and watch.call_args.args == (ROOT, ["--meeting"]),
+              str(watch.call_args))
 
 
 def test_mcp_minutes_tools():
@@ -1159,7 +1162,8 @@ def test_mcp_jobs_prune():
                 d = root / f"job{i}"
                 d.mkdir()
                 (d / "job.json").write_text(
-                    json.dumps({"created_at": f"2026-12-0{i + 1}T00:00:00"}),
+                    json.dumps({"job_id": d.name, "status": "completed",
+                                "created_at": f"2026-12-0{i + 1}T00:00:00"}),
                     encoding="utf-8")
                 (d / "run.log").write_bytes(b"x" * 300)
 

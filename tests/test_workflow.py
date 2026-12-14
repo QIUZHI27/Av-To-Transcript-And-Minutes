@@ -1,13 +1,17 @@
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import av_to_transcript_and_minutes as pipe
 import run_state as state
+import docx_delivery
 
 
 class Workflow(unittest.TestCase):
@@ -32,6 +36,228 @@ class Workflow(unittest.TestCase):
         self.src.write_bytes(b"axc")
         d = state.workspace(self.src, self.out, "direct")
         self.assertEqual(len({item[0] for item in (a, b, c, d)}), 4)
+
+    def test_clean_delivery(self):
+        def render(root):
+            (root / "人声.wav").write_bytes(b"scratch")
+            (root / "manifest.json").write_text("{}")
+            path = root / "原文.docx"
+            with ZipFile(path, "w") as package:
+                package.writestr("word/document.xml", "<document><t>demo</t></document>")
+                package.writestr("word/styles.xml", '<w:sz w:val="24"/><w:color w:val="000000"/>')
+            return path
+
+        extra = render(self.root).rename(self.root / "总结.docx")
+        self.out.mkdir()
+        old = self.out / "原文.docx"
+        old.write_bytes(b"existing")
+        paths = docx_delivery.deliver(self.out, render, extra)
+        self.assertEqual([p.name for p in paths], ["原文（2）.docx", "总结.docx"])
+        self.assertEqual(set(self.out.iterdir()), {old, *paths})
+        self.assertEqual(old.read_bytes(), b"existing")
+        self.assertEqual(extra.read_bytes(), paths[1].read_bytes())
+        with ZipFile(paths[0]) as result:
+            self.assertEqual(result.read("word/styles.xml"), b'<w:color w:val="000000"/><w:sz w:val="24"/>')
+        self.assertEqual((self.root / "人声.wav").read_bytes(), b"scratch")
+
+    def test_no_delivery_on_bad_docx(self):
+        def empty(root):
+            path = root / "原文.docx"
+            with ZipFile(path, "w") as package:
+                package.writestr("word/document.xml", "<document><t> </t></document>")
+            return path
+        with self.assertRaisesRegex(RuntimeError, "为空"):
+            docx_delivery.deliver(self.out, empty)
+        with self.assertRaisesRegex(RuntimeError, "本次任务"):
+            docx_delivery.deliver(self.out, lambda _: self.src)
+        self.assertFalse(list(self.out.iterdir()))
+        self.assertEqual(self.src.read_bytes(), b"abc")
+
+    def test_pipeline_policy(self):
+        opts = dict(engine=None, require_gpu=True, diarize_engine="pyannote")
+        with patch.dict(os.environ, AV2M_PIPELINE="1"), patch.object(pipe, "asr_worker") as worker:
+            self.assertTrue(pipe.start_pipeline(opts))
+            worker.return_value.preload.assert_called_once()
+            for changes in ({"engine": "cloud"}, {"require_gpu": False},
+                            {"diarize_engine": "campp"}, {"no_diarize": True}):
+                self.assertFalse(pipe.start_pipeline(opts | changes))
+            os.environ["AV2M_PIPELINE"] = "0"
+            self.assertFalse(pipe.start_pipeline(opts))
+            worker.assert_called_once()
+
+    def test_preload_protocol(self):
+        script = self.root / "worker.py"
+        script.write_text(
+            "import os, sys, json\n"
+            "for line in sys.stdin:\n"
+            "    job = json.loads(line)\n"
+            "    if job.get('op') == 'shutdown': break\n"
+            "    print(json.dumps({'ok': True, 'stdout': os.getenv('AV2M_PRELOAD')}), flush=True)\n",
+            encoding="utf-8")
+        worker = pipe.AsrWorker(script, timeout_s=5)
+        self.addCleanup(worker.close)
+        self.assertTrue(worker.preload())
+        pid = worker.proc.pid
+        self.assertTrue(worker.preload())
+        self.assertEqual(worker.proc.pid, pid)
+        self.assertEqual(worker.run(self.src, []), (True, None, "1"))
+        self.assertEqual(worker.jobs, 1)
+        proc = worker.proc
+        worker.close()
+        self.assertEqual(proc.returncode, 0)
+        self.assert_worker_released(worker, proc)
+
+    def assert_worker_released(self, worker, proc):
+        # 持有 Popen 引用，避免垃圾回收替实现关管道而掩盖泄漏。
+        self.assertIsNone(worker.proc)
+        self.assertIsNotNone(proc.returncode)
+        self.assertTrue(proc.stdin.closed)
+        self.assertTrue(proc.stdout.closed)
+
+    def test_worker_failure_releases_pipes_before_fallback(self):
+        script = self.root / "worker.py"
+        for mode, reply in (("timeout", "time.sleep(60)"), ("eof", "sys.exit(1)"),
+                            ("protocol", "print('bad', flush=True)"),
+                            ("wrong_type", "print('[]', flush=True)")):
+            with self.subTest(mode=mode):
+                script.write_text("import sys, time\nfor line in sys.stdin:\n    " + reply + "\n",
+                                  encoding="utf-8")
+                worker = pipe.AsrWorker(script, timeout_s=0.2 if mode == "timeout" else 5)
+                self.addCleanup(worker.close)
+                self.assertTrue(worker.preload())
+                proc = worker.proc
+                self.assertIsNone(worker.run(self.src, []))
+                self.assertTrue(worker.broken)
+                self.assert_worker_released(worker, proc)
+                self.assertIsNone(worker.run(self.src, []))
+                self.assertFalse(worker.preload())
+
+    def test_worker_pool_switch_and_repeated_shutdown(self):
+        script = self.root / "worker.py"
+        script.write_text("import sys\nsys.stdin.readline()\n", encoding="utf-8")
+        pool = pipe.WorkerPool()
+        self.addCleanup(pool.shutdown)
+        first = pool.get(script)
+        self.addCleanup(first.close)
+        self.assertTrue(first.preload())
+        proc = first.proc
+        self.assertIs(pool.get(script), first)
+        other = self.root / "other.py"
+        other.write_bytes(script.read_bytes())
+        second = pool.get(other)
+        self.assert_worker_released(first, proc)
+        self.assertTrue(second.preload())
+        proc = second.proc
+        pool.shutdown()
+        pool.shutdown()
+        self.assert_worker_released(second, proc)
+
+    def test_worker_shutdown_after_batch_exception(self):
+        script = self.root / "worker.py"
+        script.write_text("import sys\nsys.stdin.readline()\n", encoding="utf-8")
+        pool = pipe.WorkerPool()
+        self.addCleanup(pool.shutdown)
+        worker = pool.get(script)
+        self.assertTrue(worker.preload())
+        proc = worker.proc
+        with patch.object(pipe, "_worker_pool", pool), patch.object(
+                pipe, "_main", side_effect=RuntimeError("batch failed")):
+            with self.assertRaisesRegex(RuntimeError, "batch failed"):
+                pipe.main()
+        self.assert_worker_released(worker, proc)
+
+    def test_worker_broken_input_and_shutdown_timeout(self):
+        script = self.root / "worker.py"
+        script.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+        worker = pipe.AsrWorker(script, timeout_s=5)
+        self.addCleanup(worker.close)
+        self.assertTrue(worker.preload())
+        proc = worker.proc
+        wait = proc.wait
+
+        def short_wait(timeout):
+            # 只缩短主动退出的等待，强杀后仍真实等待进程结束。
+            return wait(timeout=0 if timeout == 10 else timeout)
+
+        with patch.object(proc, "wait", side_effect=short_wait):
+            worker.close()
+        self.assert_worker_released(worker, proc)
+        self.assertTrue(worker.preload())
+        proc = worker.proc
+        proc.stdin.close()
+        self.assertIsNone(worker.run(self.src, []))
+        self.assert_worker_released(worker, proc)
+
+    def test_worker_job_error_still_reuses_process(self):
+        script = self.root / "worker.py"
+        script.write_text(
+            "import sys, json\nfor line in sys.stdin:\n"
+            "    if json.loads(line).get('op') == 'shutdown': break\n"
+            "    print(json.dumps({'ok': False, 'error': 'bad audio'}), flush=True)\n",
+            encoding="utf-8")
+        worker = pipe.AsrWorker(script, timeout_s=5)
+        self.addCleanup(worker.close)
+        self.assertEqual(worker.run(self.src, []), (False, "bad audio", ""))
+        proc = worker.proc
+        self.assertEqual(worker.run(self.src, []), (False, "bad audio", ""))
+        self.assertIs(worker.proc, proc)
+        self.assertFalse(worker.broken)
+        worker.kill()
+        worker.kill()
+        self.assert_worker_released(worker, proc)
+
+    def test_real_worker_rejects_bad_input_then_shuts_down(self):
+        script = Path(pipe.__file__).parent / "skills/funasr-transcribe/scripts/qwen_asr.py"
+        worker = pipe.AsrWorker(script, env_factory=lambda: pipe.child_env(AV2M_PRELOAD="0"))
+        self.addCleanup(worker.close)
+        proc = worker._start()
+        for data in ("not-json", "[]"):
+            proc.stdin.write(data + "\n")
+            proc.stdin.flush()
+            line, timed_out = worker._readline_timeout(proc, 10)
+            self.assertFalse(timed_out)
+            reply = json.loads(line)
+            self.assertIs(reply["ok"], False)
+            self.assertTrue(reply["error"])
+        worker.close()
+        self.assertEqual(proc.returncode, 0)
+        self.assert_worker_released(worker, proc)
+
+    def test_demucs_gpu_stats(self):
+        stats = {"demucs_backend": "cuda_graph", "demucs_peak_mib": 800.5}
+        (self.root / "demucs.json").write_text(json.dumps(stats), encoding="utf-8")
+        with patch.dict(os.environ, AV2M_DEMUCS_CUDA="1"), patch.object(pipe, "run_child") as child:
+            result = pipe.run_demucs("demucs", "htdemucs", self.src, self.root, True)
+        child.assert_called_once()
+        cmd = child.call_args.args[0]
+        self.assertEqual(Path(cmd[1]).name, "demucs_cuda.py")
+        self.assertEqual(cmd[2:4], ["--device", "cuda:0"])
+        self.assertEqual(result["demucs_peak_mib"], stats["demucs_peak_mib"])
+        self.assertGreaterEqual(result["demucs_s"], 0)
+
+    def test_demucs_gpu_fallback(self):
+        failed = subprocess.CalledProcessError(1, "helper")
+        with patch.dict(os.environ, AV2M_DEMUCS_CUDA="1"), patch.object(pipe, "_degraded") as warn, \
+                patch.object(pipe, "run_child", side_effect=[failed, None, failed, failed]) as child:
+            result = pipe.run_demucs("demucs", "htdemucs", self.src, self.root, True)
+            warn.assert_called_once()
+            self.assertEqual(child.call_count, 2)
+            self.assertEqual(child.call_args.args[0], ["demucs", *child.call_args_list[0].args[0][2:]])
+            self.assertEqual(result["demucs_backend"], "cli")
+            with self.assertRaises(subprocess.CalledProcessError):
+                pipe.run_demucs("demucs", "htdemucs", self.src, self.root, True)
+            self.assertEqual(child.call_count, 4)
+
+    def test_demucs_cli(self):
+        for gpu, model, enabled in [(True, "htdemucs", "0"), (False, "htdemucs", "1"),
+                                    (True, "htdemucs_ft", "1")]:
+            with patch.dict(os.environ, AV2M_DEMUCS_CUDA=enabled), patch.object(pipe, "run_child") as child:
+                pipe.run_demucs("demucs", model, self.src, self.root, gpu)
+                child.assert_called_once()
+                cmd = child.call_args.args[0]
+                self.assertEqual(cmd[0], "demucs")
+                self.assertIn(model, cmd)
+                self.assertEqual("cuda:0" in cmd, gpu)
 
     def test_old_outputs(self):
         self.folder.mkdir(parents=True)
@@ -63,6 +289,30 @@ class Workflow(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "GPU 检查失败"):
                 state.require_cuda()
 
+    def test_ffmpeg_staging(self):
+        video = self.root / "track.mp4"
+        audio = self.root / "track.m4a"
+        video.write_bytes(b"original")
+        outputs = [(["-an"], video), (["-vn"], audio)]
+
+        def partial(cmd, **kwargs):
+            Path(cmd[cmd.index("-an") + 1]).write_bytes(b"video")
+
+        def successful(cmd, **kwargs):
+            partial(cmd)
+            Path(cmd[cmd.index("-vn") + 1]).write_bytes(b"audio")
+
+        with patch.object(pipe, "run_child", side_effect=partial):
+            with self.assertRaisesRegex(RuntimeError, "FFmpeg"):
+                pipe._ffmpeg_outputs(self.src, outputs)
+        self.assertEqual(video.read_bytes(), b"original")
+        self.assertFalse(audio.exists())
+        self.assertFalse(list(self.root.glob(".av-media-*")))
+        with patch.object(pipe, "run_child", side_effect=successful) as child:
+            pipe._ffmpeg_outputs(self.src, outputs)
+            child.assert_called_once()
+        self.assertEqual((video.read_bytes(), audio.read_bytes()), (b"video", b"audio"))
+
     def test_cache_and_flat(self):
         state.workspace(self.src, self.out, "direct")
         wav = self.folder / "人声_转写用.wav"
@@ -76,13 +326,23 @@ class Workflow(unittest.TestCase):
         def process(**opts):
             return pipe.separate_one(self.src, self.out, False, meeting=True,
                                      no_separate=True, opts=opts)
-        with patch.object(pipe, "article_skill", return_value=None), \
+        with patch.object(pipe, "render_docx", side_effect=lambda md, word: word.write_bytes(md.read_bytes())), \
              patch.object(pipe, "probe_audio_codec", return_value="wav"), \
              patch.object(pipe, "estimate_snr_db", return_value=None), \
              patch.object(pipe, "asr_worker", side_effect=AssertionError("不应启动识别")):
             self.assertEqual(process(), "done")
             self.assertEqual(process(), "skip")
-            self.assertEqual(process(corrections=[("么哒", "魔搭")]), "done")
+            self.md.with_suffix(".docx").unlink()
+            with patch.object(pipe, "probe_audio_codec", side_effect=AssertionError("不应重读音轨")):
+                self.assertEqual(process(), "redocx")
+                self.assertTrue(self.md.with_suffix(".docx").is_file())
+            runtime = {}
+            self.assertEqual(process(include_transcript=True, runtime=runtime), "skip")
+            self.assertEqual(runtime["asr"], "cache")
+            self.assertIn("么哒", runtime["transcript"]["lines"][0]["text"])
+            self.assertEqual(process(corrections=[("么哒", "魔搭")], include_transcript=True,
+                                     runtime=runtime), "done")
+            self.assertIn("魔搭", runtime["transcript"]["lines"][0]["text"])
             self.assertIn("魔搭", self.md.read_text("utf8"))
             self.assertEqual(original, cache.read_bytes())
             self.assertEqual(process(names="0=小王"), "done")

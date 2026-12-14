@@ -22,6 +22,7 @@
   python tools/prune_cache.py --selftest
 """
 import argparse
+import json
 import re
 import shutil
 import sys
@@ -39,6 +40,9 @@ PRUNABLE_PATTERNS = (
     re.compile(r"^\.asr_partial_.*\.json$"),
     re.compile(r"^\.names_used$"),
 )
+STAGED_MEDIA = re.compile(
+    r"\.av-media-[a-z0-9_]{8}\.(?:wav|m4a|mp3|flac|opus|ogg|ac3|eac3|mka|mp4|mkv|mov|avi|webm|flv|ts|wmv|m4v|3gp|mpg|mpeg)",
+    re.IGNORECASE)
 
 SIZE_UNITS = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
 
@@ -67,23 +71,47 @@ def is_prunable(path):
     return any(p.match(name) for p in PRUNABLE_PATTERNS)
 
 
-def scan(out_dir):
+def _owned(folder):
+    try:
+        marker = json.loads((folder / ".av-source.json").read_text(encoding="utf-8"))
+        return isinstance(marker, dict) and bool(re.fullmatch("[0-9a-f]{64}", str(marker.get("id"))))
+    except (OSError, ValueError):
+        return False
+
+
+def _folders(root):
+    for sub in sorted(root.iterdir()):
+        if not sub.is_dir() or sub.is_symlink() or sub.resolve().parent != root:
+            continue
+        yield sub
+        if re.fullmatch("source-[0-9a-f]{20}", sub.name):
+            for child in sorted(sub.iterdir()):
+                if (child.is_dir() and not child.is_symlink() and child.resolve().parent == sub
+                        and _owned(child)):
+                    yield child
+
+
+def scan(out_dir, now=None):
     """扫描输出目录，返回每个素材子目录的统计：[{dir, files:[(path,size,mtime)], bytes, newest}]。
 
-    只看一层子目录：管线结构固定为 <output>/<stem>/。
+    扫描一级目录和带来源标记的隔离工作区，不跟随目录链接。
     """
-    root = Path(out_dir)
+    root = Path(out_dir).resolve()
+    now = time.time() if now is None else now
     if not root.is_dir():
         return []
     result = []
-    for sub in sorted(p for p in root.iterdir() if p.is_dir()):
+    for sub in _folders(root):
         files = []
         for f in sub.iterdir():
-            if not f.is_file() or not is_prunable(f):
+            staged = STAGED_MEDIA.fullmatch(f.name)
+            if not (staged or is_prunable(f)) or f.is_symlink() or not f.is_file():
                 continue
             try:
                 st = f.stat()
             except OSError:
+                continue
+            if staged and (now - st.st_mtime < 86400 or not _owned(sub)):
                 continue
             files.append((f, st.st_size, st.st_mtime))
         if not files:
@@ -104,7 +132,7 @@ def plan_prune(out_dir, max_age_days=None, max_size=None, now=None):
     避免同一素材的音频与 JSON 一半留一半删（留半份没有复用价值）。
     """
     now = now if now is not None else time.time()
-    entries = scan(out_dir)
+    entries = scan(out_dir, now)
     doomed = []
 
     if max_age_days is not None and max_age_days >= 0:
@@ -216,6 +244,21 @@ def selftest():
         check("真删生效", not (old_dir / "人声.wav").exists())
         check("真删保留成稿", (old_dir / "会议原文-old.md").exists())
         check("真删统计文件数", res["deleted_files"] == 2, str(res))
+
+        nested = root / ("source-" + "a" * 20) / "demo"
+        nested.mkdir(parents=True)
+        (nested / ".av-source.json").write_text(json.dumps({"id": "a" * 64}))
+        staged = nested / ".av-media-abc12345.mp4"
+        staged.touch()
+        foreign = old_dir / staged.name
+        foreign.touch()
+        os.utime(foreign, (past, past))
+        files, _ = plan_prune(root, max_size=0, now=now)
+        check("保护新暂存文件", staged not in files)
+        os.utime(staged, (past, past))
+        files, _ = plan_prune(root, max_age_days=30, now=now)
+        check("隔离目录识别过期暂存", staged in files)
+        check("不清理归属未知的同名文件", foreign not in files)
 
     print(f"\n合计：PASS {ok} / FAIL {fail}")
     return 0 if fail == 0 else 1

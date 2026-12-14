@@ -28,7 +28,7 @@ TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parent
 
 # 技能是独立仓库（github.com/ADC1920/meeting-notes-expert），本仓不携带副本。
-# 定位顺序：环境变量 → 三处用户级安装目录。找不到时由调用方降级，不报错中断。
+# 定位顺序：环境变量 → 用户级安装目录。找不到时由调用方降级，不报错中断。
 # 2026-11-22 前这里还有一层「本仓 skills/ 副本」兜底，副本删除后该分支已无意义，一并去掉。
 
 
@@ -41,6 +41,7 @@ def _skill_dir() -> Path | None:
         home / ".zcode/skills/meeting-notes-expert",
         home / ".agents/skills/meeting-notes-expert",
         home / ".claude/skills/meeting-notes-expert",
+        home / ".codex/skills/meeting-notes-expert",
     ]
     for c in cands:
         if (c / "scripts/validate_minutes.py").is_file():

@@ -18,7 +18,7 @@
     · 版本号从 SKILL.md frontmatter 读，两边版本不同直接判失败（这是最直观的脱节信号）
 
 注意
-    本脚本依赖本机 ~/.zcode/skills，**不适合作 CI 门槛**。CI 只跑 --selftest 验证工具本身。
+    本脚本依赖本机实际安装的技能，**不适合作 CI 门槛**。CI 只跑 --selftest 验证工具本身。
 
 退出码
     0 一致 / 1 不一致 / 2 路径缺失等环境问题
@@ -111,6 +111,15 @@ def compare(repo: Path, user: Path, verbose: bool):
     return missing_in_user, missing_in_repo, differing
 
 
+def installed_skill(skill, home, override=None):
+    """按运行时优先级选择已安装副本。显式路径错误时不能悄悄改写另一份。"""
+    if override and skill == "meeting-notes-expert":
+        return Path(override).expanduser()
+    candidates = [home / base / "skills" / skill for base in
+                  (".zcode", ".agents", ".claude", ".codex")]
+    return next((p for p in candidates if (p / "SKILL.md").is_file()), candidates[0])
+
+
 def selftest() -> int:
     """零依赖自检：临时目录造两套技能，验证「一致/版本漂移/缺文件/换行差异」四种判定。
 
@@ -148,6 +157,13 @@ def selftest() -> int:
         make_skill(user_root)
 
         # 1. 一致 → 0
+        name = "meeting-notes-expert"
+        home = base / "home"
+        codex = make_skill(home / ".codex/skills")
+        check("可定位 Codex 安装", installed_skill(name, home) == codex)
+        zcode = make_skill(home / ".zcode/skills")
+        check("保留原有安装优先级", installed_skill(name, home) == zcode)
+        check("环境路径优先", installed_skill(name, home, str(codex)) == codex)
         argv = ["--repo-root", str(repo_root), "--user-root", str(user_root)]
         check("一致时应 exit 0", main(argv) == 0)
 
@@ -214,9 +230,19 @@ def selftest() -> int:
         check(".github 与 AGENTS.md 不算漂移", main(up_argv) == 0)
 
         # 10. 本仓无副本时，权威源正确回退到独立仓库（删副本后的主场景）
-        check("本仓无副本仍能工作",
-              main(["--repo-root", str(base / "empty-repo"), "--user-root", str(user_root),
-                    "--upstream-root", str(up)]) == 0)
+        clean_argv = ["--repo-root", str(base / "empty-repo"), "--user-root", str(user_root),
+                      "--upstream-root", str(up)]
+        check("本仓无副本仍能工作", main(clean_argv) == 0)
+
+        check("源与安装路径相同时拒绝自比对", main(argv + ["--upstream-root", str(user_skill)]) == 2)
+        (user_skill / "agents").mkdir()
+        ui = user_skill / "agents/openai.yaml"
+        ui.write_text("local", encoding="utf-8")
+        check("安装独有的界面元数据不能被忽略", main(up_argv) == 1)
+        (up / "agents").mkdir()
+        (up / "agents/openai.yaml").write_text("merged", encoding="utf-8")
+        check("元数据按源同步且再次校验", main(clean_argv + ["--fix"]) == 0 and
+              ui.read_text(encoding="utf-8") == "merged" and main(clean_argv) == 0)
 
         # 11. 用户级版本反超权威源时，--fix 必须拒绝（否则静默降级）
         # 2026-11-26 实测：本机独立仓库停在 v1.15.1、用户级已到 v1.17.1，
@@ -239,7 +265,7 @@ def main(argv=None):
     ap.add_argument("--skill", default="meeting-notes-expert", help="技能目录名")
     ap.add_argument("--repo-root", default=None, help="仓库根（默认脚本上两级）")
     ap.add_argument("--user-root", default=None,
-                    help="用户级技能根（默认 ~/.zcode/skills）")
+                    help="用户级技能根，优先于 MEETING_SKILL_DIR 和用户目录探测")
     ap.add_argument("--upstream-root", default=None,
                     help="独立仓库的技能目录（默认仓库同级目录下的同名技能；不存在则跳过比对）")
     ap.add_argument("--fix", action="store_true", help="用仓库版覆盖用户级缺失/不同的文件")
@@ -251,9 +277,9 @@ def main(argv=None):
         return selftest()
 
     repo_root = Path(args.repo_root) if args.repo_root else Path(__file__).resolve().parent.parent
-    user_root = Path(args.user_root) if args.user_root else Path(os.path.expanduser("~/.zcode/skills"))
     repo = repo_root / "skills" / args.skill
-    user = user_root / args.skill
+    user = (Path(args.user_root) / args.skill if args.user_root else
+            installed_skill(args.skill, Path.home(), os.getenv("MEETING_SKILL_DIR")))
     # 权威源：独立仓库优先；仓库副本已删除时就用独立仓库直接对用户级。
     up_arg = Path(args.upstream_root) if args.upstream_root else repo_root.parent / args.skill
     source = up_arg if (up_arg / "SKILL.md").is_file() else repo
@@ -261,11 +287,15 @@ def main(argv=None):
     if not source.is_dir():
         print(f"找不到技能权威源：{up_arg}（独立仓库）与 {repo}（本仓副本）均不存在", file=sys.stderr)
         return 2
-    if not user.is_dir():
+    if source.resolve() == user.resolve():
+        print("源目录与安装目录相同，无法验证独立副本", file=sys.stderr)
+        return 2
+    if not user.is_dir() or (args.fix and not args.user_root and not (user / "SKILL.md").is_file()):
         print(f"用户级技能目录不存在：{user}", file=sys.stderr)
-        print("（技能未安装到用户级，或安装位置不同——本检查只覆盖 ~/.zcode/skills）", file=sys.stderr)
+        print("请检查 --user-root 或 MEETING_SKILL_DIR", file=sys.stderr)
         return 2
 
+    print(f"校验安装位置 {user}")
     using_upstream = source == up_arg
     tag = "独立仓库" if using_upstream else "本仓副本"
     rv, uv = read_version(source), read_version(user)

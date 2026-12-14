@@ -26,6 +26,8 @@ jobs:
         run: python tests/test_tools_units.py
       - name: 素材隔离与出稿缓存回归
         run: python tests/test_workflow.py
+      - name: 索引与文件隔离回归
+        run: python tests/test_backend.py
       - name: ITN 单测（零依赖）
         run: python skills/funasr-transcribe/scripts/test_itn_zh.py
       - name: cloud 引擎单测（全 mock，零网络）
@@ -34,6 +36,10 @@ jobs:
         run: python skills/funasr-transcribe/scripts/test_cache_fingerprint.py
       - name: 超长段切分与声纹质心单测（零依赖，仅 numpy）
         run: python skills/funasr-transcribe/scripts/test_split_and_cluster.py
+      - name: Qwen 批次规划、拆批恢复与声纹帧复用
+        run: python skills/funasr-transcribe/scripts/test_cuda_batching.py
+      - name: pyannote 窗口、重叠掩码及跨块批次
+        run: python skills/funasr-transcribe/scripts/test_pyannote_cuda.py
       - name: VAD 自动选择 / 字幕硬切 / 阅读速度 / RTTM / 发言概览单测（零依赖）
         run: python skills/funasr-transcribe/scripts/test_v25_upgrade_units.py
       - name: pyannote 分块与重叠区间单测（无 pyannote 时自动跳过）
@@ -65,6 +71,8 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: 安装本仓工具依赖（仅 python-docx）
         run: pip install python-docx
+      - name: Word 原文与附稿排版交付
+        run: python tests/test_word_layout.py
       - name: 纪要导出与校验工具自检
         run: python tools/minutes_quality.py --selftest
       - name: 纪要质量评测基准自检
@@ -88,7 +96,9 @@ jobs:
         with:
           python-version: "3.12"
       - name: 安装 MCP SDK（${{ matrix.mcp-version }}）
-        run: pip install "${{ matrix.mcp-version }}"
+        run: pip install "${{ matrix.mcp-version }}" "filelock>=3.32.3,<5"
+      - name: MCP 任务调度与取消回归
+        run: python tests/test_backend.py
       - name: MCP stdio 握手与工具调用
         run: python tests/test_mcp_e2e.py
 

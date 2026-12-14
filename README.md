@@ -20,15 +20,27 @@
 python av_to_transcript_and_minutes.py <视频/音频文件或文件夹> [-o 输出目录] [--meeting] [--srt] …
 ```
 
-v2.8.0 ｜ Windows / Linux / macOS ｜ Python 3.10+ ｜ FFmpeg 需在 PATH
+v2.17.0 ｜ Windows / Linux / macOS ｜ Python 3.10+ ｜ FFmpeg 需在 PATH
 
 ## Windows 本地使用
 
-双击根目录的 **会议转写.cmd** 选择音视频，或把文件、文件夹拖到脚本上。使用项目的 Python、Qwen 和 GPU，输出保存在素材旁的 `separated_out`。多选文件依次处理，目录输入共用一次管线运行。目录内同名素材、替换过内容的录音或切换人声处理模式时，程序会按来源另建 `source-<摘要>` 子目录。首次处理旧版目录也会另存，请通过清单查找新文件。
+双击根目录的 **会议转写.cmd** 选择音视频，或把文件、文件夹拖到脚本上。多选文件依次处理，目录输入共用一次管线运行。桌面入口默认用 `--docx-only`，只向素材旁的 `separated_out` 交付原文 Word。每份素材使用独立临时目录，交付后自动清理音轨、识别 JSON、排版底稿等文件，不写日志或清单。旧文件保留，同名另存。原文由项目内置的 Word 工具生成，保留时间戳、说话人和发言内容。
+
+用户指定总结稿或纪要时，Agent 阅读原文后撰写并审核，根据内容决定标题层级、重点、列表和表格。短结论可以直接成段，对照数据可用表格，不强制套用章节。桌面入口本身只转写，不调用模型代写附稿。
+
+- 原文、总结及纪要的页面底部仅居中显示动态页码 `-n-`。安装 meeting-notes-expert v1.27.0 或更高版本可默认使用听脑风格，Markdown 附稿按底稿文件名前缀“总结”或“纪要”及内容自动选择技能版式。总结可用 `> ` 标出概要，用 `## [03:20] 议题` 生成可跳转的章节速览，纪要用原生章节及议题标题。技能缺失或尚无版式模块时保留本地基础版式。原文按字面排版，已排好的 DOCX 照原样交付。
+- 已有原文时，Agent 可直接制作 Word，也可在临时目录写好底稿后运行 `python tools/word_layout.py "临时目录/总结-主题-日期.md" -o "交付目录"`。只生成附稿，无需重新识别。核验后清理 Agent 创建的临时底稿，保留用户提供的文件。
+- 已有附稿时，单文件 `--docx-only` 命令可加 `--companion-docx "总结-主题-日期.docx"` 原样发布定稿，或加 `--companion-md "纪要-主题-日期.md"` 将指定底稿转成 Word。两项互斥，程序不会自动挑选附近文件。
+- 内置工具支持 UTF-8 底稿中的 `#` 至 `####` 标题、`**重点**`、`- 列表`、`> 提示` 和首尾带竖线的表格（分隔行每列至少三个短横线）。更复杂的版式由 Agent 直接制作 DOCX。附稿结构标记不会用于解释转写原话。
+
+仅交付模式不保留可复用的识别缓存，再跑将重新推理。开发、字幕、缓存续跑和 MCP 仍可使用不带 `--docx-only` 的工作模式。
 
 - 会议入口强制检查 CUDA。命令行可传 `--require-gpu` 或设置 `AV2M_REQUIRE_GPU=1`。未启用保护时保留原有设备选择行为。
 - 入口对音频启用 `--auto-separate`，20 ms 帧的 90% 与 10% 分位电平相差至少 35 dB 时跳过 Demucs。这个启发式判断不能区分背景音乐和人声。含音乐的素材建议直接用命令行默认分离，纯人声可显式用 `--no-separate`。视频在自动模式下仍做人声分离。
-- `manifest.json` 记录最近一次运行。每项的 `work_dir` 指向实际工作目录，`runtime` 记录分离方式、缓存或推理状态。本地识别时的峰值是该 ASR 进程的 PyTorch 分配量，不包含独立 Demucs 进程。`minutes` 标明提炼原文与目标稿名，交由 AI 按 meeting-notes-expert 生成纪要。再次运行时只校验精确同名的关联纪要。
+- 启用 `--require-gpu` 时，默认 `htdemucs` 在 Demucs 4.1.0 下使用 FP32 分块合并。保留原训练窗、单次随机平移和 25% 重叠。达到 32 窗时使用 CUDA Graph，前两窗逐值对照原模型。版本不兼容、图校验失败或显存不足时，退出加速进程，用原版 Demucs 在同一 GPU 重试一次。设置 `AV2M_DEMUCS_CUDA=0` 可直接走原版。两条路径共用缓存，比较时请用不同输出目录并加 `--force`。原模型每次随机平移，逐样本对照需在测试中固定相同随机种子。
+- 实际执行分离时，清单的 `runtime.demucs_s` 记录整个分离子进程耗时（含加载、写盘和可能的重试），`demucs_backend` 为 `cuda_graph`、`cuda` 或 `cli`。加速路径另记 `demucs_windows`、`demucs_inference_s`（含归一化和拼接）、`demucs_write_s` 和 `demucs_peak_mib`（分离进程 PyTorch 分配峰值）。本机缓存模型后，可运行 `python tests/test_demucs_cuda.py` 对照原版浮点输出与 PCM16 文件。
+- CUDA 会议模式下，本地 Qwen + pyannote 在 Demucs 工作期间启动常驻进程。总显存至少 14 GiB、可用至少 10 GiB 时首份预加载两套权重。预加载失败或显存不足时按原顺序加载。全轨防削波与响度处理完成后，pyannote 分离与 Qwen 输入重采样并行。跨块声纹和发言合并确定后，Qwen 最多提前准备一批特征，保持分批顺序与 OOM 拆批逻辑。设置 `AV2M_PIPELINE=0` 可关闭这些重叠调度。
+- 工作模式的 `manifest.json` 或 `--json` 响应记录 `runtime`。预加载耗时 `preload_s` 和重采样耗时 `qwen_audio_s` 与其他阶段重叠。分离期间的进程峰值 `diarization_peak_mib` 包含当时已驻留的 Qwen 权重。识别进程的 PyTorch 峰值不包含独立 Demucs 进程。工作模式下 `minutes` 标明提炼原文与目标稿名，交由 AI 按 meeting-notes-expert 生成纪要。
 - `--flat` 另存 Word 和请求的字幕或说话人日志，保留工作目录及 Markdown。`--clean` 可清理可重建中间件。已有成稿手工修改后，建议改用新的输出目录。`--force` 会覆盖工作目录中的成稿。
 - 普通 `--replace` 和词典中的显式替换可从原始识别缓存重出稿，原始 JSON 仍保留识别文本。配合 `--asr-extra` 或 `--replace-save` 时沿用引擎内纠错。`--max-line` 最小值为 8。跨字幕边界的长词可能需要人工复核。
 
@@ -36,7 +48,7 @@ v2.8.0 ｜ Windows / Linux / macOS ｜ Python 3.10+ ｜ FFmpeg 需在 PATH
 
 ~~~powershell
 uv sync --locked --python 3.12 --extra mcp --extra aed --extra fuzzy
-.\.venv\Scripts\python.exe av_to_transcript_and_minutes.py "录音.wav" --meeting --require-gpu --auto-separate
+.\.venv\Scripts\python.exe av_to_transcript_and_minutes.py "录音.wav" --meeting --require-gpu --auto-separate --docx-only
 ~~~
 
 ## 核心能力
@@ -179,6 +191,8 @@ python av_to_transcript_and_minutes.py 会议录音.m4a --meeting
 | `--no-diarize` | 单人素材跳过说话人分离，与 `--meeting` 互斥 |
 | `-o` / `--output` | 输出目录，默认输入旁 `separated_out/` |
 | `--asr-engine qwen\|aed\|auto\|cloud` | 识别引擎 |
+| `--asr-extra "--batch-size 8 --no-shared-frames"` | Qwen 以原顺序固定每批 8 段，同时关闭 pyannote 声纹帧共享，供复核 |
+| `--asr-extra=--no-pyannote-batch` | 仅关闭 v2.12 的 pyannote GPU 批处理，保留 v2.11 的声纹帧共享与 Qwen 自动批量 |
 | `--diarize-engine auto\|pyannote\|campp` | 说话人分离引擎 |
 | `--num-speakers` / `--min-speakers` / `--max-speakers` | 人数约束（pyannote） |
 | `--pyannote-chunk-s` / `--pyannote-overlap-s` | 分块时长与块间重叠，默认 900 / 30 秒 |
@@ -205,6 +219,7 @@ python av_to_transcript_and_minutes.py 会议录音.m4a --meeting
 | `--no-separate` / `--no-asr` | 跳过人声分离 / 只拆轨与分离 |
 | `--watch DIR` | 目录监视 |
 | `--clean` / `--flat` | 清中间件 / 平铺成稿 |
+| `--docx-only` / `--companion-docx` / `--companion-md` | 仅交付原文 Word，可从 Word 定稿或 Markdown 底稿附带一份指定的总结稿或纪要 Word |
 | `--log` / `--verbose` | 落运行日志 / 实时透传子进程输出 |
 | `--json` | 结果打成单个 JSON 到 stdout（进度走 stderr），供 agent 与脚本消费；退出码固定五档 |
 | `--force` | 重跑已处理素材 |
@@ -328,7 +343,9 @@ python tools/prune_cache.py out/ --max-age 7 --dry-run
 
 两条淘汰轴取并集：年龄按「目录内最新文件」判，容量按「整目录最旧优先」删——同一素材的音频与 JSON 不会被拆成一半留一半。
 
-MCP 的任务目录（`~/.av2m/jobs/`）另有独立清理：每次 `transcribe_start` 前保留最近 50 个任务目录（`AV2M_JOBS_KEEP` 可调），`run.log` 超过 2 MB 只留尾部（`AV2M_LOG_MAX_BYTES` 可调）。
+MCP 每次新投递时保留最近 50 个已结束任务（`AV2M_JOBS_KEEP` 可调）。排队中、运行中、归属不明和含额外文件的目录不会被删除。已结束任务的 `run.log` 超过 2 MiB 时只留尾部（`AV2M_LOG_MAX_BYTES` 可调）。任务快照含全文，会随任务清理，输出目录里的成稿保留。
+
+视频拆轨需要两个输出时，FFmpeg 只打开一次源文件。拆轨、转码、分声道和噪声门先写临时文件，命令成功且各输出非空后再逐个替换正式文件。缓存清理同时识别带来源标记的 `source-*/<素材名>/` 隔离目录。在有来源标记的目录内，超过 24 小时的 `.av-media-*` 暂存文件才参与原有年龄和容量判定。
 
 ## 工具层
 
@@ -362,13 +379,13 @@ python tools/minutes_eval.py 会议纪要-x.md --source 会议原文-x.md --gate
 python tools/mcp_server.py
 ```
 
-跨会议检索用 trigram 而不是 unicode61：中文没有词边界，unicode61 会把整句当成一个大 token，子串查询永远命中不了。trigram 按三字滑窗建索引，三字及以上任意子串可匹配，两字退到 LIKE 扫描。
+跨会议检索按三字滑窗建索引，三字及以上的词走 FTS5，一到两个字走 LIKE 字面匹配。索引识别 `[mm:ss]` 和 `[h:mm:ss]`，无时间戳的续段归入上一位发言人。每份文件在独立事务中更新。旧索引中未改动的长会议原文需执行一次 `python tools/meeting_index.py add <原目录> --force` 才能补齐之前漏掉的段落。
 
 MCP 暴露 10 个工具，覆盖从投递到验收的完整链路：
 
 | 工具 | 用途 |
 |---|---|
-| `transcribe_start` | 提交转写，立即返回 `job_id`；同内容同参数幂等复用 |
+| `transcribe_start` | 提交后返回 `job_id`，同路径、指纹和配置复用任务 |
 | `transcribe_status` | 查状态，`wait_seconds` 可做有界长轮询（上限 25 秒，见下） |
 | `transcribe_result` | 分页取逐段结果，返回 `has_more` 与「未拉完不得总结」硬提示 |
 | `transcribe_cancel` / `transcribe_list` | 取消任务、列出最近任务 |
@@ -383,7 +400,17 @@ MCP 暴露 10 个工具，覆盖从投递到验收的完整链路：
 - **结构化输出**。每个工具声明 `outputSchema` 并返回结构化结果，字段名是稳定契约。工具还带 `readOnlyHint`/`destructiveHint`/`idempotentHint` 注解，将来要做只读模式可直接按注解过滤注册。
 - **大结果不塞上下文**。成稿挂在 `meeting://{stem}/transcript`、`/minutes`、`/timeline` 三个资源模板上，agent 按需读取；逐段内容用分页，不会把上万字稿件一次压进对话。
 
-`transcribe_start` 状态落 `~/.av2m/jobs/`（`AV2M_JOBS` 可覆盖），进程重启后仍可查。幂等键是输入内容哈希加参数哈希。参数只接受白名单，拼错的键会被拒。
+`transcribe_start` 把状态写入 `~/.av2m/jobs/`（`AV2M_JOBS` 可覆盖）。多个本机 MCP 服务共用该目录时，`filelock` 保证一次只执行一条管线，每个服务最多排队 100 个任务。单任务默认最多运行 24 小时，可通过 `AV2M_JOB_TIMEOUT` 设置秒数。独立 CLI 不参与这条队列。
+
+提交时结合源绝对路径、文件元数据、首尾各 1 MiB、参数、默认词表和引擎配置判断复用。主管线仍按完整源文件哈希隔离工作目录。已完成任务复用前还检查结果快照和成稿哈希。排队期间更换素材会使任务失败，请重新提交。
+
+独立监控进程接手后，即使提交进程退出，只要监控进程仍在运行，新会话就能按原编号查询或取消。部分宿主（如 Windows 上的 MCP SDK 2.3）关闭会话时会结束整个进程树。此时或任务还在内存队列中就断开时，状态查询会返回 `failed` 和 `interrupted=true`。确认原管线已停止后，用相同路径和配置再次提交。身份未变时沿用原编号，并复用仍有效的缓存。不会自动重新执行磁盘中的历史命令。
+
+新快照超过 128 段时会生成 `pages.json`，记录每块的字节位置、校验值和说话人等元数据。分页只解析涉及的块。旧快照或分页索引损坏时回退到整份快照，所读正文校验失败时拒绝提供该页。SQLite 同步记录每份文件的全文索引行号范围，更新时用会议编号和区间双重校验，旧库会在下一次更新相关文件时补齐。
+
+等 `transcribe_status` 返回 `completed` 后，用 `transcribe_result` 分页读取本次改名、纠错后的结果。仅有全文的单人转写返回一段，起止时间为 0 表示没有时间戳。旧任务有多个候选缓存时需重新提交。资源名重复时用 `meeting://{job_id}/transcript` 精确读取。取消排队任务会阻止启动，运行中任务由原工作进程终止，返回 `running` 时应继续轮询。
+
+CLI 可用 `--json --include-transcript` 获取同一份结构化结果。此选项仅允许单文件转写，全文只进入标准输出的 `transcript` 字段，默认关闭，共享的 `manifest.json` 不含该字段。
 
 长轮询上限取 25 秒而不是常见的 60：MCP 客户端的工具调用超时普遍在 30 秒档（2026-11-26 在 ZCode 实测，设 60 秒时 30 秒即被掐断并报 timeout，等待全白费）。需要更久的等待就多次调用，每次都在客户端超时线以内。
 
@@ -455,9 +482,9 @@ Av-To-Transcript-And-Minutes/
 
 纪要技能不在本仓，见下节。
 
-## 纪要技能（独立项目）
+## 纪要与 Word 文档技能（独立项目）
 
-纪要的模板、校验器与排版脚本在独立仓库 [ADC1920/meeting-notes-expert](https://github.com/ADC1920/meeting-notes-expert)，本仓不携带副本。
+纪要的模板、校验器与排版脚本在独立仓库 [ADC1920/meeting-notes-expert](https://github.com/ADC1920/meeting-notes-expert)，本仓不携带副本。统一入口 `meeting-notes-expert` 可整理总结、生成 Word，也可对现有文档做修订、批注和预览。基础 Word 出稿随转写项目提供。
 
 ```bash
 git clone https://github.com/ADC1920/meeting-notes-expert.git ~/.zcode/skills/meeting-notes-expert
@@ -465,8 +492,10 @@ python "$HOME/.zcode/skills/meeting-notes-expert/scripts/validate_minutes.py" --
 ```
 
 本仓的 `tools/minutes_quality.py` 与 `tools/meeting_index.py` 按
-`MEETING_SKILL_DIR` → `~/.zcode/skills` → `~/.agents/skills` → `~/.claude/skills`
-顺序自动找技能；找不到时降级（导出/索引按空处理并打印提示），不影响管线本身。
+`MEETING_SKILL_DIR` → `~/.zcode/skills` → `~/.agents/skills` → `~/.claude/skills` → `~/.codex/skills`
+顺序自动找技能。缺失时会提示并跳过导出或索引，不影响转写。
+
+开发时将独立仓库放在本项目同级。运行 `python scripts/check_skill_sync.py` 可检查文件和版本，`--user-root` 可明确指定安装根目录，例如 `~/.codex/skills`。如需同步，先核对本机差异并保留需要的修改，再运行 `python scripts/check_skill_sync.py --fix`。
 
 ## 验证与质量基线
 
@@ -479,6 +508,8 @@ python tests/test_quality_baseline.py
 
 # 引擎与工具单测
 python skills/funasr-transcribe/scripts/test_qwen_asr_units.py
+python skills/funasr-transcribe/scripts/test_cuda_batching.py
+python skills/funasr-transcribe/scripts/test_pyannote_cuda.py
 python skills/funasr-transcribe/scripts/test_split_and_cluster.py
 python skills/funasr-transcribe/scripts/test_v25_upgrade_units.py
 python skills/funasr-transcribe/scripts/test_pyannote_chunking.py
@@ -487,6 +518,9 @@ python skills/funasr-transcribe/scripts/test_cloud_units.py
 python skills/funasr-transcribe/scripts/test_cache_fingerprint.py
 python skills/funasr-transcribe/scripts/test_firered_mem_patch.py
 python tests/test_tools_units.py
+python tests/test_backend.py
+python tests/test_workflow.py
+python scripts/benchmark_backend.py  # 合成 2 万段分页和 10 万条背景数据的索引更新，需 mcp
 python tools/minutes_eval.py --selftest
 
 # MCP 服务契约（需 mcp SDK；未装时整体 SKIP）
@@ -497,7 +531,7 @@ python benchmark_quality.py --selftest
 python scripts/check_skill_sync.py --selftest
 ```
 
-CI 分五组 job，展开后 8 个 matrix 实例。`offline`（3.10 / 3.12）只装 numpy，跑语法检查与全 mock 单测——它同时守着一条契约：工具的纯函数必须零依赖可导入；`skill-minutes`（3.10 / 3.12）装 python-docx，跑两个纪要工具的自检；`engine-units` 装 funasr 与 soundfile，跑引擎纯函数单测；`mcp-e2e`（mcp 1.x / 2.x 各一档）真起 stdio 子进程走 JSON-RPC 握手，验协议层契约；`quality-baseline` 只验证入口存在与环境自检，真实门槛在本机跑。需要模型与显卡的 e2e 与质量基线不在 CI 内。
+CI 分五组 job，展开后 8 个 matrix 实例。`offline`（3.10 / 3.12）只装 numpy，跑语法检查与全 mock 单测——它同时守着一条契约：工具的纯函数必须零依赖可导入；`skill-minutes`（3.10 / 3.12）装 python-docx，跑 Word 交付回归及两个纪要工具的自检；`engine-units` 装 funasr 与 soundfile，跑引擎纯函数单测；`mcp-e2e`（mcp 1.x / 2.x 各一档）真起 stdio 子进程走 JSON-RPC 握手，验协议层契约；`quality-baseline` 只验证入口存在与环境自检，真实门槛在本机跑。需要模型与显卡的 e2e 与质量基线不在 CI 内。
 
 ### 质量基准
 
@@ -529,7 +563,56 @@ DER 走 pyannote.metrics 标准实现（0.25 秒 collar）。CER 中文按字、
 
 ### 性能参考
 
-RTX 5070 Ti 16GB，28 分钟中文会议：
+#### Qwen CUDA 与 pyannote
+
+在 CUDA 会议模式下，首次加载 Qwen 的时间推迟到 pyannote 分离完成后。已驻留的批处理模型继续复用。对 community-1 的 WeSpeaker ResNet34，同一批内相邻且逐样本相等的波形共用帧特征。池化仍逐个应用原说话人掩码，保留重叠检测和跨块映射。不支持分步提取的模型沿用原始调用。
+
+v2.12 在本地 Qwen + pyannote 模式下，对总显存 ≥14 GiB、可用 ≥5 GiB 的 CUDA 设备启用 FP32 批处理。分割批量为 64，声纹提取每批处理 32 个窗口。标准 10 秒窗口按原采样点边界在 GPU 上展开、重采样，分别应用每位说话人的掩码。跨块声纹按长度分组，每批最多 16 段，去均值、卷积边界和池化均按各段有效长度处理。模型不兼容或显存不足时退回原路径。固定原批量复核时，可传 `--asr-extra=--no-pyannote-batch --force`。
+
+清单中 `cuda_windows` 表示实际使用批处理的窗口数，`embedded_turns` 与 `turn_batches` 分别表示跨块声纹片段和批次数。`diarization_s` 包含模型加载、分割、声纹、聚类及跨块匹配，`diarization_peak_mib` 为开始本次识别任务至分离结束时 PyTorch 的峰值分配量，含已驻留权重。整卡占用请另看 GPU 采样。
+
+Qwen 保留 BF16 和贪心解码，每步只保存选中词的对数概率。默认在模型加载后读取可用显存，按发言时长排序，限制批内最长段时长乘以段数。结果按原始下标还原，断点记录批次顺序的摘要。显存不足时递归拆批，单段放不下会报错。
+
+| 加载后显存条件（从上往下匹配） | 最多段数 | 每批填充后时长预算 |
+| --- | ---: | ---: |
+| 总量 ≥ 14 GiB 且可用 ≥ 8 GiB | 64 | 448 秒 |
+| 可用 ≥ 6 GiB | 32 | 320 秒 |
+| 可用 ≥ 3 GiB | 16 | 160 秒 |
+| 其余 CUDA 设备 | 8 | 80 秒 |
+
+单段超预算仍独立处理。手动指定正整数 `--asr-extra "--batch-size 4"` 时按原顺序固定分批，取消自动时长预算。排查质量差异可同时加 `--no-shared-frames`，对已处理的素材另加主管线参数 `--force`。不同批次形状可能带来浮点差异。已有完整转写缓存仍可复用。
+
+在 `manifest.json` 的 `items[].runtime` 查看设备、实际最大批量、批次数、共享帧省去的重复窗口数、分离与识别耗时以及 PyTorch 峰值显存。缓存命中时可能保留原推理统计，实测需确认 `asr` 为 `inference`。
+
+#### 复跑带标注的长会议
+
+准备 `.tmp/fixtures/dialog.wav` 和对应的 `.wav.ref.json` 后，在具备本地模型、CUDA 和 nvidia-smi 的环境执行。每次使用新目录，`--root` 可指定另一版本的代码目录。
+
+```bash
+python scripts/benchmark_asr.py .tmp/bench-before --root <旧版本目录>
+python scripts/benchmark_asr.py .tmp/bench-after
+python scripts/benchmark_asr.py --compare .tmp/bench-before .tmp/bench-after
+```
+
+默认重排并复用 4 句双人合成语音 48 轮，覆盖 900 秒分块与 30 秒重叠窗口。两版均强制重新推理，纯净语音跳过 Demucs，保留噪声门、说话人分离、转写与 Word 输出。`report.json` 的 `wall_s` 是管线进程启动到退出的墙钟耗时，`transcription_s` 是从发言块就绪到转写完成的耗时，包含切片和收尾。进程内显存取 PyTorch 峰值分配量，整卡用量由 nvidia-smi 每 100 ms 采样，包含桌面和其他程序。核对输入 SHA-256、CER、DER、人数和逐段文字、起止时间、说话人的联合摘要 `digest`。重复合成内容的结果不能直接外推到现场录音。
+
+`--compare` 对标点也做严格比较。即使 CER 和 DER 不变，摘要不同仍返回非零，便于复查。
+
+RTX 5070 Ti 16 GB，Windows，PyTorch 2.14.1+cu130。24 分 44 秒合成双人会议，同一机器各跑 3 次，取各项中位数。
+
+| 指标 | v2.10.0 | v2.11.0 |
+| --- | ---: | ---: |
+| 启动至 Word 出稿并退出 | 47.986 秒 | 30.419 秒 |
+| 发言块就绪至转写完成 | 12.407 秒 | 3.691 秒 |
+| PyTorch 峰值分配 | 5,567.9 MiB | 7,281.8 MiB |
+| 整卡采样峰值 | 8,169 MiB | 10,179 MiB |
+| CER / DER | 0% / 9.84% | 0% / 9.84% |
+
+两版 192 段文字、标点、起止时间与说话人一致。另用 `--cycles 27 --extra="--merge-gap 1800"` 各跑一次，90 段中有 3 段增减逗号，严格比较未通过，去标点文字、起止时间和说话人一致。使用固定 8 段并关闭声纹帧共享后，这组也复现了原版正文。
+
+#### 历史参考
+
+RTX 5070 Ti 16GB，28 分钟中文会议（此前版本）：
 
 | 环节 | 耗时 |
 | --- | --- |
@@ -567,6 +650,6 @@ RTX 5070 Ti 16GB，28 分钟中文会议：
 - 非中文素材的字幕时间戳会偏，`native` 对齐器要等上游支持 Qwen3-ForcedAligner 的权重结构
 - FireRedASR2-AED 是可选引擎，需另下模型与代码
 - WeTextProcessing 依赖 pynini，Windows 下需 MSVC 编译，装不上时 ITN 用自写规则
-- 规范 docx 排版依赖 `article-format` 技能，未安装时产出标准 docx
+- Word 由 `tools/word_layout.py` 使用项目依赖 `python-docx` 本地生成，排版失败会报告错误。
 - 质量基准需要人工标注素材，没有基线时优化效果只能靠主观判断
 - `--clean` 会删缓存与中间 wav，之后换参数重转要重新走分离

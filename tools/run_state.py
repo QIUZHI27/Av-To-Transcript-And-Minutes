@@ -1,5 +1,6 @@
 """Source ownership, output signatures and non-destructive transcript edits."""
 import hashlib
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,25 @@ def read_state(path):
         return obj if isinstance(obj, dict) else {}
     except (ValueError, FileNotFoundError):
         return {}
+
+
+@contextmanager
+def atomic_output(path, *, text=False):
+    """每个写入者独占同目录临时文件，异常时保持原件完整。"""
+    stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False, suffix=".tmp",
+                                         mode="w" if text else "wb", encoding="utf-8" if text else None)
+    tmp = Path(stream.name)
+    try:
+        with stream:
+            yield stream
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def write_json(path, payload):
+    with atomic_output(path, text=True) as stream:
+        json.dump(payload, stream, ensure_ascii=False)
 
 
 def workspace(media, root, mode):
@@ -56,8 +76,8 @@ def job_key(opts):
             next(args, None)
         else:
             extra.append(tok)
-    return digest([{k: opts.get(k) for k in keys}, extra, opts.get("corrections"),
-                   os.getenv("ARTICLE_FORMAT_PROFILE", "formal-doc")])
+    # 末项保留旧版默认值，升级后继续复用已完成的任务。
+    return digest([{k: opts.get(k) for k in keys}, extra, opts.get("corrections"), "formal-doc"])
 
 
 def alignment_key(opts):
