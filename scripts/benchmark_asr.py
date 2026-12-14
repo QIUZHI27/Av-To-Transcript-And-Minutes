@@ -120,6 +120,9 @@ def compare(before, after):
         raise ValueError("输入或 GPU 环境不一致")
     for key in ("wall_s", "transcription_s"):
         print(f"{key}  {old[key]:.3f} → {new[key]:.3f} s  ({old[key] / new[key]:.2f}x)")
+    for key in ("diarization_s", "diarization_peak_mib"):
+        if all(key in r["runtime"] for r in (old, new)):
+            print(f"{key}  {old['runtime'][key]} → {new['runtime'][key]}")
     for key in ("cer", "der", "lines", "speakers", "gpu_peak_mib"):
         print(f"{key}  {old[key]} → {new[key]}")
     print(f"peak_allocated_mib  {old['runtime']['peak_allocated_mib']} → "

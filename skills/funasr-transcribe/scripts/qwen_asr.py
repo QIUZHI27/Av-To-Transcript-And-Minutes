@@ -2032,7 +2032,7 @@ def _share_wespeaker_frames(pipe, stats):
 
 
 def run_pyannote(src, device, num_speakers=None, min_speakers=None, max_speakers=None,
-                 chunk_s=None, overlap_s=None, shared_stats=None):
+                 chunk_s=None, overlap_s=None, shared_stats=None, cuda_batch=True):
     """pyannote 说话人分离（community-1 全套本地模型）。
 
     返回 (turns, overlaps)：
@@ -2087,6 +2087,13 @@ def run_pyannote(src, device, num_speakers=None, min_speakers=None, max_speakers
     pipe.to(torch.device(device))
     if shared_stats is not None:
         _share_wespeaker_frames(pipe, shared_stats)
+    accelerated = False
+    if shared_stats is not None and cuda_batch and str(device).startswith("cuda"):
+        try:
+            import pyannote_cuda
+            accelerated = pyannote_cuda.available(pipe, device)
+        except ImportError as exc:
+            print(f"[降级] 声纹加速模块不可用（{type(exc).__name__}），沿用原分批路径", file=sys.stderr)
 
     # 分块才需要跨块声纹映射；整段不分块时省掉这次模型加载
     embed_infer = None
@@ -2139,7 +2146,20 @@ def run_pyannote(src, device, num_speakers=None, min_speakers=None, max_speakers
         if data.ndim > 1:
             data = data.mean(axis=1)  # 下混单声道
         wav = torch.from_numpy(data[None, :]).float()
-        dia = call_dia(wav, whole_file=not chunked)
+        if accelerated:
+            try:
+                with pyannote_cuda.cuda_windows(pipe, shared_stats):
+                    dia = call_dia(wav, whole_file=not chunked)
+            except (MemoryError, RuntimeError) as exc:
+                if not isinstance(exc, (MemoryError, torch.cuda.OutOfMemoryError)) and "out of memory" not in str(exc).lower():
+                    raise
+                accelerated = False
+                shared_stats["cuda_windows_fallback"] = type(exc).__name__
+                print(f"[降级] 分离显存不足（{type(exc).__name__}），恢复原批量重试", file=sys.stderr)
+            if not accelerated:
+                torch.cuda.empty_cache()
+        if not accelerated:
+            dia = call_dia(wav, whole_file=not chunked)
         base_ms = int(round(cs * 1000))
         raw = [(base_ms + int(round(t.start * 1000)),
                 base_ms + int(round(t.end * 1000)),
@@ -2155,7 +2175,16 @@ def run_pyannote(src, device, num_speakers=None, min_speakers=None, max_speakers
         local_embs_all = {}
         if embed_infer is not None:
             local_segs = [(s - base_ms, e - base_ms) for s, e, _ in raw]
-            local_embs_all = _pyannote_embed_segments(embed_infer, data, sr, local_segs)
+            local_embs_all = None
+            if accelerated and not shared_stats.get("turn_fallback"):
+                try:
+                    local_embs_all = pyannote_cuda.turn_embeddings(
+                        embed_infer, data, sr, local_segs, shared_stats)
+                except (TypeError, ValueError, RuntimeError, AttributeError, KeyError, MemoryError) as exc:
+                    shared_stats["turn_fallback"] = type(exc).__name__
+                    print(f"[降级] 批量跨块声纹失败（{type(exc).__name__}），改用逐段提取", file=sys.stderr)
+            if local_embs_all is None:
+                local_embs_all = _pyannote_embed_segments(embed_infer, data, sr, local_segs)
 
         # 跨块标签映射：优先声纹，声纹不可用时退回时间重合投票。
         # 声纹：本块每个局部标签取"重叠窗口内各段向量"的质心，与全局标签质心比相似度，
@@ -2539,6 +2568,7 @@ def run_single(argv=None):
                     help="声纹余弦聚类阈值(声音相近漏分调低0.65-0.7,同人被拆调高0.8)")
     ap.add_argument("--batch-size", type=int, help="固定转写批大小（Qwen CUDA 默认按显存和时长组批，其他默认 8）")
     ap.add_argument("--no-shared-frames", action="store_true", help="关闭 pyannote 重复波形的帧特征复用")
+    ap.add_argument("--no-pyannote-batch", action="store_true", help="沿用 v2.11 的说话人分离路径")
     ap.add_argument("--max-new-tokens", type=int, default=2048, help="单段最大生成 token 数")
     ap.add_argument("--no-resume", action="store_true",
                     help="关闭分批转写的断点续跑（默认每批完成即落盘，重跑跳过已完成批）")
@@ -2998,8 +3028,11 @@ def run_single(argv=None):
             max_speakers=args.max_speakers,
             chunk_s=args.pyannote_chunk_s,
             overlap_s=args.pyannote_overlap_s,
-            shared_stats=runtime if defer_qwen and not args.no_shared_frames else None)
+            shared_stats=runtime if defer_qwen and not args.no_shared_frames else None,
+            cuda_batch=not args.no_pyannote_batch)
         runtime["diarization_s"] = round(time.perf_counter() - dia_start, 3)
+        if defer_qwen:
+            runtime["diarization_peak_mib"] = round(torch.cuda.max_memory_allocated(args.device) / 2**20, 1)
         if not turns:
             sys.exit("pyannote 未检测到语音")
         if defer_qwen:

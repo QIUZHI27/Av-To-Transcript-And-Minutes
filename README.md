@@ -180,6 +180,7 @@ python av_to_transcript_and_minutes.py 会议录音.m4a --meeting
 | `-o` / `--output` | 输出目录，默认输入旁 `separated_out/` |
 | `--asr-engine qwen\|aed\|auto\|cloud` | 识别引擎 |
 | `--asr-extra "--batch-size 8 --no-shared-frames"` | Qwen 以原顺序固定每批 8 段，同时关闭 pyannote 声纹帧共享，供复核 |
+| `--asr-extra=--no-pyannote-batch` | 仅关闭 v2.12 的 pyannote GPU 批处理，保留 v2.11 的声纹帧共享与 Qwen 自动批量 |
 | `--diarize-engine auto\|pyannote\|campp` | 说话人分离引擎 |
 | `--num-speakers` / `--min-speakers` / `--max-speakers` | 人数约束（pyannote） |
 | `--pyannote-chunk-s` / `--pyannote-overlap-s` | 分块时长与块间重叠，默认 900 / 30 秒 |
@@ -493,6 +494,7 @@ python tests/test_quality_baseline.py
 # 引擎与工具单测
 python skills/funasr-transcribe/scripts/test_qwen_asr_units.py
 python skills/funasr-transcribe/scripts/test_cuda_batching.py
+python skills/funasr-transcribe/scripts/test_pyannote_cuda.py
 python skills/funasr-transcribe/scripts/test_split_and_cluster.py
 python skills/funasr-transcribe/scripts/test_v25_upgrade_units.py
 python skills/funasr-transcribe/scripts/test_pyannote_chunking.py
@@ -549,6 +551,10 @@ DER 走 pyannote.metrics 标准实现（0.25 秒 collar）。CER 中文按字、
 #### Qwen CUDA 与 pyannote
 
 在 CUDA 会议模式下，首次加载 Qwen 的时间推迟到 pyannote 分离完成后。已驻留的批处理模型继续复用。对 community-1 的 WeSpeaker ResNet34，同一批内相邻且逐样本相等的波形共用帧特征。池化仍逐个应用原说话人掩码，保留重叠检测和跨块映射。不支持分步提取的模型沿用原始调用。
+
+v2.12 在本地 Qwen + pyannote 模式下，对总显存 ≥14 GiB、可用 ≥5 GiB 的 CUDA 设备启用 FP32 批处理。分割批量为 64，声纹提取每批处理 32 个窗口。标准 10 秒窗口按原采样点边界在 GPU 上展开、重采样，分别应用每位说话人的掩码。跨块声纹按长度分组，每批最多 16 段，去均值、卷积边界和池化均按各段有效长度处理。模型不兼容或显存不足时退回原路径。固定原批量复核时，可传 `--asr-extra=--no-pyannote-batch --force`。
+
+清单中 `cuda_windows` 表示实际使用批处理的窗口数，`embedded_turns` 与 `turn_batches` 分别表示跨块声纹片段和批次数。`diarization_s` 包含模型加载、分割、声纹、聚类及跨块匹配，`diarization_peak_mib` 为开始本次识别任务至分离结束时 PyTorch 的峰值分配量，含已驻留权重。整卡占用请另看 GPU 采样。
 
 Qwen 保留 BF16 和贪心解码，每步只保存选中词的对数概率。默认在模型加载后读取可用显存，按发言时长排序，限制批内最长段时长乘以段数。结果按原始下标还原，断点记录批次顺序的摘要。显存不足时递归拆批，单段放不下会报错。
 
