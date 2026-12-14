@@ -101,6 +101,26 @@ def run_child(cmd: list, verbose: bool = False, env: dict = None):
                           encoding="utf-8", errors="replace", env=env, shell=False)
 
 
+def run_demucs(binary, model, media, tmp, require_gpu):
+    """独立进程隔离图捕获和显存。退出异常时由原版在同一 GPU 重试一次。"""
+    start = time.perf_counter()
+    args = [*(["--device", "cuda:0"] if require_gpu else []), "-n", model,
+            "--two-stems=vocals", "-o", str(tmp), str(media)]
+    env = child_env(HF_HUB_OFFLINE="1")
+    stats = {"demucs_backend": "cli"}
+    if require_gpu and model == "htdemucs" and os.environ.get("AV2M_DEMUCS_CUDA", "1") != "0":
+        helper = SCRIPT_DIR / "tools" / "demucs_cuda.py"
+        try:
+            run_child([sys.executable, str(helper), *args], verbose=True, env=env)
+            stats = json.loads((tmp / "demucs.json").read_text(encoding="utf-8"))
+        except subprocess.CalledProcessError as exc:
+            _degraded("Demucs CUDA 加速失败，回退原版 GPU 分离", exc)
+    if stats["demucs_backend"] == "cli":
+        run_child([binary, *args], verbose=True, env=env)
+    stats["demucs_s"] = round(time.perf_counter() - start, 3)
+    return stats
+
+
 def run_output(cmd: list, env: dict = None) -> str:
     """取一次性短输出（如 ffprobe 查询），固定 UTF-8 解码"""
     r = subprocess.run(cmd, check=False, capture_output=True, text=True,
@@ -1693,9 +1713,9 @@ def separate_one(media: Path, out_dir: Path, force: bool, do_asr: bool = True,
             # demucs 的进度条有实际参考价值，始终实时透传（不捕获）
             # HF_HUB_OFFLINE=1：demucs 默认先试 HuggingFace 元数据（不可达时重试约 30 秒才失败回落
             # 官方源）；离线模式使其立即失败并直接走 dl.fbaipublicfiles.com 兜底，省等待
-            run_child([demucs_bin, *(["--device", "cuda:0"] if opts.get("require_gpu") else []), "-n", demucs_model, "--two-stems=vocals",
-                       "-o", str(tmp), str(media)], verbose=True,
-                      env=child_env(HF_HUB_OFFLINE="1"))
+            stats = run_demucs(demucs_bin, demucs_model, media, tmp, opts.get("require_gpu"))
+            if opts.get("runtime") is not None:
+                opts["runtime"].update(stats)
             # demucs 固定输出 vocals.wav / no_vocals.wav，移入输出目录时改成自说明中文名
             rename = {"vocals.wav": "人声.wav", "no_vocals.wav": "背景音.wav"}
             # demucs 把模型名写进输出子目录，单模型与 bag 都取实际目录名，避免硬编码

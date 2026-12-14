@@ -1,4 +1,6 @@
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -32,6 +34,42 @@ class Workflow(unittest.TestCase):
         self.src.write_bytes(b"axc")
         d = state.workspace(self.src, self.out, "direct")
         self.assertEqual(len({item[0] for item in (a, b, c, d)}), 4)
+
+    def test_demucs_gpu_stats(self):
+        stats = {"demucs_backend": "cuda_graph", "demucs_peak_mib": 800.5}
+        (self.root / "demucs.json").write_text(json.dumps(stats), encoding="utf-8")
+        with patch.dict(os.environ, AV2M_DEMUCS_CUDA="1"), patch.object(pipe, "run_child") as child:
+            result = pipe.run_demucs("demucs", "htdemucs", self.src, self.root, True)
+        child.assert_called_once()
+        cmd = child.call_args.args[0]
+        self.assertEqual(Path(cmd[1]).name, "demucs_cuda.py")
+        self.assertEqual(cmd[2:4], ["--device", "cuda:0"])
+        self.assertEqual(result["demucs_peak_mib"], stats["demucs_peak_mib"])
+        self.assertGreaterEqual(result["demucs_s"], 0)
+
+    def test_demucs_gpu_fallback(self):
+        failed = subprocess.CalledProcessError(1, "helper")
+        with patch.dict(os.environ, AV2M_DEMUCS_CUDA="1"), patch.object(pipe, "_degraded") as warn, \
+                patch.object(pipe, "run_child", side_effect=[failed, None, failed, failed]) as child:
+            result = pipe.run_demucs("demucs", "htdemucs", self.src, self.root, True)
+            warn.assert_called_once()
+            self.assertEqual(child.call_count, 2)
+            self.assertEqual(child.call_args.args[0], ["demucs", *child.call_args_list[0].args[0][2:]])
+            self.assertEqual(result["demucs_backend"], "cli")
+            with self.assertRaises(subprocess.CalledProcessError):
+                pipe.run_demucs("demucs", "htdemucs", self.src, self.root, True)
+            self.assertEqual(child.call_count, 4)
+
+    def test_demucs_cli(self):
+        for gpu, model, enabled in [(True, "htdemucs", "0"), (False, "htdemucs", "1"),
+                                    (True, "htdemucs_ft", "1")]:
+            with patch.dict(os.environ, AV2M_DEMUCS_CUDA=enabled), patch.object(pipe, "run_child") as child:
+                pipe.run_demucs("demucs", model, self.src, self.root, gpu)
+                child.assert_called_once()
+                cmd = child.call_args.args[0]
+                self.assertEqual(cmd[0], "demucs")
+                self.assertIn(model, cmd)
+                self.assertEqual("cuda:0" in cmd, gpu)
 
     def test_old_outputs(self):
         self.folder.mkdir(parents=True)

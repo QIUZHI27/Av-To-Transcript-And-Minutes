@@ -28,6 +28,8 @@ v2.10.0 ｜ Windows / Linux / macOS ｜ Python 3.10+ ｜ FFmpeg 需在 PATH
 
 - 会议入口强制检查 CUDA。命令行可传 `--require-gpu` 或设置 `AV2M_REQUIRE_GPU=1`。未启用保护时保留原有设备选择行为。
 - 入口对音频启用 `--auto-separate`，20 ms 帧的 90% 与 10% 分位电平相差至少 35 dB 时跳过 Demucs。这个启发式判断不能区分背景音乐和人声。含音乐的素材建议直接用命令行默认分离，纯人声可显式用 `--no-separate`。视频在自动模式下仍做人声分离。
+- 启用 `--require-gpu` 时，默认 `htdemucs` 在 Demucs 4.1.0 下使用 FP32 分块合并。保留原训练窗、单次随机平移和 25% 重叠。达到 32 窗时使用 CUDA Graph，前两窗逐值对照原模型。版本不兼容、图校验失败或显存不足时，退出加速进程，用原版 Demucs 在同一 GPU 重试一次。设置 `AV2M_DEMUCS_CUDA=0` 可直接走原版。两条路径共用缓存，比较时请用不同输出目录并加 `--force`。原模型每次随机平移，逐样本对照需在测试中固定相同随机种子。
+- 实际执行分离时，清单的 `runtime.demucs_s` 记录整个分离子进程耗时（含加载、写盘和可能的重试），`demucs_backend` 为 `cuda_graph`、`cuda` 或 `cli`。加速路径另记 `demucs_windows`、`demucs_inference_s`（含归一化和拼接）、`demucs_write_s` 和 `demucs_peak_mib`（分离进程 PyTorch 分配峰值）。本机缓存模型后，可运行 `python tests/test_demucs_cuda.py` 对照原版浮点输出与 PCM16 文件。
 - `manifest.json` 记录最近一次运行。每项的 `work_dir` 指向实际工作目录，`runtime` 记录分离方式、缓存或推理状态。本地识别时的峰值是该 ASR 进程的 PyTorch 分配量，不包含独立 Demucs 进程。`minutes` 标明提炼原文与目标稿名，交由 AI 按 meeting-notes-expert 生成纪要。再次运行时只校验精确同名的关联纪要。
 - `--flat` 另存 Word 和请求的字幕或说话人日志，保留工作目录及 Markdown。`--clean` 可清理可重建中间件。已有成稿手工修改后，建议改用新的输出目录。`--force` 会覆盖工作目录中的成稿。
 - 普通 `--replace` 和词典中的显式替换可从原始识别缓存重出稿，原始 JSON 仍保留识别文本。配合 `--asr-extra` 或 `--replace-save` 时沿用引擎内纠错。`--max-line` 最小值为 8。跨字幕边界的长词可能需要人工复核。
