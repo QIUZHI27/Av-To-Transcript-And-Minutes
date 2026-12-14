@@ -52,6 +52,15 @@ CREATE VIRTUAL TABLE IF NOT EXISTS segments USING fts5(
   text,
   tokenize = 'trigram'
 );
+-- FTS5 的 meeting_id 为 UNINDEXED，单独按它删除需要全表扫描。
+-- 当前写事务中连续插入的行共用一个区间，老库按文件增量补齐。
+CREATE TABLE IF NOT EXISTS segment_ranges (
+  meeting_id INTEGER PRIMARY KEY,
+  first_rowid INTEGER NOT NULL,
+  last_rowid INTEGER NOT NULL,
+  mtime_ns INTEGER NOT NULL,
+  size_bytes INTEGER NOT NULL
+);
 -- 行动项单独成表：跨会跟踪「哪些事还没做」靠它，全文检索查不出状态。
 -- 由纪要的待办表解析而来，status 为空表示旧六列稿或未标状态。
 CREATE TABLE IF NOT EXISTS action_items (
@@ -272,21 +281,40 @@ def collect_files(root):
                   and not p.name.startswith((".av-", "_asr_job", "manifest", "speaker_db")))
 
 
+def _delete_segments(db, row):
+    mid, _, count, first, last, _, _ = row
+    if first is not None and last - first + 1 == count:
+        removed = db.execute("DELETE FROM segments WHERE rowid BETWEEN ? AND ? AND meeting_id = ?",
+                             (first, last, mid)).rowcount
+        if removed == count:
+            return
+    # 老库、旧程序重建过的文件或区间失效时，仍按归属完整清理。
+    db.execute("DELETE FROM segments WHERE meeting_id = ?", (mid,))
+
+
 def _index_file(db, f, force):
     src = str(f)
     stamp = f.stat()
     mtime = stamp.st_mtime
 
     def lookup():
-        return db.execute("SELECT id, mtime FROM meetings WHERE source = ?", (src,)).fetchone()
+        return db.execute(
+            "SELECT m.id,m.mtime,m.line_count,r.first_rowid,r.last_rowid,r.mtime_ns,r.size_bytes "
+            "FROM meetings m LEFT JOIN segment_ranges r ON m.id=r.meeting_id WHERE m.source=?",
+            (src,)).fetchone()
+
+    def unchanged(row):
+        # 老库没有区间，保持原时间戳判定，避免升级时逐份扫描全库。
+        return (not force and row and row[1] == mtime and
+                (row[3] is None or row[5:] == (stamp.st_mtime_ns, stamp.st_size)))
 
     row = lookup()
-    if row and row[1] == mtime and not force:
+    if unchanged(row):
         return "skipped"
     segs, kind = load_source(f)
-    if not segs:
+    if not segs and not (row and f.suffix.lower() == ".md" and stamp.st_size == 0):
         return None
-    mdate, items = extract_minutes_meta(f) if kind == "minutes" else ("", [])
+    mdate, items = extract_minutes_meta(f) if segs and kind == "minutes" else ("", [])
     items = [it for it in items if it["task"]]
     # 解析和文件 IO 在写事务外，每份文件独立提交。取得写锁后重新检查并发更新。
     with db:
@@ -295,13 +323,20 @@ def _index_file(db, f, force):
         if (current.st_mtime_ns, current.st_size) != (stamp.st_mtime_ns, stamp.st_size):
             raise ValueError("索引期间文件已变化，请重试")
         row = lookup()
-        if row and row[1] == mtime and not force:
+        if unchanged(row):
             return "skipped"
+        if not segs:
+            if row:
+                _delete_segments(db, row)
+                for table in ("segment_ranges", "action_items"):
+                    db.execute(f"DELETE FROM {table} WHERE meeting_id=?", (row[0],))
+                db.execute("DELETE FROM meetings WHERE id=?", (row[0],))
+            return "cleared"
         fields = (f.stem, str(f.parent), kind, time.strftime("%Y-%m-%d %H:%M:%S"),
                   mtime, len(segs), len(items))
         if row:
             mid = row[0]
-            db.execute("DELETE FROM segments WHERE meeting_id = ?", (mid,))
+            _delete_segments(db, row)
             db.execute("DELETE FROM action_items WHERE meeting_id = ?", (mid,))
             db.execute("UPDATE meetings SET title=?,path=?,kind=?,indexed_at=?,mtime=?,"
                        "line_count=?,action_item_count=? WHERE id=?", (*fields, mid))
@@ -312,6 +347,9 @@ def _index_file(db, f, force):
         db.executemany(
             "INSERT INTO segments(source,meeting_id,speaker,ts,text) VALUES(?,?,?,?,?)",
             ((src, mid, s["speaker"], s["ts"], s["text"]) for s in segs))
+        last = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+        db.execute("INSERT OR REPLACE INTO segment_ranges VALUES(?,?,?,?,?)",
+                   (mid, last - len(segs) + 1, last, stamp.st_mtime_ns, stamp.st_size))
         db.executemany(
             "INSERT INTO action_items(meeting_id,task,owner,due,priority,status,"
             "strength,source,source_file,meeting_date) VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -325,7 +363,7 @@ def cmd_add(ns):
     if not root.exists():
         raise SystemExit(f"路径不存在：{root}")
     db, db_path = connect(ns.db)
-    added = skipped = 0
+    added = skipped = cleared = 0
     with closing(db):
         for f in collect_files(root):
             try:
@@ -335,8 +373,9 @@ def cmd_add(ns):
                 continue
             added += result == "added"
             skipped += result == "skipped"
+            cleared += result == "cleared"
         total = db.execute("SELECT COUNT(*) FROM meetings").fetchone()[0]
-    print(f"索引完成：新增/更新 {added}，未变化跳过 {skipped}，库内共 {total} 份（{db_path}）")
+    print(f"索引完成：新增/更新 {added}，未变化跳过 {skipped}，清空 {cleared}，库内共 {total} 份（{db_path}）")
     return 0
 
 

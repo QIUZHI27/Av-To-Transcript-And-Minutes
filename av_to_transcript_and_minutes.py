@@ -108,6 +108,31 @@ def run_output(cmd: list, env: dict = None) -> str:
     return r.stdout
 
 
+def _ffmpeg_outputs(source, outputs, filters=()):
+    """单次读源生成多个输出，全部产出非空后再逐文件原子发布。"""
+    if not outputs:
+        return
+    cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", str(source), *filters]
+    staged = []
+    try:
+        for options, target in outputs:
+            # 保留真实扩展名让 FFmpeg 选择封装格式。中断时半成品不能命中存在性缓存。
+            with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".av-media-",
+                                             suffix=target.suffix, delete=False) as stream:
+                temp = Path(stream.name)
+            staged.append((temp, target))
+            cmd.extend([*options, str(temp)])
+        run_child(cmd, env=child_env())
+        for temp, target in staged:
+            if not temp.stat().st_size:
+                raise RuntimeError(f"FFmpeg 未生成有效的 {target.name}")
+        for temp, target in staged:
+            temp.replace(target)
+    finally:
+        for temp, _ in staged:
+            temp.unlink(missing_ok=True)
+
+
 def split_asr_extra(text: str) -> list:
     """分割 --asr-extra 参数串：按空白切分，支持单/双引号包裹含空格的值。
     刻意不用 shlex：其 posix 模式把反斜杠当转义符，Windows 路径
@@ -1333,9 +1358,8 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
     normalized = stem_dir / ".av-loudness.json"
     if force or not vocals_asr.exists() or not normalized.exists():
         print(f"[噪声门] {stem}：agate 清理分离伪影")
-        run_child(["ffmpeg", "-y", "-i", str(vocals), "-af",
-                   "agate=threshold=-40dB:ratio=99:attack=2:release=100",
-                   str(vocals_asr)], env=child_env())
+        _ffmpeg_outputs(vocals, [(["-af", "agate=threshold=-40dB:ratio=99:attack=2:release=100"],
+                                  vocals_asr)])
         # 响度归一化紧跟噪声门：两者都改波形，放在一起只解码一遍；
         # 条件触发（明显偏小才做），结果写进缓存键避免与未归一化的旧缓存混用
         _write_json(normalized, {"active": maybe_normalize_loudness(vocals_asr, stem)})
@@ -1483,10 +1507,8 @@ def split_channels_payload(stem_dir: Path, force: bool, opts: dict):
     ch_paths = [stem_dir / "声道_0.wav", stem_dir / "声道_1.wav"]
     if force or not all(p.exists() for p in ch_paths):
         print("[分轨] 按声道拆成两路单声道，分别转写")
-        run_child(["ffmpeg", "-y", "-i", str(src),
-                   "-filter_complex", "channelsplit=channel_layout=stereo[l][r]",
-                   "-map", "[l]", str(ch_paths[0]),
-                   "-map", "[r]", str(ch_paths[1])], env=child_env())
+        _ffmpeg_outputs(src, [(["-map", "[l]"], ch_paths[0]), (["-map", "[r]"], ch_paths[1])],
+                        ["-filter_complex", "channelsplit=channel_layout=stereo[l][r]"])
     # 声道号就是说话人号：人名必须按声道号取，不能让子进程内 campp 聚类的
     # spk_name 透传过来——单声道分轨里说话人恒为 0，两路都会拿到 names[0]，
     # 结果「李四」的发言被标成「张三」（实测）
@@ -1624,14 +1646,14 @@ def separate_one(media: Path, out_dir: Path, force: bool, do_asr: bool = True,
         video_out = stem_dir / f"无声视频{media.suffix}"
         audio_ext = AUDIO_EXT.get(codec, ".mka")
         audio_out = stem_dir / f"完整音轨{audio_ext}"
+        tracks = []
         if force or not video_out.exists():
             print(f"[拆轨] {media.name}：提取视频流（无损 copy）")
-            run_child(["ffmpeg", "-y", "-i", str(media), "-an", "-c:v", "copy",
-                       str(video_out)], env=child_env())
+            tracks.append((["-an", "-c:v", "copy"], video_out))
         if force or not audio_out.exists():
             print(f"[拆轨] {media.name}：提取完整音轨（无损 copy）")
-            run_child(["ffmpeg", "-y", "-i", str(media), "-vn", "-c:a", "copy",
-                       str(audio_out)], env=child_env())
+            tracks.append((["-vn", "-c:a", "copy"], audio_out))
+        _ffmpeg_outputs(media, tracks)
 
     # 2) Demucs 人声/背景音分离（--no-separate 时跳过：纯人声音频直接转码为人声.wav 供下游复用）
     if no_separate or opts.get("split_channels"):
@@ -1645,8 +1667,7 @@ def separate_one(media: Path, out_dir: Path, force: bool, do_asr: bool = True,
             # 2 声道就照转两遍，文本整体重复还凭空造出第二个说话人（实测）。
             # 保留原声道数，让 split_channels_payload 的声道判定看到真实布局。
             ch_args = [] if opts.get("split_channels") else ["-ac", "2"]
-            run_child(["ffmpeg", "-y", "-i", str(media)] + ch_args + ["-ar", "44100",
-                       str(vocals_out)], env=child_env())
+            _ffmpeg_outputs(media, [([*ch_args, "-ar", "44100"], vocals_out)])
     elif force or not separated or not same_model:
         # demucs 未装时立即给出可读结论。否则 subprocess 只会抛 FileNotFoundError
         # [WinError 2]，看不出缺的是 demucs 还是 ffmpeg，整批素材都记成「失败」。

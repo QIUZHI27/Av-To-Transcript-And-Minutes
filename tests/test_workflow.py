@@ -63,6 +63,30 @@ class Workflow(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "GPU 检查失败"):
                 state.require_cuda()
 
+    def test_ffmpeg_staging(self):
+        video = self.root / "track.mp4"
+        audio = self.root / "track.m4a"
+        video.write_bytes(b"original")
+        outputs = [(["-an"], video), (["-vn"], audio)]
+
+        def partial(cmd, **kwargs):
+            Path(cmd[cmd.index("-an") + 1]).write_bytes(b"video")
+
+        def successful(cmd, **kwargs):
+            partial(cmd)
+            Path(cmd[cmd.index("-vn") + 1]).write_bytes(b"audio")
+
+        with patch.object(pipe, "run_child", side_effect=partial):
+            with self.assertRaisesRegex(RuntimeError, "FFmpeg"):
+                pipe._ffmpeg_outputs(self.src, outputs)
+        self.assertEqual(video.read_bytes(), b"original")
+        self.assertFalse(audio.exists())
+        self.assertFalse(list(self.root.glob(".av-media-*")))
+        with patch.object(pipe, "run_child", side_effect=successful) as child:
+            pipe._ffmpeg_outputs(self.src, outputs)
+            child.assert_called_once()
+        self.assertEqual((video.read_bytes(), audio.read_bytes()), (b"video", b"audio"))
+
     def test_cache_and_flat(self):
         state.workspace(self.src, self.out, "direct")
         wav = self.folder / "人声_转写用.wav"

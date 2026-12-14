@@ -41,9 +41,10 @@ from pathlib import Path
 from typing import Literal, Optional
 
 if __package__:
-    from . import run_state as state
+    from . import run_state as state, transcript_pages
 else:
     import run_state as state
+    import transcript_pages
 
 # pydantic 只在起 MCP server 与用 TranscribeOptions 时才需要。本模块的纯函数
 # （build_cmd / job_key / 参数映射 / 命令行拼装）必须能在零依赖环境导入——
@@ -253,6 +254,7 @@ def build_cmd(src, options):
 _pending = queue.Queue(maxsize=100)
 _worker = None
 _TERMINAL = {"completed", "failed", "cancelled"}
+SLOT_TIMEOUT = 86400
 JOB_TIMEOUT = max(1, int(os.getenv("AV2M_JOB_TIMEOUT") or 86400))
 
 
@@ -272,7 +274,7 @@ def _tail(path, size=65536):
 
 
 def _stop(proc):
-    """仅由持有子进程句柄的工作线程停止任务，绝不按历史 PID 终止进程。"""
+    """仅由持有子进程句柄的监控进程停止任务，绝不按历史 PID 终止进程。"""
     if proc.poll() is not None:
         return False
     try:
@@ -306,8 +308,7 @@ def _capture(data, response):
         if Path(name).suffix == ".md":
             state.publish_flat(Path(name), folder / "transcript.md")
             break
-    state.write_json(folder / "result.json", report["transcript"])
-    data["result_hash"] = state.file_hash(folder / "result.json")
+    data["result_hash"], data["pages_hash"] = transcript_pages.save(folder, report["transcript"])
     data["artifact_hashes"] = {p: state.file_hash(Path(p)) for p in item["artifacts"]}
 
 
@@ -362,17 +363,8 @@ def _tail_response(response):
     return response.read(4096).decode("utf-8", "replace") or "管线退出，未返回错误信息"
 
 
-def run_job(data):
+def _finish(data):
     jid = data["job_id"]
-    try:
-        # 共用任务根目录的客户端共享一个 GPU 执行槽，状态查询和取消不占这个锁。
-        with _lock(".runner.lock", timeout=86400):
-            current = read_job(jid)
-            if not current or current.get("attempt") != data["attempt"] or current["status"] != "queued":
-                return
-            _execute(data)
-    except Exception as exc:
-        data.update(status="failed", error=f"{type(exc).__name__}: {exc}")
     with _lock(".state.lock"):
         current = read_job(jid)
         if current and current.get("attempt") == data["attempt"] and current["status"] not in _TERMINAL:
@@ -380,6 +372,57 @@ def run_job(data):
             data.pop("pid", None)
             trim_run_log(job_dir(jid) / "run.log", RUN_LOG_MAX_BYTES)
             write_job(jid, data)
+
+
+def _queued(data):
+    current = read_job(data["job_id"])
+    return current and current.get("attempt") == data["attempt"] and current["status"] == "queued"
+
+
+def _supervise(data):
+    """独立进程持有执行锁和管线句柄。客户端退出后继续处理取消、超时和结果落盘。"""
+    with _owner_lock(data["job_id"], data["attempt"], "watch"):
+        try:
+            slot = _lock(".runner.lock", timeout=1)
+            until = time.monotonic() + SLOT_TIMEOUT
+            while _queued(data):
+                try:
+                    slot.acquire()
+                except TimeoutError:
+                    if time.monotonic() >= until:
+                        raise TimeoutError("等待转写执行锁超时")
+                    continue
+                try:
+                    _execute(data)
+                finally:
+                    slot.release()
+                break
+        except Exception as exc:
+            data.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+        _finish(data)
+
+
+def run_job(data):
+    if not _queued(data):
+        return
+    # 通过匿名管道传递已校验命令，不从可编辑的历史 job.json 读取命令执行。
+    request = json.dumps({"data": data, "root": str(ROOT.resolve()),
+                          "timeout": JOB_TIMEOUT, "log_limit": RUN_LOG_MAX_BYTES},
+                         ensure_ascii=False).encode()
+    cmd = [sys.executable, str(Path(__file__).resolve().with_name("job_supervisor.py"))]
+    try:
+        proc = subprocess.run(cmd, input=request, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                              cwd=Path(__file__).resolve().parent, start_new_session=os.name != "nt",
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                              timeout=SLOT_TIMEOUT + JOB_TIMEOUT + 120,
+                              env=os.environ | {"AV2M_JOBS": str(JOBS_DIR.resolve()),
+                                                "PYTHONIOENCODING": "utf-8"})
+        if proc.returncode:
+            raise RuntimeError(proc.stderr[-4096:].decode("utf-8", "replace") or
+                               f"任务监控异常退出，退出码 {proc.returncode}")
+    except Exception as exc:
+        data.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+        _finish(data)
 
 
 def _drain():
@@ -394,20 +437,23 @@ def _drain():
             _pending.task_done()
 
 
-def _owner_lock(jid, attempt):
+def _owner_lock(jid, attempt, role="owner"):
     if not re.fullmatch(r"[0-9a-f]{32}", str(attempt)):
         raise ValueError("无效的任务执行编号")
-    return _lock(f"{jid}/.owner-{attempt}.lock", timeout=0)
+    return _lock(f"{jid}/.{role}-{attempt}.lock", timeout=0)
 
 
 def _active(data):
     if data.get("status") not in ("queued", "running") or not data.get("attempt"):
         return False
-    try:
-        with _owner_lock(data["job_id"], data["attempt"]):
-            return False
-    except TimeoutError:
-        return True
+    # 先查提交进程，再查已接手的独立进程，避免交接时误判失联。
+    for role in ("owner", "watch"):
+        try:
+            with _owner_lock(data["job_id"], data["attempt"], role):
+                pass
+        except TimeoutError:
+            return True
+    return False
 
 
 def job_status(job_id):
@@ -417,7 +463,8 @@ def job_status(job_id):
         latest = read_job(job_id)
         if latest != data:
             return latest
-        return dict(data, status="failed", error="任务调度进程已退出，请确认原管线已结束后重新提交")
+        return dict(data, status="failed", interrupted=True,
+                    error="任务进程已中断。确认原管线已结束后，可用相同路径和参数重新提交")
     return data
 
 
@@ -449,7 +496,7 @@ def cancel_job(job_id):
             write_job(job_id, data)
         else:
             return data["status"], False
-    # 等待工作线程确认。超时仍返回 running，避免误报已经停止。
+    # 等待监控进程确认。超时仍返回 running，避免误报已经停止。
     until = time.monotonic() + 2
     while data["status"] == "running" and time.monotonic() < until:
         time.sleep(0.05)
@@ -489,9 +536,14 @@ def start_job(path, options):
             flat[key] = str(Path(flat[key]).expanduser().resolve())
     jid = job_key(src, flat)
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    # 大文件校验在全局锁外完成，避免阻塞其他任务的取消、完成和提交。
+    checked = read_job(jid) or {}
+    reusable = _reusable(jid, checked)
     with _lock(".state.lock"):
         existing = read_job(jid) or {}
-        if _reusable(jid, existing):
+        if reusable and existing == checked:
+            return jid, dict(existing, reused=True)
+        if existing != checked and _reusable(jid, existing):
             return jid, dict(existing, reused=True)
         if _active(existing):
             return jid, dict(existing, reused=True)
@@ -526,25 +578,40 @@ def read_transcript(job):
             return None, None
     else:
         return None, None
-    for c in cands:
-        try:
-            data = state.read_state(c)
-        except OSError:
-            continue
-        if not data or any(not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows)
-                           for rows in (data.get("lines") or [], data.get("segments") or [])):
-            continue
-        if not data.get("lines") and data.get("segments"):
-            # 不分人模式：把 segments 映射成统一的段结构，下游不必分两套
-            data["lines"] = [{"spk": None, "spk_name": None,
-                              "start_ms": s.get("start_ms") or 0,
-                              "end_ms": s.get("end_ms") or 0,
-                              "text": s.get("text") or ""}
-                             for s in data["segments"]]
-        if not data.get("lines") and data.get("text"):
+    path = cands[0]
+    try:
+        raw = path.read_bytes()
+        if job.get("result_hash") and hashlib.sha256(raw).hexdigest() != job["result_hash"]:
+            raise ValueError("转写快照校验失败，请重新提交")
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not data:
+            return None, None
+        field = "lines" if data.get("lines") else "segments"
+        data["lines"] = transcript_pages.normalize(data.get(field) or [], field)
+        if not data["lines"] and data.get("text"):
             data["lines"] = [{"text": data["text"], "spk": None, "start_ms": 0, "end_ms": 0}]
-        return data, c
-    return None, None
+        return data, path
+    except (OSError, ValueError):
+        return None, None
+
+
+def read_page(job, offset, limit):
+    if offset < 0 or limit < 1:
+        raise ValueError("offset 须非负，limit 必须大于 0")
+    if job.get("status") == "completed" and job.get("pages_hash"):
+        path = job_dir(job["job_id"]) / "result.json"
+        try:
+            result = transcript_pages.read_page(path, job, offset, limit)
+        except FileNotFoundError:
+            return None
+        if result is not None:
+            return (*result, path)
+    payload, path = read_transcript(job)
+    if not payload:
+        return None
+    rows = payload["lines"]
+    return (rows[offset:offset + limit], len(rows), payload.get("speakers"),
+            payload.get("overlaps") or [], path)
 
 
 def _jobs():
@@ -614,7 +681,7 @@ def prune_jobs(keep: int = None, log=None) -> dict:
     if keep < 0:
         raise ValueError("保留数量不能为负数")
     log = log or (lambda m: None)
-    known = {"job.json", "run.log", "timeline.html", "result.json", "transcript.md"}
+    known = {"job.json", "run.log", "timeline.html", "result.json", "transcript.md", transcript_pages.INDEX_NAME}
     finished = []
     kept = removed = freed = 0
     for folder, data in _jobs():
@@ -627,7 +694,7 @@ def prune_jobs(keep: int = None, log=None) -> dict:
             files = list(folder.iterdir())
             if i < keep:
                 freed += trim_run_log(folder / "run.log")
-            elif all((f.name in known or re.fullmatch(r"\.owner-[0-9a-f]{32}\.lock", f.name))
+            elif all((f.name in known or re.fullmatch(r"\.(?:owner|watch)-[0-9a-f]{32}\.lock", f.name))
                      and f.is_file() and not f.is_symlink() for f in files):
                 # 禁止递归删除，意外混入的用户文件永远保留。
                 for f in sorted(files, key=lambda f: f.name == "job.json"):
@@ -671,6 +738,7 @@ def build_server():
     class StatusOut(BaseModel):
         job_id: str
         status: str
+        interrupted: bool = False
         source: Optional[str] = None
         created_at: Optional[str] = None
         started_at: Optional[str] = None
@@ -784,6 +852,7 @@ def build_server():
         上限按客户端能力收紧到 25 秒——2026-11-26 在 ZCode 实测：设 60 秒时
         客户端 30 秒就掐断调用并报 timeout，等待全白费。默认 0 即立即返回。
         状态取值：queued / running / completed / failed / cancelled。
+        interrupted=true 表示调度与监控均已退出，确认原管线已停止后可重新提交相同请求。
         """
         wait = max(0, min(int(wait_seconds or 0), WAIT_SECONDS_MAX))
         started = time.monotonic()
@@ -811,6 +880,7 @@ def build_server():
                ("job_id", "status", "source", "created_at", "started_at",
                 "finished_at", "exit_code", "error")}
         out["log"] = str(job_dir(job_id) / "run.log")
+        out["interrupted"] = bool(data.get("interrupted"))
         out["waited_seconds"] = round(time.monotonic() - started, 2)
         return StatusOut(**out)
 
@@ -830,25 +900,22 @@ def build_server():
         data = read_job(job_id)
         if not data:
             raise ValueError(f"没有这个任务：{job_id}")
-        if offset < 0 or limit < 1:
-            raise ValueError("offset 须非负，limit 必须大于 0")
-        payload, path = read_transcript(data)
-        if not payload:
+        result = read_page(data, offset, limit)
+        if result is None:
             note = "无法确定对应结果，请重新提交" if data.get("status") == "completed" else "任务未成功完成，请查询状态"
             return ResultOut(status=data.get("status") or "unknown", note=note)
-        lines = payload.get("lines") or []
-        page = lines[offset:offset + limit]
+        page, total, speakers, overlaps, path = result
         end = offset + len(page)
-        has_more = end < len(lines)
+        has_more = end < total
         return ResultOut(
-            status=data.get("status"), total=len(lines), offset=offset,
+            status=data.get("status"), total=total, offset=offset,
             next_offset=end if has_more else None, has_more=has_more,
-            speakers=payload.get("speakers"), overlaps=payload.get("overlaps") or [],
+            speakers=speakers, overlaps=overlaps,
             segments=page, result_file=str(path),
-            note=(f"还有 {len(lines) - end} 段未取，用 offset={end} 继续；"
+            note=(f"还有 {total - end} 段未取，用 offset={end} 继续；"
                   f"未拉完全部段落前不要总结，也不要对未覆盖部分断言「未讨论」"
                   if has_more else
-                  f"已取完全部 {len(lines)} 段，可以基于这些内容做总结"),
+                  f"已取完全部 {total} 段，可以基于这些内容做总结"),
         )
 
     @mcp.tool(

@@ -1,5 +1,6 @@
 """Source ownership, output signatures and non-destructive transcript edits."""
 import hashlib
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -28,17 +29,23 @@ def read_state(path):
         return {}
 
 
-def write_json(path, payload):
-    """每个写入者独占临时文件，序列化失败也保持原件完整。"""
-    stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w",
-                                         encoding="utf-8", suffix=".tmp")
+@contextmanager
+def atomic_output(path, *, text=False):
+    """每个写入者独占同目录临时文件，异常时保持原件完整。"""
+    stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False, suffix=".tmp",
+                                         mode="w" if text else "wb", encoding="utf-8" if text else None)
     tmp = Path(stream.name)
     try:
         with stream:
-            json.dump(payload, stream, ensure_ascii=False)
+            yield stream
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def write_json(path, payload):
+    with atomic_output(path, text=True) as stream:
+        json.dump(payload, stream, ensure_ascii=False)
 
 
 def workspace(media, root, mode):

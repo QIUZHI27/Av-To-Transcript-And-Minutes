@@ -17,6 +17,7 @@ sys.path.insert(0, str(TOOLS))
 import mcp_server as m
 import meeting_index as index
 import run_state
+import transcript_pages
 
 
 class Sandbox(unittest.TestCase):
@@ -84,6 +85,85 @@ class Storage(Sandbox):
         self.assertEqual(m.read_transcript(job)[0]["lines"][0]["text"], "own")
         run_state.write_json(base / "转写结果_2.json", {"text": "ambiguous"})
         self.assertEqual(m.read_transcript(job), (None, None))
+
+    def snapshot(self, payload):
+        job = dict(job_id="test", attempt="a" * 32, status="completed")
+        folder = m.job_dir("test")
+        folder.mkdir(parents=True, exist_ok=True)
+        job["result_hash"], job["pages_hash"] = transcript_pages.save(folder, payload)
+        m.write_job("test", job)
+        self.assertEqual(run_state.read_state(folder / "result.json"), payload)
+        return job
+
+    def test_page_boundaries(self):
+        rows = [{"text": f'段{i} 🗣️ "\n,]}}'} for i in range(432)]
+        job = self.snapshot({"lines": rows, "speakers": ["甲"], "overlaps": [[10, 20]]})
+        with patch.object(m, "read_transcript", side_effect=AssertionError("不可解析全文")):
+            for start, limit in [(0, 1), (1, 127), (127, 2), (128, 128), (9, 300),
+                                 (431, 2), (432, 1), (9999, 200)]:
+                page, total, speakers, overlaps, path = m.read_page(job, start, limit)
+                self.assertEqual(page, rows[start:start + limit])
+                self.assertEqual((total, speakers, overlaps), (432, ["甲"], [[10, 20]]))
+                self.assertEqual(path.name, "result.json")
+        for args in [(-1, 20), (0, 0)]:
+            with self.assertRaises(ValueError):
+                m.read_page(job, *args)
+
+    def test_page_formats_and_index_fallback(self):
+        for count in [1, 128, 129, 256]:
+            rows = [{"text": str(i), "start_ms": i} for i in range(count)]
+            job = self.snapshot({"segments": rows})
+            self.assertEqual(bool(job["pages_hash"]), count > 128)
+            full, _ = m.read_transcript(job)
+            self.assertEqual(m.read_page(job, 0, 130)[0], full["lines"][:130])
+        index_file = m.job_dir("test") / transcript_pages.INDEX_NAME
+        index_file.write_bytes(b"damaged")
+        self.assertEqual(m.read_page(job, 125, 8)[0], full["lines"][125:133])
+        index_file.unlink()
+        self.assertEqual(m.read_page(job, 128, 1)[0], full["lines"][128:129])
+        job = self.snapshot({"text": "单人全文"})
+        self.assertEqual(m.read_page(job, 0, 1)[0][0]["text"], "单人全文")
+
+    def test_page_corruption_and_prune(self):
+        job = self.snapshot({"lines": [{"text": "test"}] * 300})
+        path = m.job_dir("test") / "result.json"
+        path.write_bytes(path.read_bytes().replace(b"test", b"oops", 1))
+        with self.assertRaisesRegex(ValueError, "校验失败"):
+            m.read_page(job, 0, 1)
+        self.assertIsNone(m.read_transcript(job)[0])
+        path.write_bytes(b"{}")
+        with self.assertRaisesRegex(ValueError, "长度异常"):
+            m.read_page(job, 150, 2)
+        self.assertEqual(m.prune_jobs(0)["removed"], 1)
+
+    def test_index_range_recovery(self):
+        target, neighbor = self.root / "a.md", self.root / "b.md"
+        target.write_text("[00:01] 甲：原先内容\n", encoding="utf8")
+        neighbor.write_text("[00:02] 乙：邻居记录\n", encoding="utf8")
+        with closing(index.connect(self.db)[0]) as db:
+            for f in (target, neighbor):
+                index._index_file(db, f, False)
+            # 模拟升级前的缺失区间和另一版本重写后指向邻居的错误区间。
+            for sql in ("DELETE FROM segment_ranges WHERE meeting_id=1",
+                        "UPDATE segment_ranges SET first_rowid=2,last_rowid=2 WHERE meeting_id=1"):
+                db.execute(sql)
+                db.commit()
+                index._index_file(db, target, True)
+                self.assertEqual(db.execute("SELECT meeting_id,text FROM segments ORDER BY meeting_id").fetchall(),
+                                 [(1, "原先内容"), (2, "邻居记录")])
+            stamp = target.stat().st_mtime_ns
+            target.write_text("[00:01] 甲：更新后更长的内容\n", encoding="utf8")
+            os.utime(target, ns=(stamp, stamp))
+            traced = []
+            db.set_trace_callback(traced.append)
+            self.assertEqual(index._index_file(db, target, False), "added")
+            self.assertTrue(any("DELETE FROM segments WHERE rowid BETWEEN" in q for q in traced))
+            self.assertFalse(any("DELETE FROM segments WHERE meeting_id" in q for q in traced))
+            self.assertEqual(index._index_file(db, target, False), "skipped")
+            target.write_bytes(b"")
+            self.assertEqual(index._index_file(db, target, False), "cleared")
+            self.assertEqual(db.execute("SELECT text FROM segments").fetchall(), [("邻居记录",)])
+            self.assertEqual(db.execute("SELECT meeting_id FROM segment_ranges").fetchall(), [(2,)])
 
     def test_index(self):
         f = self.root / "demo.md"
@@ -191,6 +271,45 @@ class Jobs(Sandbox):
         self.finish()
         self.assertEqual((self.root / "demo.md").read_text(), "OK")
 
+    def _disconnect(self):
+        self.hold.touch()
+        # 提交进程在管线真正启动后直接退出，不执行 Python 清理逻辑。
+        snippet = """
+import os, sys, time
+sys.path.insert(0, sys.argv[1])
+import mcp_server as m
+m.ROOT = m.Path.cwd()
+m.PIPELINE = m.ROOT / 'stub.py'
+m.start_job('demo.wav', {})
+until = time.monotonic() + 8
+while not m.Path('starts').exists():
+    if time.monotonic() >= until:
+        sys.exit(2)
+    time.sleep(0.02)
+os._exit(0)
+"""
+        subprocess.run([sys.executable, "-c", snippet, str(TOOLS)], cwd=self.root,
+                       env=os.environ | {"AV2M_JOBS": str(m.JOBS_DIR)}, timeout=12, check=True)
+        jid = m.job_key(self.src, {})
+        self.assertEqual(m.job_status(jid)["status"], "running")
+        current = m.read_job(jid)
+        self.addCleanup(self.wait, lambda: not m._active(current))
+        self.addCleanup(self.hold.unlink, missing_ok=True)
+        self.assertTrue(m.start_job(self.src, {})[1]["reused"])
+        return jid
+
+    def test_supervisor_survives_disconnect(self):
+        jid = self._disconnect()
+        self.hold.unlink()
+        self.wait(lambda: m.job_status(jid)["status"] == "completed")
+        self.assertEqual(m.read_page(m.read_job(jid), 0, 1)[0][0]["text"], "OK")
+        self.assertEqual((self.root / "starts").read_text().splitlines(), ["demo.wav"])
+
+    def test_cancel_from_new_client(self):
+        jid = self._disconnect()
+        self.assertEqual(m.cancel_job(jid), ("cancelled", True))
+        self.assertFalse((self.root / "demo.md").exists())
+
     def test_cancel_and_retry(self):
         self.hold.touch()
         jid, _ = m.start_job(self.src, {})
@@ -244,7 +363,9 @@ class Jobs(Sandbox):
         self.assertIn("TimeoutError", m.read_job(jid)["error"])
         self.finish()
         m.write_job(jid, dict(job_id=jid, status="running", attempt="a" * 32))
-        self.assertEqual(m.job_status(jid)["status"], "failed")
+        lost = m.job_status(jid)
+        self.assertEqual(lost["status"], "failed")
+        self.assertTrue(lost["interrupted"])
         self.assertFalse(m.start_job(self.src, {})[1].get("reused"))
         self.finish()
         self.assertEqual(m.read_job(jid)["status"], "completed")

@@ -20,7 +20,7 @@
 python av_to_transcript_and_minutes.py <视频/音频文件或文件夹> [-o 输出目录] [--meeting] [--srt] …
 ```
 
-v2.9.0 ｜ Windows / Linux / macOS ｜ Python 3.10+ ｜ FFmpeg 需在 PATH
+v2.10.0 ｜ Windows / Linux / macOS ｜ Python 3.10+ ｜ FFmpeg 需在 PATH
 
 ## Windows 本地使用
 
@@ -330,6 +330,8 @@ python tools/prune_cache.py out/ --max-age 7 --dry-run
 
 MCP 每次新投递时保留最近 50 个已结束任务（`AV2M_JOBS_KEEP` 可调）。排队中、运行中、归属不明和含额外文件的目录不会被删除。已结束任务的 `run.log` 超过 2 MiB 时只留尾部（`AV2M_LOG_MAX_BYTES` 可调）。任务快照含全文，会随任务清理，输出目录里的成稿保留。
 
+视频拆轨需要两个输出时，FFmpeg 只打开一次源文件。拆轨、转码、分声道和噪声门先写临时文件，命令成功且各输出非空后再逐个替换正式文件。缓存清理同时识别带来源标记的 `source-*/<素材名>/` 隔离目录。在有来源标记的目录内，超过 24 小时的 `.av-media-*` 暂存文件才参与原有年龄和容量判定。
+
 ## 工具层
 
 | 工具 | 用途 |
@@ -385,7 +387,11 @@ MCP 暴露 10 个工具，覆盖从投递到验收的完整链路：
 
 `transcribe_start` 把状态写入 `~/.av2m/jobs/`（`AV2M_JOBS` 可覆盖）。多个本机 MCP 服务共用该目录时，`filelock` 保证一次只执行一条管线，每个服务最多排队 100 个任务。单任务默认最多运行 24 小时，可通过 `AV2M_JOB_TIMEOUT` 设置秒数。独立 CLI 不参与这条队列。
 
-提交时结合源绝对路径、文件元数据、首尾各 1 MiB、参数、默认词表和引擎配置判断复用。主管线仍按完整源文件哈希隔离工作目录。已完成任务复用前还检查结果快照和成稿哈希。排队期间更换素材会使任务失败，请重新提交。服务异常退出后，先确认旧管线已停止，再提交相同请求。
+提交时结合源绝对路径、文件元数据、首尾各 1 MiB、参数、默认词表和引擎配置判断复用。主管线仍按完整源文件哈希隔离工作目录。已完成任务复用前还检查结果快照和成稿哈希。排队期间更换素材会使任务失败，请重新提交。
+
+独立监控进程接手后，即使提交进程退出，只要监控进程仍在运行，新会话就能按原编号查询或取消。部分宿主（如 Windows 上的 MCP SDK 2.3）关闭会话时会结束整个进程树。此时或任务还在内存队列中就断开时，状态查询会返回 `failed` 和 `interrupted=true`。确认原管线已停止后，用相同路径和配置再次提交。身份未变时沿用原编号，并复用仍有效的缓存。不会自动重新执行磁盘中的历史命令。
+
+新快照超过 128 段时会生成 `pages.json`，记录每块的字节位置、校验值和说话人等元数据。分页只解析涉及的块。旧快照或分页索引损坏时回退到整份快照，所读正文校验失败时拒绝提供该页。SQLite 同步记录每份文件的全文索引行号范围，更新时用会议编号和区间双重校验，旧库会在下一次更新相关文件时补齐。
 
 等 `transcribe_status` 返回 `completed` 后，用 `transcribe_result` 分页读取本次改名、纠错后的结果。仅有全文的单人转写返回一段，起止时间为 0 表示没有时间戳。旧任务有多个候选缓存时需重新提交。资源名重复时用 `meeting://{job_id}/transcript` 精确读取。取消排队任务会阻止启动，运行中任务由原工作进程终止，返回 `running` 时应继续轮询。
 
@@ -495,6 +501,7 @@ python skills/funasr-transcribe/scripts/test_firered_mem_patch.py
 python tests/test_tools_units.py
 python tests/test_backend.py
 python tests/test_workflow.py
+python scripts/benchmark_backend.py  # 合成 2 万段分页和 10 万条背景数据的索引更新，需 mcp
 python tools/minutes_eval.py --selftest
 
 # MCP 服务契约（需 mcp SDK；未装时整体 SKIP）
