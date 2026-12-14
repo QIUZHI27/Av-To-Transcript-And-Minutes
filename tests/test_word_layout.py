@@ -42,6 +42,35 @@ class WordLayout(unittest.TestCase):
         self.assertTrue(doc.paragraphs[1].runs[1].bold)
         self.assertEqual(doc.paragraphs[2].style.name, "Normal")
 
+    def test_installed_layout_and_literal_bypass(self):
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        (scripts / "meeting_layout.py").write_text(
+            "from docx import Document\n"
+            "def select_kind(source, text):\n"
+            "    return 'summary' if source.name.startswith('总结') else 'document'\n"
+            "def make_document(text, kind):\n"
+            "    doc = Document()\n    doc.add_paragraph(kind + text.splitlines()[0])\n    return doc\n",
+            encoding="utf8")
+        target = self.root / "附件.docx"
+        with patch("minutes_quality._skill_dir", return_value=self.root) as locate:
+            self.original(self.root)
+            locate.assert_not_called()
+            word_layout.render_word(self.source, target)
+            self.assertEqual(Document(target).paragraphs[0].text, "summary# 示例")
+            other = self.root / "普通.md"
+            other.write_text("# 另一篇", encoding="utf8")
+            word_layout.render_word(other, target)
+            self.assertEqual(Document(target).paragraphs[0].text, "另一篇")
+
+    def test_old_or_missing_skill_has_no_page_markers(self):
+        self.source.write_text("# 标题\n<!-- page -->\n## 议题\n内容", encoding="utf8")
+        for skill in (None, self.root):
+            with patch("minutes_quality._skill_dir", return_value=skill):
+                target = self.root / "附件.docx"
+                word_layout.render_word(self.source, target)
+                self.assertEqual([p.text for p in Document(target).paragraphs], ["标题", "议题", "内容"])
+
     def test_structured_summary_and_cleanup(self):
         old = self.source.read_bytes()
         original, summary = docx_delivery.deliver(self.out, self.original, self.source)

@@ -1,5 +1,6 @@
 """本地 Word 出稿。原文按字面排版，附稿的结构和强调由 Agent 在底稿中指定。"""
 import argparse
+import importlib.util
 from pathlib import Path
 import re
 import tempfile
@@ -90,7 +91,7 @@ def _summary(doc, lines):
     while i < len(lines):
         line = lines[i].strip()
         i += 1
-        if not line:
+        if not line or line == "<!-- page -->":
             continue
         header = _cells(line)
         separator = _cells(lines[i].strip()) if header and i < len(lines) else []
@@ -120,10 +121,31 @@ def _summary(doc, lines):
             _inline(doc.add_paragraph(), line)
 
 
+def _meeting_layout(source, text):
+    """统一走已安装技能的版式。缺失或旧版技能保留原有独立出稿路径。"""
+    from minutes_quality import _skill_dir
+
+    skill = _skill_dir()
+    script = skill / "scripts/meeting_layout.py" if skill else None
+    if not script or not script.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("meeting_layout", script)
+    layout = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(layout)
+    kind = layout.select_kind(source, text)
+    return layout.make_document(text, kind) if kind != "document" else None
+
+
 def render_word(source: Path, target: Path, *, transcript=False):
     text = source.read_text(encoding="utf-8-sig")
     if not text.strip():
         raise ValueError(f"Word 底稿为空，未生成文件 {source.name}")
+    if not transcript:
+        meeting = _meeting_layout(source, text)
+        if meeting is not None:
+            with atomic_output(target) as stream:
+                meeting.save(stream)
+            return
     lines = text.splitlines()
     doc = Document()
     _page(doc)
