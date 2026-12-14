@@ -28,6 +28,19 @@ def read_state(path):
         return {}
 
 
+def write_json(path, payload):
+    """每个写入者独占临时文件，序列化失败也保持原件完整。"""
+    stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w",
+                                         encoding="utf-8", suffix=".tmp")
+    tmp = Path(stream.name)
+    try:
+        with stream:
+            json.dump(payload, stream, ensure_ascii=False)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def workspace(media, root, mode):
     """Keep foreign, pre-upgrade and replaced inputs in their original directories."""
     identity = digest([os.path.normcase(str(media.resolve())), file_hash(media), mode])

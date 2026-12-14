@@ -15,26 +15,35 @@ MCP 把参数校验、任务状态、结果分页收敛到工具契约里，agen
     render_timeline(job_id)                        说话人泳道图 HTML 片段
 
 关键约定（照抄 talkthrough-mcp 的成熟做法）：
-- 幂等：按输入文件内容哈希 + options 哈希去重，重复提交同一文件秒回已有 job。
+- 幂等：按源路径、文件指纹、词表与参数去重，重复提交同一文件秒回已有 job。
 - 长任务不在工具调用里阻塞：start 立即返回 job_id，管线在子进程里跑。
 - 状态来自磁盘上的 job.json，进程重启后仍可查询。
 
 跑法（stdio，MCP 客户端拉起）：
     python tools/mcp_server.py
 
-依赖：pip install mcp（或 uv sync --extra mcp）
+依赖：uv sync --extra mcp（包含 mcp 与 filelock）
 """
 import asyncio
 import hashlib
 import json
 import os
-import shutil
+import queue
+import re
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Literal, Optional
+
+if __package__:
+    from . import run_state as state
+else:
+    import run_state as state
 
 # pydantic 只在起 MCP server 与用 TranscribeOptions 时才需要。本模块的纯函数
 # （build_cmd / job_key / 参数映射 / 命令行拼装）必须能在零依赖环境导入——
@@ -104,7 +113,7 @@ if _PYDANTIC_OK:
         max_speakers: Optional[int] = Field(None, ge=1, description="说话人数上限，不确定人数时用它更稳")
         language: Optional[str] = Field(None, description="指定语言，如 zh / en / ja；不填则自动识别")
         names: Optional[str] = Field(None, description="说话人改名，形如「1=张三,2=李四」")
-        hotwords: Optional[str] = Field(None, description="热词表文件路径，提升专有名词识别率")
+        hotwords: Optional[str] = Field(None, description="热词/上下文，多个词用逗号分隔")
         replace: Optional[str] = Field(None, description="确定性替换，形如「错词=>对词」，可重复逗号分隔")
         speaker_db: Optional[str] = Field(
             None, description="声纹库路径，跨文件复用说话人身份；传 auto 用默认位置")
@@ -176,27 +185,37 @@ def now():
 
 
 def content_hash(path):
-    """输入文件内容指纹：大小 + 首尾各 1MB 的 sha256。
-    与主管线的 audio_fingerprint 同口径——整文件哈希一小时音频要一两秒，
-    而这里只需要认出"是不是同一份素材"。"""
+    """提交阶段只读首尾各 1 MiB，大文件中段变更依靠文件元数据识别。"""
     p = Path(path)
-    size = p.stat().st_size
-    h = hashlib.sha256(str(size).encode())
-    with p.open("rb") as f:
-        h.update(f.read(1024 * 1024))
-        if size > 2 * 1024 * 1024:
-            f.seek(-1024 * 1024, os.SEEK_END)
-            h.update(f.read(1024 * 1024))
-    return h.hexdigest()[:16]
+    with p.open("rb") as stream:
+        stat = os.fstat(stream.fileno())
+        block = 1 << 20
+        h = hashlib.sha256(stream.read(block))
+        if stat.st_size > block:
+            stream.seek(max(block, stat.st_size - block))
+            h.update(stream.read(block))
+    return state.digest([stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino,
+                         h.hexdigest()])
 
 
 def job_key(path, options):
-    opt = json.dumps(options, ensure_ascii=False, sort_keys=True)
-    return hashlib.sha256((content_hash(path) + "|" + opt).encode()).hexdigest()[:16]
+    src = Path(path).resolve()
+    words = [ROOT / "replace_dict.txt"]
+    if not options.get("hotwords"):
+        words.append(ROOT / "hotwords.txt")
+    defaults = [state.file_hash(p) if p.is_file() else None for p in words]
+    return state.digest([os.path.normcase(str(src)), content_hash(src), options, defaults,
+                         options.get("asr_engine") or os.getenv("ASR_ENGINE"),
+                         os.getenv("ARTICLE_FORMAT_PROFILE")])[:16]
 
 
 def job_dir(job_id):
-    return JOBS_DIR / job_id
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", job_id):
+        raise ValueError("任务编号无效")
+    folder = JOBS_DIR / job_id
+    if folder.resolve().parent != JOBS_DIR.resolve() or folder.is_symlink():
+        raise ValueError("任务目录无效")
+    return folder
 
 
 def job_file(job_id):
@@ -204,22 +223,14 @@ def job_file(job_id):
 
 
 def read_job(job_id):
-    p = job_file(job_id)
-    if not p.is_file():
-        return None
-    try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except ValueError:
-        return None
+    data = state.read_state(job_file(job_id))
+    return data if data.get("job_id") == job_id else None
 
 
 def write_job(job_id, data):
-    d = job_dir(job_id)
-    d.mkdir(parents=True, exist_ok=True)
-    p = job_file(job_id)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(p)   # 原子替换：查询方永远读不到半截 JSON
+    path = job_file(job_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    state.write_json(path, data)
 
 
 def build_cmd(src, options):
@@ -239,76 +250,289 @@ def build_cmd(src, options):
     return cmd
 
 
-def run_job(job_id, cmd):
-    data = read_job(job_id) or {}
+_pending = queue.Queue(maxsize=100)
+_worker = None
+_TERMINAL = {"completed", "failed", "cancelled"}
+JOB_TIMEOUT = max(1, int(os.getenv("AV2M_JOB_TIMEOUT") or 86400))
+
+
+def _lock(name, timeout=10):
+    # 仅任务调度依赖 filelock，离线工具与 CLI 仍可单独导入。
+    from filelock import FileLock
+    return FileLock(str(JOBS_DIR / name), timeout=timeout, thread_local=False)
+
+
+def _tail(path, size=65536):
     try:
-        log_path = job_dir(job_id) / "run.log"
-        with log_path.open("w", encoding="utf-8") as log:
-            env = os.environ | {"PYTHONIOENCODING": "utf-8"}
-            proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
-                                    text=True, env=env, cwd=str(ROOT))
-            data.update({"status": "running", "started_at": now(), "pid": proc.pid})
+        with path.open("rb") as stream:
+            stream.seek(max(0, os.fstat(stream.fileno()).st_size - size))
+            return "\n".join(stream.read(size).decode("utf-8", "replace").splitlines()[-25:])
+    except OSError:
+        return ""
+
+
+def _stop(proc):
+    """仅由持有子进程句柄的工作线程停止任务，绝不按历史 PID 终止进程。"""
+    if proc.poll() is not None:
+        return False
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           capture_output=True, timeout=5, check=True)
+        else:
+            os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        if proc.poll() is None:
+            if os.name == "nt":
+                proc.kill()
+            else:
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=5)
+    return True
+
+
+def _capture(data, response):
+    """仅接受本次子进程的单文件响应。共享目录中的 manifest 可能已被其他 CLI 覆盖。"""
+    response.seek(0)
+    report = json.load(response)
+    item, = report["items"]
+    if Path(item["source"]) != Path(data["source"]) or not isinstance(report.get("transcript"), dict):
+        raise ValueError("管线没有返回当前素材的转写结果")
+    folder = job_dir(data["job_id"])
+    data["work_dir"] = item["work_dir"]
+    data["artifacts"] = item["artifacts"]
+    for name in item["artifacts"]:
+        if Path(name).suffix == ".md":
+            state.publish_flat(Path(name), folder / "transcript.md")
+            break
+    state.write_json(folder / "result.json", report["transcript"])
+    data["result_hash"] = state.file_hash(folder / "result.json")
+    data["artifact_hashes"] = {p: state.file_hash(Path(p)) for p in item["artifacts"]}
+
+
+def _execute(data):
+    jid = data["job_id"]
+    folder = job_dir(jid)
+    log_path = folder / "run.log"
+    if job_key(data["source"], data["options"]) != jid:
+        raise ValueError("排队期间素材或默认配置已变化，请重新提交")
+    with tempfile.TemporaryFile(dir=folder) as response, log_path.open("ab") as log:
+        with _lock(".state.lock"):
+            current = read_job(jid)
+            if not current or current.get("attempt") != data["attempt"] or current["status"] != "queued":
+                return
+            log.truncate(0)
+            proc = subprocess.Popen(data["command"], stdout=response, stderr=log,
+                                    stdin=subprocess.DEVNULL, cwd=ROOT, start_new_session=os.name != "nt",
+                                    env=os.environ | {"PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"})
+            data.update(status="running", started_at=now(), pid=proc.pid)
+            try:
+                write_job(jid, data)
+            except Exception:
+                _stop(proc)
+                raise
+        deadline = time.monotonic() + JOB_TIMEOUT
+        try:
+            while proc.poll() is None:
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    if (read_job(jid) or {}).get("cancel_requested"):
+                        data["killed"] = _stop(proc)
+                        data.update(status="cancelled", cancelled_at=now())
+                        break
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"转写超过 {JOB_TIMEOUT} 秒，已停止。可调整 AV2M_JOB_TIMEOUT")
+        finally:
+            if proc.poll() is None:
+                _stop(proc)
+        data["exit_code"] = proc.returncode
+        if data["status"] == "cancelled":
+            return
+        if proc.returncode:
+            data.update(status="failed", error=_tail(log_path) or _tail_response(response))
+            return
+        _capture(data, response)
+        data["status"] = "completed"
+
+
+def _tail_response(response):
+    response.seek(0)
+    return response.read(4096).decode("utf-8", "replace") or "管线退出，未返回错误信息"
+
+
+def run_job(data):
+    jid = data["job_id"]
+    try:
+        # 共用任务根目录的客户端共享一个 GPU 执行槽，状态查询和取消不占这个锁。
+        with _lock(".runner.lock", timeout=86400):
+            current = read_job(jid)
+            if not current or current.get("attempt") != data["attempt"] or current["status"] != "queued":
+                return
+            _execute(data)
+    except Exception as exc:
+        data.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+    with _lock(".state.lock"):
+        current = read_job(jid)
+        if current and current.get("attempt") == data["attempt"] and current["status"] not in _TERMINAL:
+            data["finished_at"] = now()
+            data.pop("pid", None)
+            trim_run_log(job_dir(jid) / "run.log", RUN_LOG_MAX_BYTES)
+            write_job(jid, data)
+
+
+def _drain():
+    while True:
+        data, lease = _pending.get()
+        try:
+            run_job(data)
+        except Exception as exc:
+            print(f"[任务] {data['job_id']} 状态写入失败：{exc}", file=sys.stderr)
+        finally:
+            lease.release()
+            _pending.task_done()
+
+
+def _owner_lock(jid, attempt):
+    if not re.fullmatch(r"[0-9a-f]{32}", str(attempt)):
+        raise ValueError("无效的任务执行编号")
+    return _lock(f"{jid}/.owner-{attempt}.lock", timeout=0)
+
+
+def _active(data):
+    if data.get("status") not in ("queued", "running") or not data.get("attempt"):
+        return False
+    try:
+        with _owner_lock(data["job_id"], data["attempt"]):
+            return False
+    except TimeoutError:
+        return True
+
+
+def job_status(job_id):
+    data = read_job(job_id)
+    if data and data.get("attempt") and data["status"] not in _TERMINAL and not _active(data):
+        # 读取与探测之间可能刚好完成或重试，先复查再给出恢复提示。
+        latest = read_job(job_id)
+        if latest != data:
+            return latest
+        return dict(data, status="failed", error="任务调度进程已退出，请确认原管线已结束后重新提交")
+    return data
+
+
+def _submit(data):
+    global _worker
+    if not _worker or not _worker.is_alive():
+        _worker = threading.Thread(target=_drain, daemon=True, name="av2m-runner")
+        _worker.start()
+    lease = _owner_lock(data["job_id"], data["attempt"])
+    lease.acquire()
+    try:
+        write_job(data["job_id"], data)
+        _pending.put_nowait((data.copy(), lease))
+    except Exception:
+        lease.release()
+        raise
+
+
+def cancel_job(job_id):
+    with _lock(".state.lock"):
+        data = job_status(job_id)
+        if not data:
+            raise ValueError(f"没有这个任务：{job_id}")
+        if data["status"] == "queued":
+            data.update(status="cancelled", cancelled_at=now(), finished_at=now())
             write_job(job_id, data)
-            rc = proc.wait()
-        data = read_job(job_id) or data
-        # 取消过的任务保留 cancelled，不被这里覆盖
-        if data.get("status") != "cancelled":
-            data["status"] = "completed" if rc == 0 else "failed"
-            if rc != 0:
-                tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-25:]
-                data["error"] = "\n".join(tail)
-        data["finished_at"] = now()
-        data["exit_code"] = rc
-        write_job(job_id, data)
-    except Exception as e:
-        data.update({"status": "failed", "error": f"{type(e).__name__}: {e}",
-                     "finished_at": now()})
-        write_job(job_id, data)
+        elif data["status"] == "running" and data.get("attempt"):
+            data["cancel_requested"] = True
+            write_job(job_id, data)
+        else:
+            return data["status"], False
+    # 等待工作线程确认。超时仍返回 running，避免误报已经停止。
+    until = time.monotonic() + 2
+    while data["status"] == "running" and time.monotonic() < until:
+        time.sleep(0.05)
+        current = read_job(job_id)
+        if not current or current.get("attempt") != data.get("attempt"):
+            break
+        data = current
+    return data["status"], data.get("killed", False)
+
+
+def _reusable(jid, job):
+    if job.get("status") != "completed" or not job.get("result_hash"):
+        return False
+    folder = job_dir(jid)
+    try:
+        if state.file_hash(folder / "result.json") != job["result_hash"]:
+            return False
+        for name, expected in job["artifact_hashes"].items():
+            if state.file_hash(Path(name)) != expected:
+                return False
+            if Path(name).suffix == ".md" and state.file_hash(folder / "transcript.md") != expected:
+                return False
+        return True
+    except (OSError, KeyError):
+        return False
 
 
 def start_job(path, options):
-    src = Path(path).expanduser()
+    src = Path(path).expanduser().resolve()
     if not src.is_file():
         raise ValueError(f"文件不存在：{src}")
-    # options 可以是 TranscribeOptions 或普通 dict（测试与内部调用传 dict）
     require_pydantic()
     opts = options if isinstance(options, TranscribeOptions) else TranscribeOptions(**options)
     flat = opts.to_cli()
+    for key in ("output", "speaker_db"):
+        if flat.get(key) and not (key == "speaker_db" and flat[key] == "auto"):
+            flat[key] = str(Path(flat[key]).expanduser().resolve())
     jid = job_key(src, flat)
-    existing = read_job(jid)
-    if existing and existing.get("status") in ("queued", "running", "completed"):
-        # 幂等：同一份内容 + 同一份参数，直接复用
-        existing["reused"] = True
-        return jid, existing
-    cmd = build_cmd(src, flat)
-    data = {"job_id": jid, "source": str(src), "options": flat,
-            "command": cmd, "status": "queued", "created_at": now(),
-            "output": flat.get("output") or str(src.parent / "separated_out")}
-    write_job(jid, data)
-    # 启动新任务前先清理旧任务目录：放在这里而不是服务启动时，
-    # 是因为 MCP 服务可能常驻数天，只在启动时清等于永不清。
-    try:
-        prune_jobs()
-    except Exception as exc:        # 清理失败绝不能挡住转写
-        print(f"[warn] 任务目录清理失败：{type(exc).__name__}: {exc}", file=sys.stderr)
-    threading.Thread(target=run_job, args=(jid, cmd), daemon=True).start()
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    with _lock(".state.lock"):
+        existing = read_job(jid) or {}
+        if _reusable(jid, existing):
+            return jid, dict(existing, reused=True)
+        if _active(existing):
+            return jid, dict(existing, reused=True)
+        if _pending.full():
+            raise ValueError("转写队列已满，请稍后重试")
+        cmd = build_cmd(src, flat) + ["--json", "--include-transcript"]
+        data = {"job_id": jid, "source": str(src), "options": flat, "attempt": uuid.uuid4().hex,
+                "command": cmd, "status": "queued", "created_at": now(),
+                "output": flat.get("output") or str(src.parent / "separated_out")}
+        _submit(data)
+        try:
+            prune_jobs()
+        except Exception as exc:
+            print(f"[warn] 任务目录清理失败：{type(exc).__name__}: {exc}", file=sys.stderr)
     return jid, data
 
 
 def read_transcript(job):
-    """找该 job 的转写 JSON：输出目录下与素材同名的 转写结果*.json，或 <stem>/转写结果*.json。
-    两种结构都要认：说话人分离模式落 lines，--no-diarize 落 segments；统一成 segments 返回。"""
-    out = Path(job.get("output") or "")
-    stem = Path(job.get("source") or "").stem
-    cands = []
-    for base in (out / stem, out):
-        if base.is_dir():
-            cands.extend(sorted(base.glob("转写结果*.json"),
-                                key=lambda p: p.stat().st_mtime, reverse=True))
+    """新任务只读本次运行快照。旧任务的候选不唯一时拒绝猜测。"""
+    if job.get("attempt"):
+        if job.get("status") != "completed":
+            return None, None
+        cands = [job_dir(job["job_id"]) / "result.json"]
+    elif job.get("output") and job.get("source"):
+        out = Path(job["output"])
+        stem = Path(job["source"]).stem
+        base = Path(job["work_dir"]) if job.get("work_dir") else out / stem
+        cands = list(base.glob("转写结果*.json"))
+        if not cands:
+            cands = [out / f"转写结果-{stem}.json"]
+        if len(cands) != 1:
+            return None, None
+    else:
+        return None, None
     for c in cands:
         try:
-            data = json.loads(c.read_text(encoding="utf-8"))
-        except ValueError:
+            data = state.read_state(c)
+        except OSError:
+            continue
+        if not data or any(not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows)
+                           for rows in (data.get("lines") or [], data.get("segments") or [])):
             continue
         if not data.get("lines") and data.get("segments"):
             # 不分人模式：把 segments 映射成统一的段结构，下游不必分两套
@@ -317,23 +541,36 @@ def read_transcript(job):
                               "end_ms": s.get("end_ms") or 0,
                               "text": s.get("text") or ""}
                              for s in data["segments"]]
+        if not data.get("lines") and data.get("text"):
+            data["lines"] = [{"text": data["text"], "spk": None, "start_ms": 0, "end_ms": 0}]
         return data, c
     return None, None
 
 
-def list_recent(limit=20):
+def _jobs():
     if not JOBS_DIR.is_dir():
-        return []
-    jobs = []
+        return
     for d in JOBS_DIR.iterdir():
-        p = d / "job.json"
-        if p.is_file():
-            try:
-                jobs.append(json.loads(p.read_text(encoding="utf-8")))
-            except ValueError:
-                continue
+        if not d.is_dir() or d.is_symlink() or d.resolve().parent != JOBS_DIR.resolve():
+            continue
+        try:
+            data = state.read_state(d / "job.json")
+        except OSError:
+            continue
+        if data.get("job_id") == d.name and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", d.name):
+            yield d, data
+
+
+def list_recent(limit=20):
+    if limit < 1:
+        raise ValueError("limit 必须大于 0")
+    jobs = [data for _, data in _jobs()]
     jobs.sort(key=lambda j: j.get("created_at") or "", reverse=True)
-    return jobs[:limit]
+    recent = jobs[:limit]
+    for i, job in enumerate(recent):
+        if job.get("attempt") and job.get("status") not in _TERMINAL:
+            recent[i] = job_status(job["job_id"]) or job
+    return recent
 
 
 # ---- 任务目录清理 ----------------------------------------------------------
@@ -347,20 +584,6 @@ JOBS_KEEP = int(os.environ.get("AV2M_JOBS_KEEP") or 50)
 RUN_LOG_MAX_BYTES = int(os.environ.get("AV2M_LOG_MAX_BYTES") or (2 << 20))
 
 
-def _job_created(d: Path):
-    """取任务创建时间；job.json 坏了就退回目录 mtime，再不行当最旧。"""
-    p = d / "job.json"
-    if p.is_file():
-        try:
-            return json.loads(p.read_text(encoding="utf-8")).get("created_at") or ""
-        except (ValueError, OSError):
-            pass
-    try:
-        return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(d.stat().st_mtime))
-    except OSError:
-        return ""
-
-
 def trim_run_log(path: Path, max_bytes: int = RUN_LOG_MAX_BYTES) -> int:
     """日志超限时只保留尾部，返回释放的字节数。文件不存在或未超限返回 0。
 
@@ -370,7 +593,7 @@ def trim_run_log(path: Path, max_bytes: int = RUN_LOG_MAX_BYTES) -> int:
         size = path.stat().st_size
     except OSError:
         return 0
-    if size <= max_bytes:
+    if max_bytes <= 0 or size <= max_bytes or path.is_symlink():
         return 0
     try:
         with path.open("rb") as f:
@@ -386,39 +609,38 @@ def trim_run_log(path: Path, max_bytes: int = RUN_LOG_MAX_BYTES) -> int:
 
 
 def prune_jobs(keep: int = None, log=None) -> dict:
-    """只保留最近 keep 个任务目录，其余删除；顺带截断超限的 run.log。
-
-    返回 {removed, kept, freed_bytes}。JOBS_DIR 不存在时视为空，不报错。
-    """
+    """仅处理已终止、归属明确且只含已知文件的任务，调用方持有状态锁。"""
     keep = JOBS_KEEP if keep is None else keep
+    if keep < 0:
+        raise ValueError("保留数量不能为负数")
     log = log or (lambda m: None)
-    if not JOBS_DIR.is_dir():
-        return {"removed": 0, "kept": 0, "freed_bytes": 0}
-
-    dirs = [d for d in JOBS_DIR.iterdir() if d.is_dir()]
-    dirs.sort(key=_job_created, reverse=True)
-
-    freed = 0
-    for d in dirs[:keep]:                # 保留下来的：日志超限就截断
-        freed += trim_run_log(d / "run.log")
-
-    removed = 0
-    for d in dirs[keep:]:
-        for f in d.rglob("*"):
-            if f.is_file():
-                try:
-                    freed += f.stat().st_size
-                except OSError:
-                    pass
+    known = {"job.json", "run.log", "timeline.html", "result.json", "transcript.md"}
+    finished = []
+    kept = removed = freed = 0
+    for folder, data in _jobs():
+        if data.get("status") not in _TERMINAL:
+            kept += 1
+            continue
+        finished.append((data.get("created_at") or "", folder))
+    for i, (_, folder) in enumerate(sorted(finished, reverse=True)):
         try:
-            shutil.rmtree(d)
-            removed += 1
+            files = list(folder.iterdir())
+            if i < keep:
+                freed += trim_run_log(folder / "run.log")
+            elif all((f.name in known or re.fullmatch(r"\.owner-[0-9a-f]{32}\.lock", f.name))
+                     and f.is_file() and not f.is_symlink() for f in files):
+                # 禁止递归删除，意外混入的用户文件永远保留。
+                for f in sorted(files, key=lambda f: f.name == "job.json"):
+                    size = f.stat().st_size
+                    f.unlink()
+                    freed += size
+                folder.rmdir()
+                removed += 1
+                continue
         except OSError as exc:
-            log(f"[warn] 任务目录删除失败 {d.name}：{type(exc).__name__}")
-    if removed or freed:
-        log(f"[任务清理] 删除 {removed} 个旧任务，释放 "
-            f"{freed / (1 << 20):.1f} MB，保留 {min(keep, len(dirs))} 个")
-    return {"removed": removed, "kept": min(keep, len(dirs)), "freed_bytes": freed}
+            log(f"[warn] 任务清理失败 {folder.name}：{type(exc).__name__}")
+        kept += 1
+    return {"removed": removed, "kept": kept, "freed_bytes": freed}
 
 
 def build_server():
@@ -434,6 +656,8 @@ def build_server():
     except ImportError:
         raise SystemExit("需要 MCP Python SDK：pip install mcp（或 uv sync --extra mcp）")
     mcp = FastMCP("av-to-minutes")
+    if str(ROOT / "tools") not in sys.path:
+        sys.path.insert(0, str(ROOT / "tools"))
 
     # —— 输出模型：schema 由类型注解自动生成，返回时由框架校验 ——
     # 声明 outputSchema 后客户端能按 schema 校验，字段名也成了稳定契约。
@@ -506,12 +730,15 @@ def build_server():
         unjudged: list = []
         output: str = ""
 
+    # redirect_stdout 影响整个进程，并发调用时避免互相读到另一条请求的输出。
+    module_lock = threading.Lock()
+
     def _run_module(fn, argv):
         """跑一个带 main(argv) 的 tools 模块，捕获 stdout 与 SystemExit。"""
         import io
         from contextlib import redirect_stdout
         buf = io.StringIO()
-        with redirect_stdout(buf):
+        with module_lock, redirect_stdout(buf):
             try:
                 rc = fn(argv)
             except SystemExit as e:
@@ -531,14 +758,14 @@ def build_server():
 
         何时用：用户给了音视频文件、要转文字或要会议原文时。文件必须是服务端本机可读的绝对路径。
         何时不用：只想查已有任务状态用 transcribe_status；只想取结果用 transcribe_result。
-        幂等：同一份文件内容 + 同一份参数重复提交会直接复用已有任务（reused=true），不会重复烧算力。
+        幂等：同一源路径、文件指纹与配置重复提交会直接复用已有任务（reused=true），不会重复烧算力。
         长任务：本调用只投递，立刻返回。随后用 transcribe_status 轮询，status 为 completed 再取结果。
         """
         jid, data = start_job(path, options or TranscribeOptions())
         return StartOut(
             job_id=jid, status=data.get("status") or "queued",
             reused=bool(data.get("reused")), output=data.get("output"),
-            message=("已复用同内容同参数的既有任务，直接用 transcribe_result 取结果"
+            message=("已复用既有任务，状态为 completed 后用 transcribe_result 取结果"
                      if data.get("reused") else
                      "任务已提交，用 transcribe_status 轮询直至 status=completed"),
         )
@@ -559,8 +786,8 @@ def build_server():
         状态取值：queued / running / completed / failed / cancelled。
         """
         wait = max(0, min(int(wait_seconds or 0), WAIT_SECONDS_MAX))
-        started = time.time()
-        data = read_job(job_id)
+        started = time.monotonic()
+        data = job_status(job_id)
         if not data:
             raise ValueError(f"没有这个任务：{job_id}")
         # 有界长轮询：状态进入终态或等待用尽即返回
@@ -568,7 +795,7 @@ def build_server():
             st = data.get("status")
             if st in ("completed", "failed", "cancelled"):
                 break
-            elapsed = time.time() - started
+            elapsed = time.monotonic() - started
             if elapsed >= wait:
                 break
             if ctx is not None:
@@ -579,12 +806,12 @@ def build_server():
                 except Exception:
                     pass                      # 客户端不支持 progress 时静默降级，不影响轮询
             await asyncio.sleep(min(1.0, wait - elapsed))
-            data = read_job(job_id) or data
+            data = job_status(job_id) or data
         out = {k: data.get(k) for k in
                ("job_id", "status", "source", "created_at", "started_at",
                 "finished_at", "exit_code", "error")}
         out["log"] = str(job_dir(job_id) / "run.log")
-        out["waited_seconds"] = round(time.time() - started, 2)
+        out["waited_seconds"] = round(time.monotonic() - started, 2)
         return StatusOut(**out)
 
     @mcp.tool(
@@ -593,7 +820,7 @@ def build_server():
                                     idempotentHint=True, openWorldHint=False),
     )
     def transcribe_result(job_id: str, offset: int = 0, limit: int = 200) -> ResultOut:
-        """分页取逐段转写结果。任务完成前也能取到已完成的部分（若中间结果已落盘）。
+        """分页取逐段转写结果。新任务完成后从其专属快照读取。
 
         何时用：任务已投递、要读逐段文本时。也用于分段续读长音频——两小时会议轻松上千段。
         何时不用：任务刚提交还没产出任何结果时先调 transcribe_status。
@@ -603,9 +830,12 @@ def build_server():
         data = read_job(job_id)
         if not data:
             raise ValueError(f"没有这个任务：{job_id}")
+        if offset < 0 or limit < 1:
+            raise ValueError("offset 须非负，limit 必须大于 0")
         payload, path = read_transcript(data)
         if not payload:
-            return ResultOut(status=data.get("status") or "unknown", note="转写结果尚未落盘")
+            note = "无法确定对应结果，请重新提交" if data.get("status") == "completed" else "任务未成功完成，请查询状态"
+            return ResultOut(status=data.get("status") or "unknown", note=note)
         lines = payload.get("lines") or []
         page = lines[offset:offset + limit]
         end = offset + len(page)
@@ -633,24 +863,8 @@ def build_server():
         何时不用：任务已完成就用不到它，取消不会删除已有产物。
         可逆性：不可撤销，但素材与参数都在，重新 transcribe_start 即可重跑，因此是可恢复操作。
         """
-        data = read_job(job_id)
-        if not data:
-            raise ValueError(f"没有这个任务：{job_id}")
-        pid = data.get("pid")
-        killed = False
-        if pid:
-            try:
-                if os.name == "nt":
-                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
-                                   capture_output=True, check=False)
-                else:
-                    os.kill(pid, 15)
-                killed = True
-            except OSError:
-                pass
-        data.update({"status": "cancelled", "cancelled_at": now()})
-        write_job(job_id, data)
-        return CancelOut(job_id=job_id, status="cancelled", killed=killed)
+        status, killed = cancel_job(job_id)
+        return CancelOut(job_id=job_id, status=status, killed=killed)
 
     @mcp.tool(
         structured_output=True,
@@ -681,7 +895,6 @@ def build_server():
         何时不用：只想看单个任务的转写内容用 transcribe_result；索引为空时先 index_meetings。
         参数：query 关键词用空格分隔多个词；speaker 按说话人过滤；since 形如 2026-11 限定月份之后。
         """
-        sys.path.insert(0, str(ROOT / "tools"))
         import meeting_index
         argv = ["search", *query.split()]
         if speaker:
@@ -704,7 +917,6 @@ def build_server():
         何时不用：已经索引过且文件未变——本工具按 mtime 跳过未变化文件，重复调用无副作用。
         产物落 ~/.av2m/meetings.db，可用 AV2M_INDEX 覆盖位置。
         """
-        sys.path.insert(0, str(ROOT / "tools"))
         import meeting_index
         rc, out = _run_module(meeting_index.main, ["add", path])
         return SearchOut(exit_code=rc, output=out)
@@ -729,7 +941,6 @@ def build_server():
             return TimelineOut(exit_code=1, status=data.get("status"),
                                error="转写结果尚未落盘，等任务完成后再试")
         out = Path(output) if output else (job_dir(job_id) / "timeline.html")
-        sys.path.insert(0, str(ROOT / "tools"))
         import speaker_timeline
         rc, log = _run_module(speaker_timeline.main, [str(src), "-o", str(out)])
         return TimelineOut(exit_code=rc, path=str(out), output=log)
@@ -748,7 +959,6 @@ def build_server():
         参数：minutes 是纪要 md/docx 路径；source 是原始转写稿路径，给它能额外算溯源类指标；
         out 是 JSON 落盘位置，不填则落在纪要同目录。技能未安装时退出码非零并说明原因。
         """
-        sys.path.insert(0, str(ROOT / "tools"))
         import minutes_quality
         argv = ["--export", minutes]
         if out:
@@ -760,7 +970,7 @@ def build_server():
         json_path = Path(out) if out else Path(minutes).with_suffix(".json")
         n_items = n_dec = n_sec = 0
         verdict = None
-        if json_path.is_file():
+        if rc == 0 and json_path.is_file():
             try:
                 payload = json.loads(json_path.read_text(encoding="utf-8"))
                 n_items = len(payload.get("action_items") or [])
@@ -770,7 +980,7 @@ def build_server():
             except ValueError:
                 pass
         return MinutesExportOut(
-            exit_code=rc, exported=json_path.is_file(), json_path=str(json_path),
+            exit_code=rc, exported=rc == 0 and json_path.is_file(), json_path=str(json_path),
             action_items=n_items, decisions=n_dec, sections=n_sec,
             verdict=verdict, output=log)
 
@@ -791,18 +1001,15 @@ def build_server():
         退出码只反映「评测是否跑成」，判断结论一律看 verdict 与 failed_checks，
         不要用 exit_code 判断纪要是否合格。
         """
-        sys.path.insert(0, str(ROOT / "tools"))
         import minutes_eval
         if not source:
             # 没给原文时评测会大量误判「编造数字」，明确要求补齐
             raise ValueError("eval_minutes 需要 source 参数（原始转写稿路径），"
                              "否则数字溯源类指标全部失真")
-        argv = [minutes, "--source", source]
-        if gate:
-            argv.append("--gate")
-        rc, log = _run_module(minutes_eval.main, argv)
         rep = minutes_eval.evaluate(Path(minutes), Path(source).read_text(
             encoding="utf-8", errors="replace"))
+        rc = int(gate and rep["verdict"] != "pass")
+        log = minutes_eval.render_report(rep)
         failed = [k for k, ok in (rep.get("checks") or {}).items() if not ok]
         return MinutesEvalOut(exit_code=rc, verdict=rep.get("verdict"),
                               metrics=rep.get("metrics"), failed_checks=failed,
@@ -837,59 +1044,39 @@ def build_server():
 
 
 def _find_artifact(stem: str, prefixes, exts):
-    """找某个素材的产物文件，返回第一个命中的路径。
-
-    stem 既可以是素材名（如 dialog），也可以是 job_id（如 5d94993214d2a69a）——
-    agent 手里通常只有 job_id，而素材名要自己从路径里推。两种都认。
-
-    查找顺序：先把每个 job 的 output 目录纳入候选（成稿真正落地的地方），
-    再加上 jobs 目录自身（泳道图等 MCP 生成物落在这里）。
-    """
-    # job_id 形态的 stem：直接命中该 job 目录，避免遍历时拿到别的任务的同名产物
-    # （timeline.html 在每个 job 目录里都叫这个名字，顺序遍历必然张冠李戴）
-    exact = JOBS_DIR / stem
-    if exact.is_dir():
-        bases = [exact]
-        jf = exact / "job.json"
-        if jf.is_file():
-            try:
-                o = json.loads(jf.read_text(encoding="utf-8")).get("output")
-                if o and Path(o).is_dir():
-                    bases.append(Path(o))
-            except ValueError:
-                pass
-    else:
-        bases = []
-        if JOBS_DIR.is_dir():
-            for d in JOBS_DIR.iterdir():
-                if not d.is_dir():
-                    continue
-                bases.append(d)                      # 泳道图等 MCP 直出物
-                jf = d / "job.json"
-                if jf.is_file():
-                    try:
-                        o = json.loads(jf.read_text(encoding="utf-8")).get("output")
-                        if o and Path(o).is_dir():
-                            bases.append(Path(o))    # 成稿真正所在的输出目录
-                    except ValueError:
-                        pass
-    for base in bases:
-        for sub in (base / stem, base):
-            if not sub.is_dir():
-                continue
-            for pre in prefixes:
+    """按 job_id 精确定位，素材名重复时拒绝跨任务猜测。"""
+    if not stem or stem in (".", "..") or any(x in stem for x in ("/", "\\", ":")):
+        return None
+    exact = read_job(stem) if re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", stem) else None
+    jobs = [exact] if exact else [j for _, j in _jobs() if Path(j.get("source", "")).stem == stem]
+    matches = set()
+    for job in jobs:
+        folder = job_dir(job["job_id"])
+        name = Path(job.get("source", "")).stem
+        if job.get("attempt") and job.get("status") != "completed":
+            continue
+        if "timeline" in prefixes and (folder / "timeline.html").is_file():
+            matches.add(folder / "timeline.html")
+            continue
+        if job.get("attempt") and "转写文稿" in prefixes:
+            if job.get("status") == "completed" and (folder / "transcript.md").is_file():
+                matches.add(folder / "transcript.md")
+            continue
+        if not name or not job.get("output"):
+            continue
+        out = Path(job["output"])
+        bases = [Path(job["work_dir"])] if job.get("work_dir") else [out / name, out]
+        for base in bases:
+            for prefix in prefixes:
                 for ext in exts:
-                    p = sub / f"{pre}-{stem}{ext}"
+                    p = base / f"{prefix}-{name}{ext}"
                     if p.is_file():
-                        return p
-            # 泳道图没有固定命名：render_timeline 落到 job 目录下叫 timeline.html，
-            # 也可能用户指定了 <stem>.html。两个都认，否则资源永远读不到。
-            if "timeline" in prefixes:
-                for name in (f"{stem}.html", "timeline.html"):
-                    p2 = sub / name
-                    if p2.is_file():
-                        return p2
-    return None
+                        matches.add(p)
+            if "timeline" in prefixes and (base / f"{name}.html").is_file():
+                matches.add(base / f"{name}.html")
+    if len(matches) > 1:
+        raise ValueError("存在多份同名产物，请使用 job_id")
+    return next(iter(matches), None)
 
 
 def main():

@@ -1159,7 +1159,8 @@ def test_mcp_jobs_prune():
                 d = root / f"job{i}"
                 d.mkdir()
                 (d / "job.json").write_text(
-                    json.dumps({"created_at": f"2026-12-0{i + 1}T00:00:00"}),
+                    json.dumps({"job_id": d.name, "status": "completed",
+                                "created_at": f"2026-12-0{i + 1}T00:00:00"}),
                     encoding="utf-8")
                 (d / "run.log").write_bytes(b"x" * 300)
 

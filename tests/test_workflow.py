@@ -82,7 +82,13 @@ class Workflow(unittest.TestCase):
              patch.object(pipe, "asr_worker", side_effect=AssertionError("不应启动识别")):
             self.assertEqual(process(), "done")
             self.assertEqual(process(), "skip")
-            self.assertEqual(process(corrections=[("么哒", "魔搭")]), "done")
+            runtime = {}
+            self.assertEqual(process(include_transcript=True, runtime=runtime), "skip")
+            self.assertEqual(runtime["asr"], "cache")
+            self.assertIn("么哒", runtime["transcript"]["lines"][0]["text"])
+            self.assertEqual(process(corrections=[("么哒", "魔搭")], include_transcript=True,
+                                     runtime=runtime), "done")
+            self.assertIn("魔搭", runtime["transcript"]["lines"][0]["text"])
             self.assertIn("魔搭", self.md.read_text("utf8"))
             self.assertEqual(original, cache.read_bytes())
             self.assertEqual(process(names="0=小王"), "done")

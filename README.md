@@ -20,7 +20,7 @@
 python av_to_transcript_and_minutes.py <视频/音频文件或文件夹> [-o 输出目录] [--meeting] [--srt] …
 ```
 
-v2.8.0 ｜ Windows / Linux / macOS ｜ Python 3.10+ ｜ FFmpeg 需在 PATH
+v2.9.0 ｜ Windows / Linux / macOS ｜ Python 3.10+ ｜ FFmpeg 需在 PATH
 
 ## Windows 本地使用
 
@@ -328,7 +328,7 @@ python tools/prune_cache.py out/ --max-age 7 --dry-run
 
 两条淘汰轴取并集：年龄按「目录内最新文件」判，容量按「整目录最旧优先」删——同一素材的音频与 JSON 不会被拆成一半留一半。
 
-MCP 的任务目录（`~/.av2m/jobs/`）另有独立清理：每次 `transcribe_start` 前保留最近 50 个任务目录（`AV2M_JOBS_KEEP` 可调），`run.log` 超过 2 MB 只留尾部（`AV2M_LOG_MAX_BYTES` 可调）。
+MCP 每次新投递时保留最近 50 个已结束任务（`AV2M_JOBS_KEEP` 可调）。排队中、运行中、归属不明和含额外文件的目录不会被删除。已结束任务的 `run.log` 超过 2 MiB 时只留尾部（`AV2M_LOG_MAX_BYTES` 可调）。任务快照含全文，会随任务清理，输出目录里的成稿保留。
 
 ## 工具层
 
@@ -362,13 +362,13 @@ python tools/minutes_eval.py 会议纪要-x.md --source 会议原文-x.md --gate
 python tools/mcp_server.py
 ```
 
-跨会议检索用 trigram 而不是 unicode61：中文没有词边界，unicode61 会把整句当成一个大 token，子串查询永远命中不了。trigram 按三字滑窗建索引，三字及以上任意子串可匹配，两字退到 LIKE 扫描。
+跨会议检索按三字滑窗建索引，三字及以上的词走 FTS5，一到两个字走 LIKE 字面匹配。索引识别 `[mm:ss]` 和 `[h:mm:ss]`，无时间戳的续段归入上一位发言人。每份文件在独立事务中更新。旧索引中未改动的长会议原文需执行一次 `python tools/meeting_index.py add <原目录> --force` 才能补齐之前漏掉的段落。
 
 MCP 暴露 10 个工具，覆盖从投递到验收的完整链路：
 
 | 工具 | 用途 |
 |---|---|
-| `transcribe_start` | 提交转写，立即返回 `job_id`；同内容同参数幂等复用 |
+| `transcribe_start` | 提交后返回 `job_id`，同路径、指纹和配置复用任务 |
 | `transcribe_status` | 查状态，`wait_seconds` 可做有界长轮询（上限 25 秒，见下） |
 | `transcribe_result` | 分页取逐段结果，返回 `has_more` 与「未拉完不得总结」硬提示 |
 | `transcribe_cancel` / `transcribe_list` | 取消任务、列出最近任务 |
@@ -383,7 +383,13 @@ MCP 暴露 10 个工具，覆盖从投递到验收的完整链路：
 - **结构化输出**。每个工具声明 `outputSchema` 并返回结构化结果，字段名是稳定契约。工具还带 `readOnlyHint`/`destructiveHint`/`idempotentHint` 注解，将来要做只读模式可直接按注解过滤注册。
 - **大结果不塞上下文**。成稿挂在 `meeting://{stem}/transcript`、`/minutes`、`/timeline` 三个资源模板上，agent 按需读取；逐段内容用分页，不会把上万字稿件一次压进对话。
 
-`transcribe_start` 状态落 `~/.av2m/jobs/`（`AV2M_JOBS` 可覆盖），进程重启后仍可查。幂等键是输入内容哈希加参数哈希。参数只接受白名单，拼错的键会被拒。
+`transcribe_start` 把状态写入 `~/.av2m/jobs/`（`AV2M_JOBS` 可覆盖）。多个本机 MCP 服务共用该目录时，`filelock` 保证一次只执行一条管线，每个服务最多排队 100 个任务。单任务默认最多运行 24 小时，可通过 `AV2M_JOB_TIMEOUT` 设置秒数。独立 CLI 不参与这条队列。
+
+提交时结合源绝对路径、文件元数据、首尾各 1 MiB、参数、默认词表和引擎配置判断复用。主管线仍按完整源文件哈希隔离工作目录。已完成任务复用前还检查结果快照和成稿哈希。排队期间更换素材会使任务失败，请重新提交。服务异常退出后，先确认旧管线已停止，再提交相同请求。
+
+等 `transcribe_status` 返回 `completed` 后，用 `transcribe_result` 分页读取本次改名、纠错后的结果。仅有全文的单人转写返回一段，起止时间为 0 表示没有时间戳。旧任务有多个候选缓存时需重新提交。资源名重复时用 `meeting://{job_id}/transcript` 精确读取。取消排队任务会阻止启动，运行中任务由原工作进程终止，返回 `running` 时应继续轮询。
+
+CLI 可用 `--json --include-transcript` 获取同一份结构化结果。此选项仅允许单文件转写，全文只进入标准输出的 `transcript` 字段，默认关闭，共享的 `manifest.json` 不含该字段。
 
 长轮询上限取 25 秒而不是常见的 60：MCP 客户端的工具调用超时普遍在 30 秒档（2026-11-26 在 ZCode 实测，设 60 秒时 30 秒即被掐断并报 timeout，等待全白费）。需要更久的等待就多次调用，每次都在客户端超时线以内。
 
@@ -465,7 +471,7 @@ python "$HOME/.zcode/skills/meeting-notes-expert/scripts/validate_minutes.py" --
 ```
 
 本仓的 `tools/minutes_quality.py` 与 `tools/meeting_index.py` 按
-`MEETING_SKILL_DIR` → `~/.zcode/skills` → `~/.agents/skills` → `~/.claude/skills`
+`MEETING_SKILL_DIR` → `~/.zcode/skills` → `~/.agents/skills` → `~/.claude/skills` → `~/.codex/skills`
 顺序自动找技能；找不到时降级（导出/索引按空处理并打印提示），不影响管线本身。
 
 ## 验证与质量基线
@@ -487,6 +493,8 @@ python skills/funasr-transcribe/scripts/test_cloud_units.py
 python skills/funasr-transcribe/scripts/test_cache_fingerprint.py
 python skills/funasr-transcribe/scripts/test_firered_mem_patch.py
 python tests/test_tools_units.py
+python tests/test_backend.py
+python tests/test_workflow.py
 python tools/minutes_eval.py --selftest
 
 # MCP 服务契约（需 mcp SDK；未装时整体 SKIP）
@@ -567,6 +575,6 @@ RTX 5070 Ti 16GB，28 分钟中文会议：
 - 非中文素材的字幕时间戳会偏，`native` 对齐器要等上游支持 Qwen3-ForcedAligner 的权重结构
 - FireRedASR2-AED 是可选引擎，需另下模型与代码
 - WeTextProcessing 依赖 pynini，Windows 下需 MSVC 编译，装不上时 ITN 用自写规则
-- 规范 docx 排版依赖 `article-format` 技能，未安装时产出标准 docx
+- 规范 docx 排版依赖 `article-format` 技能，按 `ARTICLE_SKILL_DIR`、上述用户技能目录、仓库 `skills/` 的顺序查找。未安装时保留 Markdown。
 - 质量基准需要人工标注素材，没有基线时优化效果只能靠主观判断
 - `--clean` 会删缓存与中间 wav，之后换参数重转要重新走分离

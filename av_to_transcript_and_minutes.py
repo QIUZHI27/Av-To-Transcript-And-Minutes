@@ -401,8 +401,7 @@ _article_skill_cache = None
 
 def article_skill() -> Path:
     """定位「全局文章排版规范」技能脚本目录（article-format，惰性查找）：
-    环境变量 ARTICLE_SKILL_DIR → ZCode 技能根 → 共享 .agents → 仓库 skills/ →
-    Claude 路径兜底；找不到时返回 None（跳过排版，产出标准 docx）"""
+    环境变量 ARTICLE_SKILL_DIR → 用户技能目录 → 仓库 skills/，缺失时只出 Markdown。"""
     global _article_skill_cache
     if _article_skill_cache is not None:
         return _article_skill_cache or None
@@ -410,8 +409,9 @@ def article_skill() -> Path:
     cands = ([Path(env)] if env else []) + [
         Path.home() / ".zcode" / "skills" / "article-format" / "scripts",
         Path.home() / ".agents" / "skills" / "article-format" / "scripts",
-        SCRIPT_DIR / "skills" / "article-format" / "scripts",
-        Path.home() / ".claude" / "skills" / "article-format" / "scripts"]
+        Path.home() / ".claude" / "skills" / "article-format" / "scripts",
+        Path.home() / ".codex" / "skills" / "article-format" / "scripts",
+        SCRIPT_DIR / "skills" / "article-format" / "scripts"]
     for c in cands:
         if (c / "md2docx.py").is_file():
             _article_skill_cache = c
@@ -893,10 +893,7 @@ def _schema_ok(payload) -> bool:
 
 
 def _write_json(path: Path, payload) -> None:
-    """原子写 JSON：先写同目录 .tmp 再 os.replace，避免中途被杀留下半截文件"""
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, path)
+    state.write_json(path, payload)
 
 
 def transcript_md(payload: dict, stem: str) -> str:
@@ -1317,7 +1314,8 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
                  or (opts.get("vtt") and not vtt_path.exists())
                  or (opts.get("rttm") and not rttm_path.exists()))
     refresh = opts.get("_refresh", True)
-    if md_path.exists() and not force and not refresh and not needs_srt:
+    supplement = md_path.exists() and not refresh and not force
+    if supplement and not needs_srt and not opts.get("include_transcript"):
         # md 已在：docx 齐备或排版技能缺失才算完成；只差 docx（首跑时技能未装）则只补排版，
         # 不重跑分离与转写——旧行为要到 --force 全量重跑，连 Demucs 一起白烧
         if docx_path.exists() or article_skill() is None:
@@ -1325,7 +1323,9 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
         print(f"[补排版] {stem}：md 已在，仅补 article-format docx")
         render_docx(md_path, docx_path, stem_dir, bool(opts.get("verbose")))
         return "redocx"
-    supplement = needs_srt and md_path.exists() and not refresh and not force
+    snapshot_only = supplement and not needs_srt
+    if snapshot_only:
+        opts = dict(opts, srt=False, vtt=False, rttm=False)
     vocals = stem_dir / "人声.wav"
     # demucs 在静音段输出低电平伪影（非真静音），VAD 能量门限会失效切不出段——
     # 先过噪声门：低于 -40dB 归零、人声直通，恢复段间真静音（实测 VAD 1 段 → 2 段）
@@ -1349,8 +1349,9 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
     if snr is not None and snr < 15:
         print(f"[提示] {stem}：估计信噪比约 {snr:.0f} dB（偏低），可试 --denoise；"
               f"但白噪声场景实测无收益，仅真实含 BGM/强噪素材值得试", file=sys.stderr)
-    for suffix in (".srt", ".vtt"):
-        vocals_asr.with_suffix(suffix).unlink(missing_ok=True)
+    if not snapshot_only:
+        for suffix in (".srt", ".vtt"):
+            vocals_asr.with_suffix(suffix).unlink(missing_ok=True)
     payload = None
     if opts.get("split_channels"):
         payload = split_channels_payload(stem_dir, force, opts)
@@ -1360,10 +1361,20 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
     if payload is None:
         payload = call_asr(vocals_asr, opts, force)
     payload = state.correct(payload, opts.get("corrections"))
+    if opts.get("include_transcript"):
+        # 交付本次改名、纠错和声道合并后的内容，不让调用方猜识别缓存文件名。
+        opts["runtime"]["transcript"] = {
+            key: payload[key] for key in ("lines", "segments", "speakers", "overlaps", "text")
+            if key in payload}
     if (opts.get("corrections") or opts.get("split_channels")) and payload.get("sentences"):
         write_cached_subtitles(payload["sentences"], opts, stem_dir, vocals_asr.stem)
     if opts.get("runtime", {}).get("asr") == "inference" and payload.get("_runtime"):
         opts["runtime"].update(payload["_runtime"])
+    if snapshot_only:
+        if not docx_path.exists() and article_skill():
+            render_docx(md_path, docx_path, stem_dir, bool(opts.get("verbose")))
+            return "redocx"
+        return "skip"
     # 说话人结果自检：默认 campp 在语音段不足 2 段时会跳过聚类，把所有人归到说话人 0；
     # 这时给出可执行的下一步，而不是让用户拿着错误的单一说话人继续用
     spk_ids = {l.get("spk") for l in (payload.get("lines") or [])}
@@ -1592,7 +1603,7 @@ def separate_one(media: Path, out_dir: Path, force: bool, do_asr: bool = True,
                 state.publish_flat(src, dest / src.name)
                 previous.setdefault("published", {})[ext] = state.file_hash(src)
                 _write_json(stamp, previous)
-    if all_done and not force:
+    if all_done and not force and not opts.get("include_transcript"):
         if do_asr:
             handle_minutes_sidecars(stem_dir, media.parent, out_stem, md)
             if opts.get("clean"):
@@ -1927,6 +1938,8 @@ def main():
                          "裸写或 auto=根目录 replace_dict.txt")
     ap.add_argument("--replace-save", nargs="?", const="auto", default=None,
                     help="把本次纠错条目合并写回词典（裸写或 auto=根目录 replace_dict.txt，键同新值覆盖）")
+    ap.add_argument("--include-transcript", action="store_true",
+                    help="在 --json 单文件响应中附带本次出稿的逐段文本，默认关闭")
     ap.add_argument("--json", action="store_true", dest="json_out",
                     help="把运行结果打成单个 JSON 对象输出到 stdout（供 agent / 脚本消费）；"
                          "进度与日志仍走 stderr，人类可读输出默认不变。"
@@ -1943,6 +1956,10 @@ def main():
                    "--meeting 需要说话人分离产出说话人标签，不能与 --no-diarize 同用")
         return EXIT_CONFLICT
 
+    if args.include_transcript and (not args.json_out or args.watch or args.no_asr
+                                    or args.prune_cache or not args.input or not Path(args.input).is_file()):
+        emit_error(args.json_out, EXIT_USAGE, "--include-transcript 需要 --json 和单文件转写")
+        return EXIT_USAGE
     if args.watch:
         # 监视模式下本进程只做投递：把本次除 input/--watch 外的全部参数原样透传给
         # 子进程，语义与用户手工跑一次完全一致，不复制任何管线逻辑。
@@ -2160,6 +2177,7 @@ def main():
     run_t0 = time.time()
     ok = skip = fail = novoice = redocx = resrt = invalid = 0
     items = []
+    transcript = None
     for idx, v in enumerate(medias, 1):
         item_t0 = time.time()
         print(f"\n[{idx}/{total}] {v.name}")
@@ -2176,7 +2194,8 @@ def main():
             work_root, _ = state.workspace(v, out_dir, mode)
             runtime["separation"] = mode
             r = separate_one(v, work_root, args.force, do_asr=not args.no_asr,
-                             meeting=args.meeting, opts=dict(opts, runtime=runtime),
+                             meeting=args.meeting, opts=dict(opts, runtime=runtime,
+                                                             include_transcript=args.include_transcript),
                              no_separate=direct)
             status = r
             if r == "skip":
@@ -2234,6 +2253,8 @@ def main():
                 item["artifacts"] = [str(v.parent / Path(a).name) if Path(a).suffix != ".md"
                                      and (v.parent / Path(a).name).is_file() else a
                                      for a in item["artifacts"]]
+        # 只交给显式请求的调用方，不把全文写进共享 manifest。
+        transcript = runtime.pop("transcript", None)
         item["runtime"] = runtime
         item["work_dir"] = str(work_root / v.stem)
         if args.meeting and status in ("done", "resrt", "redocx", "skip"):
@@ -2305,6 +2326,8 @@ def main():
             "items": items,
         }
         payload["exit_code"] = rc
+        if args.include_transcript and rc == EXIT_OK:
+            payload["transcript"] = transcript
         payload["success"] = rc == EXIT_OK
         if rc != EXIT_OK:
             payload["suggestion"] = ERROR_HINTS.get(EXIT_FAILED, "")
