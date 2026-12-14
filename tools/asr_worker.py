@@ -64,17 +64,25 @@ class AsrWorker:
         if self._on_degraded is not None:
             self._on_degraded(what, exc)
 
-    def _start(self):
+    def preload(self):
+        """立即返回。预加载不占用协议行，首次 run 仍按原超时处理。"""
+        return self._start(preload=True) is not None and not self.broken
+
+    def _start(self, preload=False):
         if self.proc is not None or self.broken:
             return self.proc
         try:
             # stderr 直接继承父进程：worker 的进度/告警/引擎加载日志要进终端与 run.log，
             # 只有协议应答走 stdout 管道（stdout 是协议通道，混入日志会解析失败）
+            env = self._env_factory()
+            if preload:
+                import os
+                env = dict(os.environ if env is None else env, AV2M_PRELOAD="1")
             self.proc = subprocess.Popen(
                 [sys.executable, str(self.script), "--worker"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 text=True, encoding="utf-8", errors="replace",
-                env=self._env_factory(), bufsize=1)
+                env=env, bufsize=1)
         except OSError as e:
             print(f"[提示] 常驻转写进程启动失败，回退逐文件模式：{e}", file=sys.stderr)
             self.broken = True

@@ -20,17 +20,20 @@
 python av_to_transcript_and_minutes.py <视频/音频文件或文件夹> [-o 输出目录] [--meeting] [--srt] …
 ```
 
-v2.10.0 ｜ Windows / Linux / macOS ｜ Python 3.10+ ｜ FFmpeg 需在 PATH
+v2.14.0 ｜ Windows / Linux / macOS ｜ Python 3.10+ ｜ FFmpeg 需在 PATH
 
 ## Windows 本地使用
 
-双击根目录的 **会议转写.cmd** 选择音视频，或把文件、文件夹拖到脚本上。使用项目的 Python、Qwen 和 GPU，输出保存在素材旁的 `separated_out`。多选文件依次处理，目录输入共用一次管线运行。目录内同名素材、替换过内容的录音或切换人声处理模式时，程序会按来源另建 `source-<摘要>` 子目录。首次处理旧版目录也会另存，请通过清单查找新文件。
+双击根目录的 **会议转写.cmd** 选择音视频，或把文件、文件夹拖到脚本上。多选文件依次处理，目录输入共用一次管线运行。桌面入口默认用 `--docx-only`，只向素材旁的 `separated_out` 交付原文 Word。每份素材使用独立临时目录，交付后自动清理音轨、识别 JSON、排版底稿等文件，不写日志或清单。旧文件保留，同名另存。需要安装 article-format，排版失败时报告失败。
+
+用户指定总结稿或纪要时，按原文提炼并审核后交付对应的 Word。单文件命令可加 `--companion-docx "总结稿.docx"` 一并发布已完成的附稿，程序不会自动猜选目录内其他文件。仅交付模式不保留可复用的识别缓存，再跑将重新推理。开发、字幕、缓存续跑和 MCP 仍可使用不带 `--docx-only` 的工作模式。
 
 - 会议入口强制检查 CUDA。命令行可传 `--require-gpu` 或设置 `AV2M_REQUIRE_GPU=1`。未启用保护时保留原有设备选择行为。
 - 入口对音频启用 `--auto-separate`，20 ms 帧的 90% 与 10% 分位电平相差至少 35 dB 时跳过 Demucs。这个启发式判断不能区分背景音乐和人声。含音乐的素材建议直接用命令行默认分离，纯人声可显式用 `--no-separate`。视频在自动模式下仍做人声分离。
 - 启用 `--require-gpu` 时，默认 `htdemucs` 在 Demucs 4.1.0 下使用 FP32 分块合并。保留原训练窗、单次随机平移和 25% 重叠。达到 32 窗时使用 CUDA Graph，前两窗逐值对照原模型。版本不兼容、图校验失败或显存不足时，退出加速进程，用原版 Demucs 在同一 GPU 重试一次。设置 `AV2M_DEMUCS_CUDA=0` 可直接走原版。两条路径共用缓存，比较时请用不同输出目录并加 `--force`。原模型每次随机平移，逐样本对照需在测试中固定相同随机种子。
 - 实际执行分离时，清单的 `runtime.demucs_s` 记录整个分离子进程耗时（含加载、写盘和可能的重试），`demucs_backend` 为 `cuda_graph`、`cuda` 或 `cli`。加速路径另记 `demucs_windows`、`demucs_inference_s`（含归一化和拼接）、`demucs_write_s` 和 `demucs_peak_mib`（分离进程 PyTorch 分配峰值）。本机缓存模型后，可运行 `python tests/test_demucs_cuda.py` 对照原版浮点输出与 PCM16 文件。
-- `manifest.json` 记录最近一次运行。每项的 `work_dir` 指向实际工作目录，`runtime` 记录分离方式、缓存或推理状态。本地识别时的峰值是该 ASR 进程的 PyTorch 分配量，不包含独立 Demucs 进程。`minutes` 标明提炼原文与目标稿名，交由 AI 按 meeting-notes-expert 生成纪要。再次运行时只校验精确同名的关联纪要。
+- CUDA 会议模式下，本地 Qwen + pyannote 在 Demucs 工作期间启动常驻进程。总显存至少 14 GiB、可用至少 10 GiB 时首份预加载两套权重。预加载失败或显存不足时按原顺序加载。全轨防削波与响度处理完成后，pyannote 分离与 Qwen 输入重采样并行。跨块声纹和发言合并确定后，Qwen 最多提前准备一批特征，保持分批顺序与 OOM 拆批逻辑。设置 `AV2M_PIPELINE=0` 可关闭这些重叠调度。
+- 工作模式的 `manifest.json` 或 `--json` 响应记录 `runtime`。预加载耗时 `preload_s` 和重采样耗时 `qwen_audio_s` 与其他阶段重叠。分离期间的进程峰值 `diarization_peak_mib` 包含当时已驻留的 Qwen 权重。识别进程的 PyTorch 峰值不包含独立 Demucs 进程。工作模式下 `minutes` 标明提炼原文与目标稿名，交由 AI 按 meeting-notes-expert 生成纪要。
 - `--flat` 另存 Word 和请求的字幕或说话人日志，保留工作目录及 Markdown。`--clean` 可清理可重建中间件。已有成稿手工修改后，建议改用新的输出目录。`--force` 会覆盖工作目录中的成稿。
 - 普通 `--replace` 和词典中的显式替换可从原始识别缓存重出稿，原始 JSON 仍保留识别文本。配合 `--asr-extra` 或 `--replace-save` 时沿用引擎内纠错。`--max-line` 最小值为 8。跨字幕边界的长词可能需要人工复核。
 
@@ -38,7 +41,7 @@ v2.10.0 ｜ Windows / Linux / macOS ｜ Python 3.10+ ｜ FFmpeg 需在 PATH
 
 ~~~powershell
 uv sync --locked --python 3.12 --extra mcp --extra aed --extra fuzzy
-.\.venv\Scripts\python.exe av_to_transcript_and_minutes.py "录音.wav" --meeting --require-gpu --auto-separate
+.\.venv\Scripts\python.exe av_to_transcript_and_minutes.py "录音.wav" --meeting --require-gpu --auto-separate --docx-only
 ~~~
 
 ## 核心能力
@@ -209,6 +212,7 @@ python av_to_transcript_and_minutes.py 会议录音.m4a --meeting
 | `--no-separate` / `--no-asr` | 跳过人声分离 / 只拆轨与分离 |
 | `--watch DIR` | 目录监视 |
 | `--clean` / `--flat` | 清中间件 / 平铺成稿 |
+| `--docx-only` / `--companion-docx` | 仅交付原文 Word，可附带一份指定的总结稿或纪要 Word |
 | `--log` / `--verbose` | 落运行日志 / 实时透传子进程输出 |
 | `--json` | 结果打成单个 JSON 到 stdout（进度走 stderr），供 agent 与脚本消费；退出码固定五档 |
 | `--force` | 重跑已处理素材 |

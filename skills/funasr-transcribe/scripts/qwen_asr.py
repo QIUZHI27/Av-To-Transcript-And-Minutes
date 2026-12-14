@@ -234,6 +234,31 @@ def resolve_model_path():
 # 主引擎按 device 常驻，第 2 个素材起不再重载几 GB 权重。单文件调用时缓存生命周期
 # 就是进程本身，行为与改动前等价；返回值里的加载耗时按 0 报，便于区分「命中缓存」。
 _MODEL_CACHE = {}
+_PRELOAD = {}
+
+
+def preload_meeting():
+    """在 Demucs 子进程工作时装载本地权重。显存不足时维持先分离后加载的顺序。"""
+    import torch
+    device = "cuda:0"
+    start = time.perf_counter()
+    free, total = torch.cuda.mem_get_info(device)
+    if total < 14 * 2**30 or free < 10 * 2**30:
+        print("[流水线] 显存余量不足，按原顺序加载", file=sys.stderr)
+        return
+    from pyannote.audio import Pipeline
+    import librosa
+    # 触发 librosa 的惰性导入，不提前读取尚未完成的音轨。
+    _ = librosa.load
+    pipe = Pipeline.from_pretrained(str(PYANNOTE_DIR))
+    pipe.to(torch.device(device))
+    _, processor, load_s = load_model(device)
+    _PRELOAD["reader"] = qwen_reader(processor)
+    torch.cuda.synchronize(device)
+    _PRELOAD.update(pipe=pipe, preload_s=round(time.perf_counter() - start, 3),
+                    qwen_load_s=round(load_s, 3))
+    print(f"[流水线] pyannote 与 Qwen 已在 {device} 就绪，耗时 {_PRELOAD['preload_s']}s",
+          file=sys.stderr, flush=True)
 
 
 def _cache_get(key):
@@ -398,8 +423,37 @@ class GreedyConfidence:
         return mean.exp().tolist()
 
 
+def qwen_reader(processor):
+    """推理线程解码时，下一批模板使用独立的分词状态。"""
+    import copy
+    try:
+        reader = copy.copy(processor)
+        reader.tokenizer = copy.deepcopy(processor.tokenizer)
+        return reader
+    except Exception as exc:
+        print(f"[降级] 无法隔离分词器（{type(exc).__name__}），使用同步处理", file=sys.stderr)
+        return None
+
+
+def qwen_inputs(processor, audio_paths, language, hotwords):
+    """用原来的解码和特征提取器，在主机上准备一批输入，避免提前占用显存。"""
+    import soundfile as sf
+    audio_inputs = []
+    for p in audio_paths:
+        data, sr = sf.read(str(p), dtype="float32", always_2d=False)
+        if data.ndim > 1:
+            data = data.mean(axis=1)
+        if sr != 16000:
+            import librosa
+            data = librosa.resample(data, orig_sr=sr, target_sr=16000)
+        audio_inputs.append(data)
+    return processor.apply_transcription_request(
+        audio=audio_inputs, language=language, prompt=hotwords, return_tensors="pt")
+
+
 def transcribe_batch(model, processor, audio_paths, language=None, hotwords=None, max_new_tokens=2048,
-                     t2s=None, matcher=None, punc=None, engine="qwen", aed_ctx=None, itn=None):
+                     t2s=None, matcher=None, punc=None, engine="qwen", aed_ctx=None, itn=None,
+                     prepared=None):
     """批量转写,返回 [{"language","transcription"}, ...]
     Qwen 引擎: 支持 language/hotwords 偏置、自带标点与语言识别
     AED 引擎: 忽略 language/hotwords（模型无此接口）；输出无标点,经 ct-punc 补；时间戳由 AED 原生提供；
@@ -435,21 +489,7 @@ def transcribe_batch(model, processor, audio_paths, language=None, hotwords=None
                            "timestamp": r.get("timestamp"), "confidence": r.get("confidence")})
         return parsed
     import torch
-    import soundfile as sf
-    # 传 numpy 波形而非文件路径：路径形式会让 processor 内部用 torchcodec 解码，
-    # 而 torchcodec 与静态 FFmpeg 不兼容（装 pyannote.audio 时会一并引入），
-    # 报 libtorchcodec_core*.dll 加载失败。numpy 形式直接进特征提取，绕开这条依赖。
-    audio_inputs = []
-    for p in audio_paths:
-        data, sr = sf.read(str(p), dtype="float32", always_2d=False)
-        if data.ndim > 1:
-            data = data.mean(axis=1)          # 多声道混成单声道，与 processor 内部行为一致
-        if sr != 16000:
-            import librosa
-            data = librosa.resample(data, orig_sr=sr, target_sr=16000)
-        audio_inputs.append(data)
-    inputs = processor.apply_transcription_request(
-        audio=audio_inputs, language=language, prompt=hotwords, return_tensors="pt")
+    inputs = prepared if prepared is not None else qwen_inputs(processor, audio_paths, language, hotwords)
     inputs = {k: (v.to(model.device) if torch.is_tensor(v) else v) for k, v in inputs.items()}
     # 音频特征 extractor 输出 float32,与 bf16 模型权重对齐(实测 conv 层要求同型)
     if "input_features" in inputs and torch.is_tensor(inputs["input_features"]):
@@ -1523,9 +1563,19 @@ def qwen_batch_plan(durations_ms, batch_size, padded_ms=None):
     return batches
 
 
-def run_qwen_batches(paths, batches, infer, log, resume=None):
+def run_qwen_batches(paths, batches, infer, log, resume=None, prepare=None):
     """只向下游发布按原序排列的完整结果。断点、拆批与正常路径使用同一映射。"""
+    if prepare is not None and len(batches) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return _process_batches(paths, batches, infer, log, resume,
+                                    lambda chunk: pool.submit(prepare, chunk))
+    return _process_batches(paths, batches, infer, log, resume, None)
+
+
+def _process_batches(paths, batches, infer, log, resume, submit):
     out = [None] * len(paths)
+    pending = None
     for bi, indices in enumerate(batches):
         results = resume.load_done(bi) if resume is not None and resume.ok else None
         if (isinstance(results, list) and len(results) == len(indices)
@@ -1533,8 +1583,29 @@ def run_qwen_batches(paths, batches, infer, log, resume=None):
             log(f"[2c] 断点续跑: 批 {bi + 1}/{len(batches)} 复用已完成结果（{len(results)} 段）")
         else:
             chunk = [paths[i] for i in indices]
+            prepared = None
+            if submit is not None:
+                try:
+                    if pending is not None and pending[0] == bi:
+                        prepared = pending[1].result()
+                    else:
+                        prepared = submit(chunk).result()
+                    pending = None
+                    if bi + 1 < len(batches):
+                        pending = (bi + 1, submit([paths[i] for i in batches[bi + 1]]))
+                except Exception as exc:
+                    log(f"[降级] 特征预取失败（{type(exc).__name__}），改为同步准备")
+                    submit = None
+                    pending = None
+
+            def process(part):
+                # OOM 拆批后的片段必须重新准备，不能借用整批的 padding 或索引。
+                if part is chunk and prepared is not None:
+                    return infer(part, prepared)
+                return infer(part)
+
             results = qwen_transcribe_oom_safe(
-                chunk, infer, log, batch_no=bi + 1, total_batches=len(batches),
+                chunk, process, log, batch_no=bi + 1, total_batches=len(batches),
                 max_depth=max(3, (len(chunk) - 1).bit_length()))
             if len(results) != len(indices):
                 raise RuntimeError("Qwen 返回条数与输入不符，已停止以免错配说话人")
@@ -2083,8 +2154,10 @@ def run_pyannote(src, device, num_speakers=None, min_speakers=None, max_speakers
         overlap_s = chunk_s / 2.0
     chunked = chunk_s > 0 and total_s > chunk_s
 
-    pipe = Pipeline.from_pretrained(str(PYANNOTE_DIR))
-    pipe.to(torch.device(device))
+    pipe = _PRELOAD.pop("pipe", None) if str(device) == "cuda:0" else None
+    if pipe is None:
+        pipe = Pipeline.from_pretrained(str(PYANNOTE_DIR))
+        pipe.to(torch.device(device))
     if shared_stats is not None:
         _share_wespeaker_frames(pipe, shared_stats)
     accelerated = False
@@ -2448,6 +2521,12 @@ def run_worker():
     单任务失败不回传致命错误、不中断循环：批处理里一份坏素材不该让其余全部作废。"""
     import contextlib
     import io
+    if os.environ.pop("AV2M_PRELOAD", "") == "1":
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                preload_meeting()
+        except Exception as exc:
+            print(f"[降级] 预加载失败（{type(exc).__name__}），转写时按需加载", file=sys.stderr)
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -2775,6 +2854,7 @@ def run_single(argv=None):
         src, preloaded_audio = to_wav16k(src, work_dir)
     defer_qwen = (not use_aed and not use_cloud and args.diarize
                   and args.diarize_engine == "pyannote" and str(args.device).startswith("cuda"))
+    pipeline = defer_qwen and os.getenv("AV2M_PIPELINE", "1") != "0"
     if use_aed:
         model, processor, load_s = load_aed_model(args.device)
     elif defer_qwen:
@@ -2806,7 +2886,8 @@ def run_single(argv=None):
     if args.engine == "cloud" and args.cloud_model == "filetrans":
         run_cloud_filetrans(args, out_json, out_srt, matcher, t2s, itn_fn, names, log, t0, audio_path)
         return
-    log((f"[1] QWEN 将在说话人分离后加载到 {args.device}" if defer_qwen else
+    log((f"[1] QWEN 已预加载到 {args.device}" if defer_qwen and ("qwen", str(args.device)) in _MODEL_CACHE else
+         f"[1] QWEN 将在说话人分离后加载到 {args.device}" if defer_qwen else
          f"[1] {('CLOUD:' + args.cloud_model) if use_cloud else args.engine.upper()} 引擎已加载到 {args.device} ({load_s:.0f}s)")
         + ("" if t2s else "（繁->简已关闭）")
         + ("；ITN 已启用" if itn_fn is not None else "")
@@ -2925,9 +3006,16 @@ def run_single(argv=None):
             if units is not None:
                 runtime.update(qwen_batches=len(batches), qwen_max_batch=max(map(len, batches), default=0))
                 log(f"[ASR] Qwen 共 {len(batches)} 批，单批最多 {runtime['qwen_max_batch']} 段")
-            out = run_qwen_batches(paths, batches, lambda c: transcribe_batch(
+            prepare = None
+            if pipeline and units is not None and len(batches) > 1:
+                reader = _PRELOAD.pop("reader") if "reader" in _PRELOAD else qwen_reader(processor)
+                if reader is not None:
+                    prepare = lambda c: qwen_inputs(reader, c, args.language, hotwords)
+                    runtime["qwen_prefetch"] = True
+            out = run_qwen_batches(paths, batches, lambda c, ready=None: transcribe_batch(
                 model, processor, c, args.language, hotwords, args.max_new_tokens,
-                t2s=t2s, matcher=matcher, engine=args.engine, itn=itn_fn), log, resume)
+                t2s=t2s, matcher=matcher, engine=args.engine, itn=itn_fn, prepared=ready),
+                log, resume, prepare)
         if resume is not None and resume.ok:
             resume.clear()
         return out
@@ -3015,22 +3103,41 @@ def run_single(argv=None):
         return
 
     # ---- 说话人分离模式:分环实现(与技能 diarize.py 同一逻辑,识别引擎换成 Qwen3-ASR) ----
-    audio = preloaded_audio if preloaded_audio is not None else librosa.load(src, sr=16000, mono=True)[0]
-
+    if not pipeline:
+        audio = preloaded_audio if preloaded_audio is not None else librosa.load(src, sr=16000, mono=True)[0]
     overlaps = []
     if args.diarize_engine == "pyannote":
         # pyannote 路径：分割模型原生给出「片段+说话人」，跳过 VAD/声纹聚类链
         dia_start = time.perf_counter()
-        turns, overlaps = run_pyannote(
-            src, args.device,
-            num_speakers=args.num_speakers,
-            min_speakers=args.min_speakers,
-            max_speakers=args.max_speakers,
-            chunk_s=args.pyannote_chunk_s,
-            overlap_s=args.pyannote_overlap_s,
-            shared_stats=runtime if defer_qwen and not args.no_shared_frames else None,
-            cuda_batch=not args.no_pyannote_batch)
-        runtime["diarization_s"] = round(time.perf_counter() - dia_start, 3)
+        def diarize():
+            result = run_pyannote(
+                src, args.device,
+                num_speakers=args.num_speakers,
+                min_speakers=args.min_speakers,
+                max_speakers=args.max_speakers,
+                chunk_s=args.pyannote_chunk_s,
+                overlap_s=args.pyannote_overlap_s,
+                shared_stats=runtime if defer_qwen and not args.no_shared_frames else None,
+                cuda_batch=not args.no_pyannote_batch)
+            runtime["diarization_s"] = round(time.perf_counter() - dia_start, 3)
+            return result
+
+        if pipeline:
+            from concurrent.futures import ThreadPoolExecutor
+            if "pipe" in _PRELOAD:
+                runtime.update({k: _PRELOAD.pop(k) for k in ("preload_s", "qwen_load_s")})
+            # 两个消费者分别读取已封口的同一文件，保留原有的独立采样率和下混语义。
+            def read_audio():
+                started = time.perf_counter()
+                data = librosa.load(src, sr=16000, mono=True)[0]
+                return data, round(time.perf_counter() - started, 3)
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(read_audio)
+                turns, overlaps = diarize()
+                audio, runtime["qwen_audio_s"] = future.result()
+        else:
+            turns, overlaps = diarize()
         if defer_qwen:
             runtime["diarization_peak_mib"] = round(torch.cuda.max_memory_allocated(args.device) / 2**20, 1)
         if not turns:

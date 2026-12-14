@@ -21,10 +21,10 @@ def main(paths):
         print(f"处理 {source}\n输出 {folder}", flush=True)
         result = subprocess.run([sys.executable, str(PIPE), str(source), "--meeting",
                                  "--require-gpu", "--asr-engine", "qwen",
-                                 "--auto-separate", "--log", "-o", str(folder)])
+                                 "--auto-separate", "--docx-only", "-o", str(folder)])
         failed += int(result.returncode != 0)
     if paths:
-        print(f"处理结束，失败输入 {failed} 个。会议原文与纪要提炼任务见输出目录 manifest.json。")
+        print(f"处理结束，失败输入 {failed} 个。交付目录仅新增 Word 成稿。")
     return int(bool(failed))
 
 

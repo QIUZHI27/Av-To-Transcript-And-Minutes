@@ -2,6 +2,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
+import threading
 import unittest
 
 import numpy as np
@@ -14,6 +15,43 @@ except ImportError:
 
 
 class BatchTests(unittest.TestCase):
+    def test_prefetch_during_generation(self):
+        next_ready = threading.Event()
+
+        def prepare(paths):
+            if paths == ["a"]:
+                next_ready.set()
+            return tuple(paths)
+
+        def generate(paths, ready):
+            if paths == ["b"]:
+                self.assertTrue(next_ready.wait(5))
+            self.assertEqual(tuple(paths), ready)
+            return [{"transcription": paths[0]}]
+
+        result = q.run_qwen_batches(["a", "b"], [[1], [0]], generate, print, prepare=prepare)
+        self.assertEqual([r["transcription"] for r in result], ["a", "b"])
+
+    def test_prefetch_failure_and_oom(self):
+        messages = []
+
+        def prepare(paths):
+            if paths == ["c"]:
+                raise ValueError("preparation failed")
+            return tuple(paths)
+
+        def generate(paths, ready=None):
+            if len(paths) > 1:
+                self.assertEqual(ready, ("b", "a"))
+                raise RuntimeError("CUDA out of memory")
+            self.assertIsNone(ready)
+            return [{"transcription": paths[0]}]
+
+        result = q.run_qwen_batches(list("abc"), [[1, 0], [2]], generate, messages.append,
+                                    prepare=prepare)
+        self.assertEqual([r["transcription"] for r in result], list("abc"))
+        self.assertTrue(any("ValueError" in m for m in messages))
+
     def test_limits(self):
         gib = 2**30
         for free, total, limit in [(9, 16, 64), (7, 16, 32), (9, 12, 32), (3, 8, 16), (2, 8, 8)]:

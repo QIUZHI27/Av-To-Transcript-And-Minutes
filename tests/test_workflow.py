@@ -6,10 +6,12 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import av_to_transcript_and_minutes as pipe
 import run_state as state
+import docx_delivery
 
 
 class Workflow(unittest.TestCase):
@@ -34,6 +36,72 @@ class Workflow(unittest.TestCase):
         self.src.write_bytes(b"axc")
         d = state.workspace(self.src, self.out, "direct")
         self.assertEqual(len({item[0] for item in (a, b, c, d)}), 4)
+
+    def test_clean_delivery(self):
+        def render(root):
+            (root / "人声.wav").write_bytes(b"scratch")
+            (root / "manifest.json").write_text("{}")
+            path = root / "原文.docx"
+            with ZipFile(path, "w") as package:
+                package.writestr("word/document.xml", "<document><t>demo</t></document>")
+                package.writestr("word/styles.xml", '<w:sz w:val="24"/><w:color w:val="000000"/>')
+            return path
+
+        extra = render(self.root).rename(self.root / "总结.docx")
+        self.out.mkdir()
+        old = self.out / "原文.docx"
+        old.write_bytes(b"existing")
+        paths = docx_delivery.deliver(self.out, render, extra)
+        self.assertEqual([p.name for p in paths], ["原文（2）.docx", "总结.docx"])
+        self.assertEqual(set(self.out.iterdir()), {old, *paths})
+        self.assertEqual(old.read_bytes(), b"existing")
+        self.assertEqual(extra.read_bytes(), paths[1].read_bytes())
+        with ZipFile(paths[0]) as result:
+            self.assertEqual(result.read("word/styles.xml"), b'<w:color w:val="000000"/><w:sz w:val="24"/>')
+        self.assertEqual((self.root / "人声.wav").read_bytes(), b"scratch")
+
+    def test_no_delivery_on_bad_docx(self):
+        def empty(root):
+            path = root / "原文.docx"
+            with ZipFile(path, "w") as package:
+                package.writestr("word/document.xml", "<document><t> </t></document>")
+            return path
+        with self.assertRaisesRegex(RuntimeError, "为空"):
+            docx_delivery.deliver(self.out, empty)
+        with self.assertRaisesRegex(RuntimeError, "本次任务"):
+            docx_delivery.deliver(self.out, lambda _: self.src)
+        self.assertFalse(list(self.out.iterdir()))
+        self.assertEqual(self.src.read_bytes(), b"abc")
+
+    def test_pipeline_policy(self):
+        opts = dict(engine=None, require_gpu=True, diarize_engine="pyannote")
+        with patch.dict(os.environ, AV2M_PIPELINE="1"), patch.object(pipe, "asr_worker") as worker:
+            self.assertTrue(pipe.start_pipeline(opts))
+            worker.return_value.preload.assert_called_once()
+            for changes in ({"engine": "cloud"}, {"require_gpu": False},
+                            {"diarize_engine": "campp"}, {"no_diarize": True}):
+                self.assertFalse(pipe.start_pipeline(opts | changes))
+            os.environ["AV2M_PIPELINE"] = "0"
+            self.assertFalse(pipe.start_pipeline(opts))
+            worker.assert_called_once()
+
+    def test_preload_protocol(self):
+        script = self.root / "worker.py"
+        script.write_text(
+            "import os, sys, json\n"
+            "for line in sys.stdin:\n"
+            "    job = json.loads(line)\n"
+            "    if job.get('op') == 'shutdown': break\n"
+            "    print(json.dumps({'ok': True, 'stdout': os.getenv('AV2M_PRELOAD')}), flush=True)\n",
+            encoding="utf-8")
+        worker = pipe.AsrWorker(script, timeout_s=5)
+        self.addCleanup(worker.close)
+        self.assertTrue(worker.preload())
+        pid = worker.proc.pid
+        self.assertTrue(worker.preload())
+        self.assertEqual(worker.proc.pid, pid)
+        self.assertEqual(worker.run(self.src, []), (True, None, "1"))
+        self.assertEqual(worker.jobs, 1)
 
     def test_demucs_gpu_stats(self):
         stats = {"demucs_backend": "cuda_graph", "demucs_peak_mib": 800.5}
