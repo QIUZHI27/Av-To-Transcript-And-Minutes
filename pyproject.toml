@@ -1,6 +1,6 @@
 [project]
 name = "av-to-transcript-and-minutes"
-version = "2.16.0"
+version = "2.17.0"
 description = "音视频 → 转写文稿 / 会议纪要：拆轨、人声分离、说话人分离、转写、字幕、ITN、docx 一条命令"
 readme = "README.md"
 requires-python = ">=3.10"

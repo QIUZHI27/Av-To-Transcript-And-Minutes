@@ -46,11 +46,16 @@ def _page(doc):
     normal = doc.styles["Normal"].paragraph_format
     normal.space_after, normal.line_spacing = Pt(7), 1.4
     normal.widow_control = True
+    section.footer_distance = Cm(.94)
     p = section.footer.paragraphs[0]
-    p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    p.paragraph_format.space_after = Pt(0)
+    p.paragraph_format.line_spacing = Pt(16)
+    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p.add_run("-")
     page = OxmlElement("w:fldSimple")
     page.set(qn("w:instr"), "PAGE")
     p._p.append(page)
+    p.add_run("-")
 
 
 def _cells(line):
@@ -77,13 +82,13 @@ def _table(doc, rows):
         for cell, field in zip(row.cells, fields):
             shade = OxmlElement("w:shd")
             shade.set(qn("w:val"), "clear")
-            shade.set(qn("w:fill"), INK if not i else ("EDF4F5" if i % 2 else "F8FAFB"))
+            shade.set(qn("w:fill"), "EAF1FE" if not i else "FFFFFF")
             cell._tc.get_or_add_tcPr().append(shade)
             p = cell.paragraphs[0]
             p.paragraph_format.space_before = p.paragraph_format.space_after = Pt(4)
             p.paragraph_format.keep_with_next = not i
             _inline(p, field, size=10 if len(weights) <= 4 else 9,
-                    color="FFFFFF" if not i else INK, bold=not i)
+                    color="274F94" if not i else INK, bold=not i)
 
 
 def _summary(doc, lines):
@@ -110,13 +115,13 @@ def _summary(doc, lines):
             p = doc.add_heading(level=level)
             p.paragraph_format.keep_with_next = True
             _inline(p, match[2], size=(21, 15, 13, 12)[level],
-                    color=ACCENT if level else INK, bold=True)
+                    color=INK, bold=True)
         elif line.startswith(("- ", "* ")):
             _inline(doc.add_paragraph(style="List Bullet"), line[2:])
         elif line.startswith("> "):
             p = doc.add_paragraph()
             p.paragraph_format.left_indent = Cm(0.5)
-            _inline(p, line[2:], color=ACCENT, bold=True)
+            _inline(p, line[2:], color="2368D8", bold=True)
         else:
             _inline(doc.add_paragraph(), line)
 

@@ -42,6 +42,18 @@ class WordLayout(unittest.TestCase):
         self.assertTrue(doc.paragraphs[1].runs[1].bold)
         self.assertEqual(doc.paragraphs[2].style.name, "Normal")
 
+    def test_centered_pages_for_transcript_and_fallback(self):
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        target = self.root / "附稿.docx"
+        with patch("minutes_quality._skill_dir", return_value=None):
+            word_layout.render_word(self.source, target)
+        for path in (self.original(self.root), target):
+            footer, = Document(path).sections[0].footer.paragraphs
+            self.assertEqual(footer.alignment, WD_ALIGN_PARAGRAPH.CENTER)
+            self.assertEqual(footer._p.xpath("./w:r/w:t/text()"), ["-", "-"])
+            self.assertEqual(footer._p.xpath("./w:fldSimple/@w:instr"), ["PAGE"])
+            self.assertEqual(footer._p[2].tag, qn("w:fldSimple"))
+
     def test_installed_layout_and_literal_bypass(self):
         scripts = self.root / "scripts"
         scripts.mkdir()
