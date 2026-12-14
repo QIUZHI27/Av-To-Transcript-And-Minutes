@@ -20,13 +20,19 @@
 python av_to_transcript_and_minutes.py <视频/音频文件或文件夹> [-o 输出目录] [--meeting] [--srt] …
 ```
 
-v2.14.0 ｜ Windows / Linux / macOS ｜ Python 3.10+ ｜ FFmpeg 需在 PATH
+v2.15.0 ｜ Windows / Linux / macOS ｜ Python 3.10+ ｜ FFmpeg 需在 PATH
 
 ## Windows 本地使用
 
-双击根目录的 **会议转写.cmd** 选择音视频，或把文件、文件夹拖到脚本上。多选文件依次处理，目录输入共用一次管线运行。桌面入口默认用 `--docx-only`，只向素材旁的 `separated_out` 交付原文 Word。每份素材使用独立临时目录，交付后自动清理音轨、识别 JSON、排版底稿等文件，不写日志或清单。旧文件保留，同名另存。需要安装 article-format，排版失败时报告失败。
+双击根目录的 **会议转写.cmd** 选择音视频，或把文件、文件夹拖到脚本上。多选文件依次处理，目录输入共用一次管线运行。桌面入口默认用 `--docx-only`，只向素材旁的 `separated_out` 交付原文 Word。每份素材使用独立临时目录，交付后自动清理音轨、识别 JSON、排版底稿等文件，不写日志或清单。旧文件保留，同名另存。原文由项目内置的 Word 工具生成，保留时间戳、说话人和发言内容。
 
-用户指定总结稿或纪要时，按原文提炼并审核后交付对应的 Word。单文件命令可加 `--companion-docx "总结稿.docx"` 一并发布已完成的附稿，程序不会自动猜选目录内其他文件。仅交付模式不保留可复用的识别缓存，再跑将重新推理。开发、字幕、缓存续跑和 MCP 仍可使用不带 `--docx-only` 的工作模式。
+用户指定总结稿或纪要时，Agent 阅读原文后撰写并审核，根据内容决定标题层级、重点、列表和表格。短结论可以直接成段，对照数据可用表格，不强制套用章节。桌面入口本身只转写，不调用模型代写附稿。
+
+- 已有原文时，Agent 可直接制作 Word，也可在临时目录写好底稿后运行 `python tools/word_layout.py "临时目录/总结-主题-日期.md" -o "交付目录"`。只生成附稿，无需重新识别。核验后清理 Agent 创建的临时底稿，保留用户提供的文件。
+- 已有附稿时，单文件 `--docx-only` 命令可加 `--companion-docx "总结-主题-日期.docx"` 原样发布定稿，或加 `--companion-md "纪要-主题-日期.md"` 将指定底稿转成 Word。两项互斥，程序不会自动挑选附近文件。
+- 内置工具支持 UTF-8 底稿中的 `#` 至 `####` 标题、`**重点**`、`- 列表`、`> 提示` 和首尾带竖线的表格（分隔行每列至少三个短横线）。更复杂的版式由 Agent 直接制作 DOCX。附稿结构标记不会用于解释转写原话。
+
+仅交付模式不保留可复用的识别缓存，再跑将重新推理。开发、字幕、缓存续跑和 MCP 仍可使用不带 `--docx-only` 的工作模式。
 
 - 会议入口强制检查 CUDA。命令行可传 `--require-gpu` 或设置 `AV2M_REQUIRE_GPU=1`。未启用保护时保留原有设备选择行为。
 - 入口对音频启用 `--auto-separate`，20 ms 帧的 90% 与 10% 分位电平相差至少 35 dB 时跳过 Demucs。这个启发式判断不能区分背景音乐和人声。含音乐的素材建议直接用命令行默认分离，纯人声可显式用 `--no-separate`。视频在自动模式下仍做人声分离。
@@ -212,7 +218,7 @@ python av_to_transcript_and_minutes.py 会议录音.m4a --meeting
 | `--no-separate` / `--no-asr` | 跳过人声分离 / 只拆轨与分离 |
 | `--watch DIR` | 目录监视 |
 | `--clean` / `--flat` | 清中间件 / 平铺成稿 |
-| `--docx-only` / `--companion-docx` | 仅交付原文 Word，可附带一份指定的总结稿或纪要 Word |
+| `--docx-only` / `--companion-docx` / `--companion-md` | 仅交付原文 Word，可从 Word 定稿或 Markdown 底稿附带一份指定的总结稿或纪要 Word |
 | `--log` / `--verbose` | 落运行日志 / 实时透传子进程输出 |
 | `--json` | 结果打成单个 JSON 到 stdout（进度走 stderr），供 agent 与脚本消费；退出码固定五档 |
 | `--force` | 重跑已处理素材 |
@@ -522,7 +528,7 @@ python benchmark_quality.py --selftest
 python scripts/check_skill_sync.py --selftest
 ```
 
-CI 分五组 job，展开后 8 个 matrix 实例。`offline`（3.10 / 3.12）只装 numpy，跑语法检查与全 mock 单测——它同时守着一条契约：工具的纯函数必须零依赖可导入；`skill-minutes`（3.10 / 3.12）装 python-docx，跑两个纪要工具的自检；`engine-units` 装 funasr 与 soundfile，跑引擎纯函数单测；`mcp-e2e`（mcp 1.x / 2.x 各一档）真起 stdio 子进程走 JSON-RPC 握手，验协议层契约；`quality-baseline` 只验证入口存在与环境自检，真实门槛在本机跑。需要模型与显卡的 e2e 与质量基线不在 CI 内。
+CI 分五组 job，展开后 8 个 matrix 实例。`offline`（3.10 / 3.12）只装 numpy，跑语法检查与全 mock 单测——它同时守着一条契约：工具的纯函数必须零依赖可导入；`skill-minutes`（3.10 / 3.12）装 python-docx，跑 Word 交付回归及两个纪要工具的自检；`engine-units` 装 funasr 与 soundfile，跑引擎纯函数单测；`mcp-e2e`（mcp 1.x / 2.x 各一档）真起 stdio 子进程走 JSON-RPC 握手，验协议层契约；`quality-baseline` 只验证入口存在与环境自检，真实门槛在本机跑。需要模型与显卡的 e2e 与质量基线不在 CI 内。
 
 ### 质量基准
 
@@ -641,6 +647,6 @@ RTX 5070 Ti 16GB，28 分钟中文会议（此前版本）：
 - 非中文素材的字幕时间戳会偏，`native` 对齐器要等上游支持 Qwen3-ForcedAligner 的权重结构
 - FireRedASR2-AED 是可选引擎，需另下模型与代码
 - WeTextProcessing 依赖 pynini，Windows 下需 MSVC 编译，装不上时 ITN 用自写规则
-- 规范 docx 排版依赖 `article-format` 技能，按 `ARTICLE_SKILL_DIR`、上述用户技能目录、仓库 `skills/` 的顺序查找。未安装时保留 Markdown。
+- Word 由 `tools/word_layout.py` 使用项目依赖 `python-docx` 本地生成，排版失败会报告错误。
 - 质量基准需要人工标注素材，没有基线时优化效果只能靠主观判断
 - `--clean` 会删缓存与中间 wav，之后换参数重转要重新走分离

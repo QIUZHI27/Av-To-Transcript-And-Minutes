@@ -22,7 +22,7 @@
 | 识别（cloud） | 百炼 message / omni / filetrans 三通道 | 需 DASHSCOPE_API_KEY |
 | 说话人分离 | fsmn-vad 切段 + cam++ 聚类 / pyannote | 全本地（torch+funasr） |
 | 后处理 | 繁转简、专名纠错、ITN、字幕 | 全本地 |
-| 排版 | article-format 规范 docx | 全本地 |
+| 排版 | 内置 python-docx，Agent 按内容组织附稿 | 全本地 |
 | 纪要提炼 | meeting-notes-expert 模板 + 校验器 | 会话内 AI |
 | 运行清单 | `manifest.json`：每素材参数/耗时/状态/产物 | 全本地 |
 | 说话人泳道图 | `tools/speaker_timeline.py` | 全本地 |
@@ -188,7 +188,7 @@ torch.stack([torch.log_softmax(sc.float(), -1) for sc in gen.scores])   # 每个
 ## 上游同步口径（2026-11-12 起）
 
 - 同步远端时只取代码与文档，平台专属文件不入库。
-- `article_skill()` 查找顺序：`ARTICLE_SKILL_DIR` → `~/.zcode/skills` → `~/.agents/skills` → 仓库 `skills/` → `~/.claude/skills`。
+- `tools/word_layout.py` 负责原文和附稿的本地 Word 排版，`tools/docx_delivery.py` 只发布本次指定的成稿。
 - `memory/agent-log.md` 为本机档案，每次合并保留本侧内容，吸收上游教训与质量基线条款，不整篇替换。
 
 ## 质量基线（随 v2.5 引入）

@@ -71,6 +71,8 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: 安装本仓工具依赖（仅 python-docx）
         run: pip install python-docx
+      - name: Word 原文与附稿排版交付
+        run: python tests/test_word_layout.py
       - name: 纪要导出与校验工具自检
         run: python tools/minutes_quality.py --selftest
       - name: 纪要质量评测基准自检

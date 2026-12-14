@@ -10,7 +10,7 @@ from zipfile import ZipFile
 
 def validate_docx(path):
     if path.is_symlink() or not path.is_file() or path.suffix.lower() != ".docx":
-        raise RuntimeError(f"未生成 Word 成稿，请检查 article-format 和排版日志：{path.name}")
+        raise RuntimeError(f"未生成 Word 成稿，请检查排版日志：{path.name}")
     with ZipFile(path) as package:
         if package.testzip() is not None:
             raise RuntimeError(f"Word 文件损坏：{path.name}")
@@ -55,16 +55,21 @@ def publish(path: Path, destination: Path):
 
 
 def deliver(folder, render, companion=None):
-    """render 只写独占的临时子目录。附稿仅接收明确指定的定稿副本。"""
+    """render 只写独占的临时子目录。仅转换明确指定的 Markdown 附稿，Word 附稿原样交付。"""
     folder.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".av2m-", dir=folder) as tmp:
         root = Path(tmp)
         extra = None
         if companion is not None:
-            validate_docx(companion)
-            extra = root / "companion" / companion.name
+            as_md = companion.suffix.lower() == ".md"
+            extra = root / "companion" / (companion.with_suffix(".docx").name if as_md else companion.name)
             extra.parent.mkdir()
-            shutil.copyfile(companion, extra)
+            if as_md:
+                from word_layout import render_word
+                render_word(companion, extra)
+            else:
+                validate_docx(companion)
+                shutil.copyfile(companion, extra)
             validate_docx(extra)
         original = render(root)
         if not original.resolve().is_relative_to(root.resolve()):

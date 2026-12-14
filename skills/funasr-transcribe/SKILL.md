@@ -174,7 +174,7 @@ python -c "import funasr, torch; print(funasr.__version__, torch.cuda.is_availab
 
 ## 全自动链路 av_to_transcript_and_minutes.py（视频/音频 → 文稿 → docx）
 
-一条命令跑完：FFmpeg 拆轨（无损 copy）→ Demucs 人声/背景音分离 → agate 噪声门 → qwen_asr 恒走 `--diarize` 转写 → 组稿 → article-format 规范 docx。视频与音频通用，逐环节幂等可续跑。
+一条命令跑完：FFmpeg 拆轨（无损 copy）→ Demucs 人声/背景音分离 → agate 噪声门 → qwen_asr 恒走 `--diarize` 转写 → 组稿 → 内置 Word 排版。视频与音频通用，逐环节幂等可续跑。
 
 ```bash
 python av_to_transcript_and_minutes.py 会议录像.mp4              # 默认出「转写文稿」docx（每 4 句一段）
@@ -205,7 +205,7 @@ python av_to_transcript_and_minutes.py 录像.mp4 --max-cps 9 --min-dur 800   # 
 
 - `--no-asr` 只拆轨与分离；`--force` 重跑；转写结果按配置分文件缓存（阈值 / 热词 / 人名 / 字幕 /
   **识别引擎** / **额外 ASR 参数**任一不同则互不复用），最贵环节支持断点续跑。
-- 完成判定为 md 与 docx 齐备：只有 md 而缺 docx（首跑时未装 article-format）时只补排版，
+- 完成判定为 md 与 docx 齐备：只有 md 而缺 docx 时只补排版，
   不重跑分离与转写，不再需要 `--force` 全量重跑。
 - `--clean` 完成后删除中间件（三份 wav 与转写缓存 json），只留成稿；对已完成的素材加 `--clean`
   也会顺手清掉残留中间件。注意缓存被删后换参数重转会重新走一遍分离，这是换磁盘空间的有意取舍。
@@ -231,7 +231,7 @@ python av_to_transcript_and_minutes.py 录像.mp4 --max-cps 9 --min-dur 800   # 
 - **v2.7 会议原文按发言块组织（可读版）**：同一发言人、间隔 2.5 秒内合并成一块；极短应答（≤8 字且 ≤2.5 秒、说完无内部停顿）内联进前一段为 `〔王总：嗯。〕`；纯语气块与外语幻觉块（`うん。`/`Ừ.`/`# Ah!`）不进成稿；句首语气词清掉、句中保留；超过 1 小时的时间戳带小时位（`1:52:09`）；单块超 200 字按句切段。实测 1h52m 双人通话 1017 块 → 263 块（3.9x），成稿 25 页 → 11 页，5.1% 外语幻觉清零。**首行仍是 `[mm:ss] 名字：文本`**，纪要提炼与 `tools/speaker_timeline.py` 的解析不受影响。要逐句原始粒度加 `--raw-transcript`。三层阈值与判据写在主管线 `TURN_MERGE_GAP_MS` / `SHORT_TURN_MAX_CHARS` / `SHORT_TURN_MAX_MS`，改前先跑 `tests/test_tools_units.py` 的 `test_readable_transcript`。
 - **v2.5 字幕可读性**：整段无标点的长句按字数硬切（切点优先退到软标点/空格），`--min-dur`（默认 700ms）与 `--max-cps`（默认 12 字/秒）补足过短展示时间且不越过下条起点。
 - Demucs 在静音段留低电平伪影会让 VAD 切不出段，脚本固定用 `agate=threshold=-40dB` 还原真静音，勿删这一环。
-- article-format 定位顺序：`ARTICLE_SKILL_DIR` → `~/.zcode/skills` → `~/.agents/skills` → `~/.claude/skills` → 仓库内 `skills/`；找不到时只出 md 并在 stderr 提示，不报错。
+- 仅交付 Word 时使用 `--docx-only`。Agent 依据原文自主编排指定的总结或纪要，可直接制作 DOCX，或用 `python tools/word_layout.py <底稿.md> -o <交付目录>` 单独生成附稿。核验后清理本次创建的临时稿，不动用户输入。
 - 依赖 ffmpeg / ffprobe / demucs（均在 PATH）与 qwen_asr.py（同目录自动定位，可用 `VOICE_ASR_SCRIPT` 覆盖）。
 - 短素材用默认 campp 聚类可能分不出说话人（VAD 段不足 2 段时按单一说话人处理）；要区分说话人的会议素材加 `--meeting`（自动走 pyannote）。
 

@@ -206,12 +206,16 @@ class Workflow(unittest.TestCase):
         def process(**opts):
             return pipe.separate_one(self.src, self.out, False, meeting=True,
                                      no_separate=True, opts=opts)
-        with patch.object(pipe, "article_skill", return_value=None), \
+        with patch.object(pipe, "render_docx", side_effect=lambda md, word: word.write_bytes(md.read_bytes())), \
              patch.object(pipe, "probe_audio_codec", return_value="wav"), \
              patch.object(pipe, "estimate_snr_db", return_value=None), \
              patch.object(pipe, "asr_worker", side_effect=AssertionError("不应启动识别")):
             self.assertEqual(process(), "done")
             self.assertEqual(process(), "skip")
+            self.md.with_suffix(".docx").unlink()
+            with patch.object(pipe, "probe_audio_codec", side_effect=AssertionError("不应重读音轨")):
+                self.assertEqual(process(), "redocx")
+                self.assertTrue(self.md.with_suffix(".docx").is_file())
             runtime = {}
             self.assertEqual(process(include_transcript=True, runtime=runtime), "skip")
             self.assertEqual(runtime["asr"], "cache")

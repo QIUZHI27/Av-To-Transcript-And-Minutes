@@ -7,7 +7,7 @@
   音频/完整音轨 → 人声.wav + 背景音.wav（Demucs 分离）
   人声 → 文字（qwen_asr 恒走 --diarize：VAD 切段 + 声纹聚类说话人）
   文字 → 转写文稿（默认，每4句一段）或 会议原文（--meeting，按时间戳完整转写）
-         → article-format 规范 docx；结构化总结由会话内 AI 从会议原文提炼
+         → 内置 Word 排版；结构化总结由会话内 AI 从会议原文提炼
 
 每个输入产出（同一子目录）：
   无声视频.<原扩展名>           视频流无损提取（仅视频输入）
@@ -50,7 +50,7 @@
   批量处理打印 [i/N] 计数与每个素材用时，收尾给总耗时与均值。
 
 完成判定与续跑：
-  md 与 docx 齐备才算完成；只有 md 而缺 docx（首跑时未装 article-format）时只补排版，
+  md 与 docx 齐备才算完成；只有 md 而缺 docx 时只补排版，
   不重跑分离与转写。转写按配置分文件缓存，阈值/热词/识别引擎/识别参数任一不同
   即互不复用；--force 才全部重跑。注意 --clean 会删掉缓存 json 与中间 wav：之后若要换参数
   重转，会重新走一遍分离（这是有意取舍，用 --clean 换磁盘空间）。
@@ -447,29 +447,6 @@ def asr_script() -> Path:
             return c
     sys.exit("找不到 qwen_asr.py：请用环境变量 VOICE_ASR_SCRIPT 指定其路径")
 
-
-_article_skill_cache = None
-
-
-def article_skill() -> Path:
-    """定位「全局文章排版规范」技能脚本目录（article-format，惰性查找）：
-    环境变量 ARTICLE_SKILL_DIR → 用户技能目录 → 仓库 skills/，缺失时只出 Markdown。"""
-    global _article_skill_cache
-    if _article_skill_cache is not None:
-        return _article_skill_cache or None
-    env = os.environ.get("ARTICLE_SKILL_DIR")
-    cands = ([Path(env)] if env else []) + [
-        Path.home() / ".zcode" / "skills" / "article-format" / "scripts",
-        Path.home() / ".agents" / "skills" / "article-format" / "scripts",
-        Path.home() / ".claude" / "skills" / "article-format" / "scripts",
-        Path.home() / ".codex" / "skills" / "article-format" / "scripts",
-        SCRIPT_DIR / "skills" / "article-format" / "scripts"]
-    for c in cands:
-        if (c / "md2docx.py").is_file():
-            _article_skill_cache = c
-            return c
-    _article_skill_cache = False
-    return None
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".ts",
               ".wmv", ".m4v", ".3gp", ".mpg", ".mpeg"}
@@ -1247,8 +1224,7 @@ def speaker_summary(payload: dict) -> str:
 
     为什么放在原文里而不是另出报告：提炼纪要的人是拿着这份 md 工作的，
     "谁占了 60% 的发言、谁只说了两句"是会直接改变纪要权重与责任归属判断的
-    信息，放在同一份文本里才不会被漏读。只用列表不用表格——article-format
-    的 md 转 docx 对列表最稳。
+    信息，放在同一份文本里才不会被漏读。
     """
     lines = [l for l in (payload.get("lines") or []) if (l.get("text") or "").strip()]
     if len({(l.get("spk_name") or l.get("spk")) for l in lines}) < 2:
@@ -1328,33 +1304,16 @@ def meeting_md(payload: dict, stem: str, low_conf: float = None,
     return f"# 会议原文：{stem}\n\n{joined}\n"
 
 
-def render_docx(md_path: Path, docx_path: Path, stem_dir: Path, verbose: bool = False) -> bool:
-    """md -> article-format 规范 docx；技能缺失时只留 md 并提示，返回 False"""
-    skill = article_skill()
-    if skill is None:
-        # 未安装 article-format 技能：跳过规范排版，仅保留 md（并在日志说明）
-        print("[提示] 未找到 article-format 技能，跳过 docx 排版（仅产出 md）；"
-              "如需规范排版请设置 ARTICLE_SKILL_DIR", file=sys.stderr)
-        return False
-    base = stem_dir / "_article_base_tmp.docx"
-    # 主标题由 md 内首个 `# ` 行自动识别，无需 --title；
-    # article-format 输出受 ARTICLE_OUT_DIR 约束，且两脚本对相对路径解析基准不同——传入路径一律绝对化
-    # md2docx 自 v2.1 起不再有默认排版，必须给 profile 否则直接退出（成稿 docx 全灭）。
-    # 管线产出的是转写稿/会议原文，按正式文稿 formal-doc 排版；用户显式设了环境变量则不覆盖。
-    art_env = child_env(ARTICLE_OUT_DIR=str(stem_dir.resolve()))
-    art_env.setdefault("ARTICLE_FORMAT_PROFILE", "formal-doc")
-    run_child([sys.executable, str(skill / "md2docx.py"),
-               str(md_path.resolve()), str(base.resolve())], verbose=verbose, env=art_env)
-    run_child([sys.executable, str(skill / "article_style.py"),
-               str(base.resolve()), str(docx_path.resolve())], verbose=verbose, env=art_env)
-    base.unlink(missing_ok=True)
-    return True
+def render_docx(md_path: Path, docx_path: Path):
+    """原文始终按字面保留，缺失 Word 依赖或写入失败时向调用方报告。"""
+    from word_layout import render_word
+    render_word(md_path, docx_path, transcript=True)
 
 
 def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
                                  meeting: bool = False, opts: dict = None,
                                  media_dir: Path | None = None) -> str:
-    """人声 wav -> qwen_asr 转写 -> md（转写文稿/会议原文）-> article-format 排版 docx
+    """人声 wav -> qwen_asr 转写 -> md（转写文稿/会议原文）-> 内置 Word 排版
     opts 键：threshold / diarize_engine / hotwords / names / srt / engine / extra / verbose
     media_dir：素材所在目录，仅用于发现落在那里的纪要（默认 None 时只查工作子目录）
     返回 'done' / 'skip' / 'novoice' / 'redocx'（md 已在，仅补排版）"""
@@ -1378,12 +1337,10 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
     refresh = opts.get("_refresh", True)
     supplement = md_path.exists() and not refresh and not force
     if supplement and not needs_srt and not opts.get("include_transcript"):
-        # md 已在：docx 齐备或排版技能缺失才算完成；只差 docx（首跑时技能未装）则只补排版，
-        # 不重跑分离与转写——旧行为要到 --force 全量重跑，连 Demucs 一起白烧
-        if docx_path.exists() or article_skill() is None:
+        if docx_path.exists():
             return "skip"
-        print(f"[补排版] {stem}：md 已在，仅补 article-format docx")
-        render_docx(md_path, docx_path, stem_dir, bool(opts.get("verbose")))
+        print(f"[补排版] {stem}：md 已在，仅补 Word")
+        render_docx(md_path, docx_path)
         return "redocx"
     snapshot_only = supplement and not needs_srt
     if snapshot_only:
@@ -1436,8 +1393,8 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
     if opts.get("runtime", {}).get("asr") == "inference" and payload.get("_runtime"):
         opts["runtime"].update(payload["_runtime"])
     if snapshot_only:
-        if not docx_path.exists() and article_skill():
-            render_docx(md_path, docx_path, stem_dir, bool(opts.get("verbose")))
+        if not docx_path.exists():
+            render_docx(md_path, docx_path)
             return "redocx"
         return "skip"
     # 说话人结果自检：默认 campp 在语音段不足 2 段时会跳过聚类，把所有人归到说话人 0；
@@ -1478,12 +1435,10 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
         folder = Path(temp)
         draft = folder / md_path.name
         draft.write_text(md_body, encoding="utf-8")
-        ready = render_docx(draft, folder / docx_path.name, folder, bool(opts.get("verbose")))
-        if ready:
-            (folder / docx_path.name).replace(docx_path)
+        render_docx(draft, folder / docx_path.name)
+        (folder / docx_path.name).replace(docx_path)
         draft.replace(md_path)
-    if ready:
-        print(f"[排版] {stem}：article-format 规范 docx 已生成")
+    print(f"[排版] {stem}：Word 已生成")
     # 纪要不是管线产物（会话内 AI 按模板写），但同目录若已有纪要，顺手导出结构化 JSON
     # 并跑一次质量校验：这一步把「给人看的纪要」和「给程序用的字段」接上，
     # 也让格式违规在交付前就暴露，而不是等人工发现。
@@ -1644,7 +1599,7 @@ def separate_one(media: Path, out_dir: Path, force: bool, do_asr: bool = True,
                 target = dest / (out_stem + ext)
                 if target.exists() and previous.get("published", {}).get(ext) != state.file_hash(target):
                     raise RuntimeError(f"平铺目标已存在且归属不明或已手工修改，已保留 {target}")
-        ready = md.is_file() and (article_skill() is None or (dest / (out_stem + ".docx")).is_file())
+        ready = md.is_file() and (dest / (out_stem + ".docx")).is_file()
         for ext in requested:
             expected = state.digest([job, state.alignment_key(opts) if ext != ".rttm" else None])
             if previous.get("extras", {}).get(ext) != expected:
@@ -1667,6 +1622,20 @@ def separate_one(media: Path, out_dir: Path, force: bool, do_asr: bool = True,
                 state.publish_flat(src, dest / src.name)
                 previous.setdefault("published", {})[ext] = state.file_hash(src)
                 _write_json(stamp, previous)
+    # 旧任务可能只留下底稿，音轨和识别缓存均已清理。补 Word 无需再处理音频。
+    if (do_asr and not force and not opts["_refresh"] and md.is_file()
+            and not opts.get("_new_subs") and not opts.get("include_transcript")
+            and not (dest / md.with_suffix(".docx").name).exists()):
+        word = md.with_suffix(".docx")
+        render_docx(md, word)
+        previous.setdefault("files", {})[".docx"] = state.file_hash(word)
+        if opts.get("flat"):
+            state.publish_flat(word, dest / word.name)
+            previous.setdefault("published", {})[".docx"] = previous["files"][".docx"]
+        _write_json(stamp, previous)
+        if opts.get("clean"):
+            clean_intermediates(stem_dir)
+        return "redocx"
     if all_done and not force and not opts.get("include_transcript"):
         if do_asr:
             handle_minutes_sidecars(stem_dir, media.parent, out_stem, md)
@@ -1758,8 +1727,8 @@ def separate_one(media: Path, out_dir: Path, force: bool, do_asr: bool = True,
         result = transcribe_and_write_article(stem_dir, media.stem, force, meeting, opts,
                                               media_dir=media.parent)
         if result in ("done", "redocx", "resrt"):
-            if result == "resrt" and article_skill() and not (stem_dir / (out_stem + ".docx")).exists():
-                render_docx(md, stem_dir / (out_stem + ".docx"), stem_dir, bool(opts.get("verbose")))
+            if result == "resrt" and not (stem_dir / (out_stem + ".docx")).exists():
+                render_docx(md, md.with_suffix(".docx"))
             if opts.get("flat"):
                 flatten_outputs(stem_dir, media, out_stem, extensions)
             record = {"job": job, "extras": {}, "files": {}, "published": previous.get("published", {})}
@@ -1856,7 +1825,7 @@ def watch_dir(watch_dir: Path, passthrough: list, poll_s: float = 5.0) -> int:
 def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    # stderr 同样锁 UTF-8：提示类信息（说话人、显存、排版技能缺失）此前走 GBK，
+    # stderr 同样锁 UTF-8：提示类信息（说话人、显存、排版失败）此前走 GBK，
     # 在 UTF-8 控制台下会显示成乱码
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
@@ -1998,8 +1967,11 @@ def main():
                     help="成稿另存素材同目录，保留 md 与缓存。加 --clean 清理中间件")
     ap.add_argument("--docx-only", action="store_true",
                     help="只交付原文 Word，逐份清理本次工作目录，重名另存")
-    ap.add_argument("--companion-docx", type=Path,
-                    help="与 --docx-only 合用，附带用户指定的总结稿或会议纪要 Word 定稿")
+    companion = ap.add_mutually_exclusive_group()
+    companion.add_argument("--companion-docx", type=Path,
+                           help="与 --docx-only 合用，原样交付 Agent 排好版的总结稿或纪要 Word")
+    companion.add_argument("--companion-md", type=Path,
+                           help="与 --docx-only 合用，将 Agent 编排的总结稿或纪要 Markdown 转为 Word")
     ap.add_argument("--log", action="store_true",
                     help="把本次运行输出追加写入 <输出目录>/run.log，便于批量跑完回溯")
     ap.add_argument("--replace-file", nargs="?", const="auto", default=None,
@@ -2019,10 +1991,15 @@ def main():
                            or args.cache_max_size):
         emit_error(args.json_out, EXIT_CONFLICT, "--docx-only 不能与跳过转写、字幕、RTTM、平铺、日志或缓存淘汰合用")
         return EXIT_CONFLICT
-    if args.companion_docx and (not args.docx_only or not args.input or args.watch
-                               or not Path(args.input).is_file()):
-        emit_error(args.json_out, EXIT_CONFLICT, "--companion-docx 需要 --docx-only 和单个素材文件")
-        return EXIT_CONFLICT
+    extra_draft = args.companion_docx or args.companion_md
+    if extra_draft:
+        if not args.docx_only or not args.input or args.watch or not Path(args.input).is_file():
+            emit_error(args.json_out, EXIT_CONFLICT, "附稿需要 --docx-only 和单个素材文件")
+            return EXIT_CONFLICT
+        suffix = ".docx" if args.companion_docx else ".md"
+        if extra_draft.suffix.lower() != suffix or not extra_draft.is_file():
+            emit_error(args.json_out, EXIT_USAGE, f"请指定有效的 {suffix} 附稿文件")
+            return EXIT_USAGE
     if args.max_line is not None and args.max_line < 8:
         emit_error(args.json_out, EXIT_USAGE, "--max-line 至少为 8，避免短句硬切失效")
         return EXIT_USAGE
@@ -2285,7 +2262,7 @@ def main():
                     name = output_stem(v, args.meeting or args.split_channels, args.topic)
                     return work / v.stem / (name + ".docx")
 
-                delivered = docx_delivery.deliver(out_dir, render, args.companion_docx)
+                delivered = docx_delivery.deliver(out_dir, render, extra_draft)
                 r = "done"
             else:
                 work_root, _ = state.workspace(v, out_dir, mode)

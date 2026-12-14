@@ -207,7 +207,7 @@ def job_key(path, options):
     defaults = [state.file_hash(p) if p.is_file() else None for p in words]
     return state.digest([os.path.normcase(str(src)), content_hash(src), options, defaults,
                          options.get("asr_engine") or os.getenv("ASR_ENGINE"),
-                         os.getenv("ARTICLE_FORMAT_PROFILE")])[:16]
+                         None])[:16]  # 保留旧版默认键位
 
 
 def job_dir(job_id):

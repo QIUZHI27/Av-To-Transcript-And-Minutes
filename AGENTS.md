@@ -153,7 +153,8 @@ python scripts/check_shared_rules.py --fix    # 用技能仓版覆盖管线仓�
 
 - 默认识别引擎可用环境变量 `ASR_ENGINE` 覆盖本机默认值（如 `ASR_ENGINE=cloud`），命令行显式传参优先。- `--diarize-engine auto` 在会议模式下先探测 pyannote.audio，未装时回落 campp 并提示，不再子进程崩溃。
 - 未装 demucs 时分离环节直接报可读结论并按单素材计失败，批量不中断；纯人声素材加 `--no-separate` 绕开。
-- `article-format` 定位顺序：`ARTICLE_SKILL_DIR` → `~/.zcode/skills` → `~/.agents/skills` → `~/.claude/skills` → 仓库 `skills/`。
+- Word 交付使用 `--docx-only`。Agent 按内容自主安排总结稿或纪要的标题、段落、重点与表格，不依赖外部排版技能。仅交付原文和用户指定的附稿 DOCX，主题和日期一致。
+- 先读原文再撰写附稿。可直接制作 DOCX，或在临时目录写好 Markdown 后用 `python tools/word_layout.py <底稿.md> -o <交付目录>` 出稿，无需重跑识别。核验内容、版面与文件清单后清理本次临时稿，保留用户文件。内置排版回归运行 `python tests/test_word_layout.py`。
 
 ## 本机专属目录（已 gitignore）
 

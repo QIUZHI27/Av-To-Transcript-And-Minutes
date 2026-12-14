@@ -40,7 +40,7 @@ pyannote.audio>=4.0,<5.0  # community-1 分割模型（重叠语音更准）
 # 装不上不影响使用：ITN 回落自写零依赖规则（覆盖窄一些）。
 # WeTextProcessing
 
-# --- 文稿排版（article-format 技能，按需）---
+# --- 本地 Word 排版---
 python-docx               # 生成规范 docx
 lxml
 
