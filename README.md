@@ -179,6 +179,7 @@ python av_to_transcript_and_minutes.py 会议录音.m4a --meeting
 | `--no-diarize` | 单人素材跳过说话人分离，与 `--meeting` 互斥 |
 | `-o` / `--output` | 输出目录，默认输入旁 `separated_out/` |
 | `--asr-engine qwen\|aed\|auto\|cloud` | 识别引擎 |
+| `--asr-extra "--batch-size 8 --no-shared-frames"` | Qwen 以原顺序固定每批 8 段，同时关闭 pyannote 声纹帧共享，供复核 |
 | `--diarize-engine auto\|pyannote\|campp` | 说话人分离引擎 |
 | `--num-speakers` / `--min-speakers` / `--max-speakers` | 人数约束（pyannote） |
 | `--pyannote-chunk-s` / `--pyannote-overlap-s` | 分块时长与块间重叠，默认 900 / 30 秒 |
@@ -491,6 +492,7 @@ python tests/test_quality_baseline.py
 
 # 引擎与工具单测
 python skills/funasr-transcribe/scripts/test_qwen_asr_units.py
+python skills/funasr-transcribe/scripts/test_cuda_batching.py
 python skills/funasr-transcribe/scripts/test_split_and_cluster.py
 python skills/funasr-transcribe/scripts/test_v25_upgrade_units.py
 python skills/funasr-transcribe/scripts/test_pyannote_chunking.py
@@ -544,7 +546,52 @@ DER 走 pyannote.metrics 标准实现（0.25 秒 collar）。CER 中文按字、
 
 ### 性能参考
 
-RTX 5070 Ti 16GB，28 分钟中文会议：
+#### Qwen CUDA 与 pyannote
+
+在 CUDA 会议模式下，首次加载 Qwen 的时间推迟到 pyannote 分离完成后。已驻留的批处理模型继续复用。对 community-1 的 WeSpeaker ResNet34，同一批内相邻且逐样本相等的波形共用帧特征。池化仍逐个应用原说话人掩码，保留重叠检测和跨块映射。不支持分步提取的模型沿用原始调用。
+
+Qwen 保留 BF16 和贪心解码，每步只保存选中词的对数概率。默认在模型加载后读取可用显存，按发言时长排序，限制批内最长段时长乘以段数。结果按原始下标还原，断点记录批次顺序的摘要。显存不足时递归拆批，单段放不下会报错。
+
+| 加载后显存条件（从上往下匹配） | 最多段数 | 每批填充后时长预算 |
+| --- | ---: | ---: |
+| 总量 ≥ 14 GiB 且可用 ≥ 8 GiB | 64 | 448 秒 |
+| 可用 ≥ 6 GiB | 32 | 320 秒 |
+| 可用 ≥ 3 GiB | 16 | 160 秒 |
+| 其余 CUDA 设备 | 8 | 80 秒 |
+
+单段超预算仍独立处理。手动指定正整数 `--asr-extra "--batch-size 4"` 时按原顺序固定分批，取消自动时长预算。排查质量差异可同时加 `--no-shared-frames`，对已处理的素材另加主管线参数 `--force`。不同批次形状可能带来浮点差异。已有完整转写缓存仍可复用。
+
+在 `manifest.json` 的 `items[].runtime` 查看设备、实际最大批量、批次数、共享帧省去的重复窗口数、分离与识别耗时以及 PyTorch 峰值显存。缓存命中时可能保留原推理统计，实测需确认 `asr` 为 `inference`。
+
+#### 复跑带标注的长会议
+
+准备 `.tmp/fixtures/dialog.wav` 和对应的 `.wav.ref.json` 后，在具备本地模型、CUDA 和 nvidia-smi 的环境执行。每次使用新目录，`--root` 可指定另一版本的代码目录。
+
+```bash
+python scripts/benchmark_asr.py .tmp/bench-before --root <旧版本目录>
+python scripts/benchmark_asr.py .tmp/bench-after
+python scripts/benchmark_asr.py --compare .tmp/bench-before .tmp/bench-after
+```
+
+默认重排并复用 4 句双人合成语音 48 轮，覆盖 900 秒分块与 30 秒重叠窗口。两版均强制重新推理，纯净语音跳过 Demucs，保留噪声门、说话人分离、转写与 Word 输出。`report.json` 的 `wall_s` 是管线进程启动到退出的墙钟耗时，`transcription_s` 是从发言块就绪到转写完成的耗时，包含切片和收尾。进程内显存取 PyTorch 峰值分配量，整卡用量由 nvidia-smi 每 100 ms 采样，包含桌面和其他程序。核对输入 SHA-256、CER、DER、人数和逐段文字、起止时间、说话人的联合摘要 `digest`。重复合成内容的结果不能直接外推到现场录音。
+
+`--compare` 对标点也做严格比较。即使 CER 和 DER 不变，摘要不同仍返回非零，便于复查。
+
+RTX 5070 Ti 16 GB，Windows，PyTorch 2.14.1+cu130。24 分 44 秒合成双人会议，同一机器各跑 3 次，取各项中位数。
+
+| 指标 | v2.10.0 | v2.11.0 |
+| --- | ---: | ---: |
+| 启动至 Word 出稿并退出 | 47.986 秒 | 30.419 秒 |
+| 发言块就绪至转写完成 | 12.407 秒 | 3.691 秒 |
+| PyTorch 峰值分配 | 5,567.9 MiB | 7,281.8 MiB |
+| 整卡采样峰值 | 8,169 MiB | 10,179 MiB |
+| CER / DER | 0% / 9.84% | 0% / 9.84% |
+
+两版 192 段文字、标点、起止时间与说话人一致。另用 `--cycles 27 --extra="--merge-gap 1800"` 各跑一次，90 段中有 3 段增减逗号，严格比较未通过，去标点文字、起止时间和说话人一致。使用固定 8 段并关闭声纹帧共享后，这组也复现了原版正文。
+
+#### 历史参考
+
+RTX 5070 Ti 16GB，28 分钟中文会议（此前版本）：
 
 | 环节 | 耗时 |
 | --- | --- |
