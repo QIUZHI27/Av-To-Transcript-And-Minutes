@@ -26,7 +26,7 @@
 | 纪要技能（在 meeting-notes-expert 仓跑） | `python tests/test_all.py` + `python scripts/validate_minutes.py --selftest` |
 | 管线或 tools/（在 av-to-transcript-and-minutes 仓跑） | `python tests/test_tools_units.py` + 相关脚本的 `--selftest` |
 | 识别参数或转写逻辑 | 另跑 `python tests/test_quality_baseline.py`，对照 DER ≤ 0.25 / CER ≤ 0.30 |
-| 出稿版式判据（references/formatting.md 的 profile 或出稿链） | 另在 `article-format` 技能目录跑 `python scripts/run_profile_regression.py` |
+| Word 出稿、修订或文档流程 | 在纪要技能仓跑 `python tests/test_word.py`，实际生成样稿并检查版面 |
 
 **不许把「部分通过」说成通过**：某项因环境缺依赖失败（如本机无 demucs、无 GPU），
 要在交付说明里写明是哪一项、为什么、以及改动前后是否同样失败，不能略过不提。
@@ -46,7 +46,7 @@
 
 ### 技能副本同步（仅当改的是纪要技能）
 
-权威源是**独立仓库** `meeting-notes-expert`，实际生效的是 `~/.zcode/skills/meeting-notes-expert`。
+权威源是**独立仓库** `meeting-notes-expert`，实际安装由 `MEETING_SKILL_DIR` 或用户级目录确定，依次检查 `~/.zcode/skills`、`~/.agents/skills`、`~/.claude/skills`、`~/.codex/skills`。
 只改用户级副本会导致下次重装丢失改动；只改本仓而不同步，本机行为不变。
 
 下列命令都在 **av-to-transcript-and-minutes** 仓里跑（它持有这两个检查脚本）：
@@ -89,7 +89,7 @@ python scripts/check_shared_rules.py --fix    # 用技能仓版覆盖管线仓�
 5. 提交前门禁按「共享规则」里的表执行；本仓相关的那两行是 `py_compile` + `tests/test_tools_units.py` + 各脚本 `--selftest`。
 6. 依赖用 uv 管理：`uv sync` 按 `uv.lock` 安装（torch 走 cu130 索引）；改依赖改 `pyproject.toml` 后重跑 `uv lock`，不要手改 `uv.lock`。判断装对没有看版本后缀有没有 `+cu130`，只看版本号会漏掉 CPU 版。
 7. **纪要技能是独立项目**（`github.com/ADC1920/meeting-notes-expert`），本仓不携带副本。改动该技能请到独立仓库进行；同步与一致性机检见「共享规则」。
-8. 项目代码**不硬依赖技能路径**：`tools/minutes_quality.py` 与 `tools/meeting_index.py` 按「`MEETING_SKILL_DIR` → `~/.zcode/skills` → `~/.agents/skills` → `~/.claude/skills` → 本仓副本」定位，技能未安装时降级而非崩溃。改这类定位逻辑时保持同样顺序，别把仓库副本放回首位。
+8. 项目代码**不硬依赖技能路径**：`tools/minutes_quality.py` 与 `tools/meeting_index.py` 按「`MEETING_SKILL_DIR` → `~/.zcode/skills` → `~/.agents/skills` → `~/.claude/skills` → `~/.codex/skills` → 本仓副本」定位，技能未安装时降级而非崩溃。改这类定位逻辑时保持同样顺序，别把仓库副本放回首位。
 
 ## 工具层（tools/）
 
@@ -153,7 +153,7 @@ python scripts/check_shared_rules.py --fix    # 用技能仓版覆盖管线仓�
 
 - 默认识别引擎可用环境变量 `ASR_ENGINE` 覆盖本机默认值（如 `ASR_ENGINE=cloud`），命令行显式传参优先。- `--diarize-engine auto` 在会议模式下先探测 pyannote.audio，未装时回落 campp 并提示，不再子进程崩溃。
 - 未装 demucs 时分离环节直接报可读结论并按单素材计失败，批量不中断；纯人声素材加 `--no-separate` 绕开。
-- Word 交付使用 `--docx-only`。Agent 按内容自主安排总结稿或纪要的标题、段落、重点与表格，不依赖外部排版技能。仅交付原文和用户指定的附稿 DOCX，主题和日期一致。
+- Word 交付使用 `--docx-only`。Agent 按内容自主安排总结稿或纪要的标题、段落、重点与表格，不依赖外部排版技能。仅交付原文和用户指定的附稿 DOCX，主题和日期一致。提炼、排版和 Word 审阅统一使用 `meeting-notes-expert`。
 - 先读原文再撰写附稿。可直接制作 DOCX，或在临时目录写好 Markdown 后用 `python tools/word_layout.py <底稿.md> -o <交付目录>` 出稿，无需重跑识别。核验内容、版面与文件清单后清理本次临时稿，保留用户文件。内置排版回归运行 `python tests/test_word_layout.py`。
 
 ## 本机专属目录（已 gitignore）

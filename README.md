@@ -481,9 +481,9 @@ Av-To-Transcript-And-Minutes/
 
 纪要技能不在本仓，见下节。
 
-## 纪要技能（独立项目）
+## 纪要与 Word 文档技能（独立项目）
 
-纪要的模板、校验器与排版脚本在独立仓库 [ADC1920/meeting-notes-expert](https://github.com/ADC1920/meeting-notes-expert)，本仓不携带副本。
+纪要的模板、校验器与排版脚本在独立仓库 [ADC1920/meeting-notes-expert](https://github.com/ADC1920/meeting-notes-expert)，本仓不携带副本。统一入口 `meeting-notes-expert` 可整理总结、生成 Word，也可对现有文档做修订、批注和预览。基础 Word 出稿随转写项目提供。
 
 ```bash
 git clone https://github.com/ADC1920/meeting-notes-expert.git ~/.zcode/skills/meeting-notes-expert
@@ -492,7 +492,9 @@ python "$HOME/.zcode/skills/meeting-notes-expert/scripts/validate_minutes.py" --
 
 本仓的 `tools/minutes_quality.py` 与 `tools/meeting_index.py` 按
 `MEETING_SKILL_DIR` → `~/.zcode/skills` → `~/.agents/skills` → `~/.claude/skills` → `~/.codex/skills`
-顺序自动找技能；找不到时降级（导出/索引按空处理并打印提示），不影响管线本身。
+顺序自动找技能。缺失时会提示并跳过导出或索引，不影响转写。
+
+开发时将独立仓库放在本项目同级。运行 `python scripts/check_skill_sync.py` 可检查文件和版本，`--user-root` 可明确指定安装根目录，例如 `~/.codex/skills`。如需同步，先核对本机差异并保留需要的修改，再运行 `python scripts/check_skill_sync.py --fix`。
 
 ## 验证与质量基线
 
