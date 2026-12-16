@@ -98,7 +98,7 @@ python scripts/check_shared_rules.py --fix    # 用技能仓版覆盖管线仓�
 | `speaker_timeline.py` | `python tools/speaker_timeline.py <json\\|docx> -o 时间轴.html` | 说话人泳道图；输出是 HTML 片段，喂给支持内联渲染的宿主 |
 | `meeting_index.py` | `python tools/meeting_index.py add <目录>` / `search <词>` | 跨会议检索；中文走 trigram，两字词退 LIKE |
 | `mcp_server.py` | `python tools/mcp_server.py` | MCP 工具服务（stdio），需 `uv sync --extra mcp` |
-| `validate_minutes.py` | 加 `--export <json>` | 纪要导出结构化 JSON（行动项表、决策列表）；新纪要从六列待办任务表提取任务 |
+| `validate_minutes.py` | 加 `--export <json>` | 纪要导出结构化 JSON（行动项表、决策列表）；新纪要从六列待办事项表提取任务 |
 | `minutes_quality.py` | `python tools/minutes_quality.py <纪要> --source <原文>` | 纪要导出 + 校验的统一入口；出稿时同目录有纪要会自动触发 |
 | `minutes_eval.py` | `python tools/minutes_eval.py <纪要> --source <原文> [--gate]` | 质量评测门禁（编造数字/溯源率/节齐全度）；语义类指标只列不判 |
 
@@ -138,7 +138,7 @@ python scripts/check_shared_rules.py --fix    # 用技能仓版覆盖管线仓�
 | 一、会议目的 | 背景和目标，两三句话 |
 | 二、会议议程 | 按顺序列出议程 |
 | 三、会议内容摘要 | 每个议题分列核心讨论与结论/决议，只写一次 |
-| 四、待办任务表（最重要） | 红底白字表头，依次为序号、待办任务内容、责任人、协办人、完成时限、备注 |
+| 四、待办事项 | 全表无底色，表头黑字加粗，依次为序号、待办任务内容、责任人、协办人、完成时限、备注 |
 | 五、下次会议计划 | 预计时间和预计议题 |
 | 六、其他需要说明的事项 | 待协调、上报或延期的事项 |
 
