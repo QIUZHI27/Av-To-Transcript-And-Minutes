@@ -64,21 +64,31 @@ def _load_validator():
 
 
 def read_source_text(source: Path | None) -> str | None:
-    """读源材料纯文本；会议原文 md 的 `## 发言概览` 段与标题不含发言，剔掉可减少噪声，
-    但不删时间戳——校验器自己要靠剥时间戳来防止「[00:12] 给编造的 12 背书」。"""
+    """复用技能的格式分流与编码探测，禁止将压缩的 Word 文档按文本解码。"""
     if source is None:
         return None
-    return Path(source).read_text(encoding="utf-8", errors="replace")
+    path = Path(source)
+    mod = _load_validator()
+    if hasattr(mod, "read_source_text"):
+        text = mod.read_source_text(path)
+    elif path.suffix.lower() in (".txt", ".md"):
+        text = path.read_text(encoding="utf-8-sig")
+    else:
+        raise ValueError("当前纪要技能不支持此原文格式，请更新 meeting-notes-expert")
+    if not text or not text.strip():
+        raise ValueError(f"未读到原文正文：{path.name}")
+    return text
 
 
-def export(path: Path, out: Path | None = None) -> dict:
+def export(path: Path, out: Path | None = None, source: Path | None = None) -> dict:
     """导出结构化纪要；默认写同目录 `<stem>.json`。
 
     返回统计与 JSON 内容，但调用方打印时只取 json/action_items/decisions 三个计数，
     不要把 data 整体串进日志——整份行动项与决策会把一行日志撑成几百字（实测）。
     """
     mod = _load_validator()
-    data = mod.export_structured(Path(path))
+    data = (mod.export_structured(Path(path), source_text=read_source_text(source))
+            if source else mod.export_structured(Path(path)))
     target = Path(out) if out else Path(path).with_suffix(".json")
     target.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return {"json": str(target),
@@ -173,7 +183,7 @@ def main(argv=None) -> int:
     ap.add_argument("--export", action="store_true", help="导出结构化 JSON")
     ap.add_argument("--check", action="store_true", help="跑质量校验")
     ap.add_argument("--out", default=None, help="导出 JSON 路径（默认同目录 <stem>.json）")
-    ap.add_argument("--source", default=None, help="源材料（会议原文 md），用于数字与责任人溯源")
+    ap.add_argument("--source", type=Path, help="会议原文（Word 或 Markdown），用于数字与责任人溯源")
     ap.add_argument("--strict", action="store_true", help="WARN 也判失败")
     ap.add_argument("--selftest", action="store_true")
     ns = ap.parse_args(argv)
@@ -191,14 +201,18 @@ def main(argv=None) -> int:
 
     if ns.export:
         try:
-            data = export(path, Path(ns.out) if ns.out else None)
+            data = export(path, Path(ns.out) if ns.out else None, ns.source)
         except Exception as e:
             print(f"[导出] 失败：{e}", file=sys.stderr)
             return 1
         print(f"[导出] {data['json']}（行动项 {data['action_items']} 条，"
               f"决策 {data['decisions']} 条）")
     if ns.check:
-        res = check(path, Path(ns.source) if ns.source else None, ns.strict)
+        try:
+            res = check(path, ns.source, ns.strict)
+        except (OSError, ValueError) as exc:
+            print(f"[校验] 失败：{exc}", file=sys.stderr)
+            return 1
         _print_check(res, path.name)
     return 0
 

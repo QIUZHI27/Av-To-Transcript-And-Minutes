@@ -76,8 +76,8 @@ def job_key(opts):
             next(args, None)
         else:
             extra.append(tok)
-    # 末项保留旧版默认值，升级后继续复用已完成的任务。
-    return digest([{k: opts.get(k) for k in keys}, extra, opts.get("corrections"), "formal-doc"])
+    layout = "meeting-origins-v2" if opts.get("meeting") or opts.get("split_channels") else "formal-doc"
+    return digest([{k: opts.get(k) for k in keys}, extra, opts.get("corrections"), layout])
 
 
 def alignment_key(opts):

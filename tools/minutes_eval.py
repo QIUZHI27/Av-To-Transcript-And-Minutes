@@ -167,11 +167,85 @@ def _strip_timestamps(text: str) -> str:
     稿件的 `01、38、54` 会被当成编造数字（实测：一份纯中文稿被判 12 条编造）。
     这个坑在 validate_minutes.py 里已分两处修过，这里统一成一条正则。
     """
-    return re.sub(r"[\[（(]?\d{1,3}:\d{2}(?:-\d{1,3}:\d{2})?[\]）)]?", " ", text)
+    stamp = r"(?:\d{1,3}:)?\d{1,3}:\d{2}(?:[.,]\d{1,3})?"
+    return re.sub(rf"[\[（(]?(?<!\d){stamp}(?:\s*(?:-->|[-–—至])\s*{stamp})?[\]）)]?", " ", text)
 
 
 def _numbers(text: str) -> set:
     return {_norm_num(x) for x in NUM_RE.findall(text)}
+
+
+# 只对有明确上下文的事实做二次比对。找不到可比语境时留给人工复核。
+_OBJECT = re.compile(r"预算|折扣|毛利率|净利率|增长率|销售额|库存周转率|单价|数量|成本|利润|营收|税率|交期")
+_UNIT = re.compile(r"[%％]|个百分点|个点|[亿万千]?元|[亿万千]|公斤|吨|米|件|套|台|箱|份|人|天|周|小时")
+_ASSIGNMENT = re.compile(
+    r"(?:由|(?:^|[。；，、\n：:])\s*(?:[-*•]\s*)?(?!由))"
+    r"((?:(?!由)[\u4e00-\u9fffA-Za-z]){2,6}?)"
+    r"(?:在[^。；，\n]{1,18}?前)?(?:来)?(负责|跟进|执行|牵头|落实|核对|提交|完成|安排)"
+    r"([^。；，\n]{0,24})")
+
+
+def _claims(text):
+    """按分句提取数值、量纲、相邻业务对象，不用全文里的同值替其他指标背书。"""
+    def percent(match):
+        values = _cn_to_values(match[1])
+        return f"{next(iter(values))}%" if len(values) == 1 else match[0]
+
+    digits = "零一二三四五六七八九十百两"
+    text = re.sub(rf"百分之([{digits}]+)(?![{digits}点])", percent, text)
+    for clause in re.split(r"[，。；！？\n]", text):
+        labels = list(_OBJECT.finditer(clause))
+        for match in NUM_RE.finditer(clause):
+            value = _norm_num(match.group())
+            end = match.start() + len(match.group().rstrip(" \t%％"))
+            unit = _UNIT.match(clause[end:].lstrip())
+            unit = unit.group() if unit else ""
+            unit = {"％": "%", "个点": "%", "万元": "万", "亿元": "亿", "千元": "千"}.get(unit, unit)
+            nearest = min(labels, key=lambda m: min(abs(m.end()-match.start()), abs(m.start()-end)),
+                          default=None)
+            yield value, unit, nearest.group() if nearest else ""
+
+
+def _context_issues(source, body):
+    by_number = {}
+    for value, unit, obj in _claims(source):
+        by_number.setdefault(value, []).append((unit, obj))
+    issues = set()
+    for value, unit, obj in _claims(body):
+        candidates = by_number.get(value, [])
+        if not candidates:
+            continue
+        if all((unit and u and unit != u) or (obj and o and obj != o) for u, o in candidates):
+            issues.add((value, f"{obj}{value}{unit}（单位或指标与原文不符）"))
+    return sorted(issues)
+
+
+def _assignments(content):
+    """只提取明确分工，避免把“项目已经完成”等进度描述当成人名。"""
+    for match in _ASSIGNMENT.finditer(content):
+        name, verb, task = match.groups()
+        if verb not in ("负责", "牵头", "跟进") and content[match.start(1)-1:match.start(1)] != "由":
+            continue
+        if name in {"会议", "本次", "后续", "双方", "各自", "大家", "全体", "待定", "尚未", "计划", "需要"}:
+            continue
+        if name.startswith(("会议", "本次", "下一步", "后续", "尽快", "已经", "继续", "按期")):
+            continue
+        yield name, task.strip(" 的了")
+
+
+def _narrative_owners(source, content):
+    # 同一发言约定多项分工时，先查明文分工，再按含该任务的发言范围查。
+    turns = re.split(r"\n(?=\s*\[\d+:)", source)
+    assignments = list(_assignments(source))
+    found, issues = [], []
+    for name, task in _assignments(content):
+        explicit = {n for n, t in assignments if t == task and len(t) >= 2}
+        scoped = [turn for turn in turns if len(task) >= 2 and task in turn]
+        ok = name in explicit if explicit else any(name in turn for turn in (scoped or turns))
+        found.append(ok)
+        if not ok:
+            issues.append(f"{name}（{task or '分工'}，请复核责任人）")
+    return found, issues
 
 
 def _body_without_list_numbers(data: dict) -> str:
@@ -215,7 +289,10 @@ def evaluate(minutes_path: Path, source_text: str) -> dict:
     is_meeting = any(k in sections for k in MEETING_SECTIONS)
     required = MEETING_REQUIRED if is_meeting else GENERIC_REQUIRED
 
-    src_clean = _strip_timestamps(source_text or "")
+    # 时间戳、说话人编号和标题中的日期均不属于发言事实。
+    spoken = re.sub(r"(?m)^#\s*会议原文[：:].*$", "", source_text or "")
+    spoken = re.sub(r"说话人\s*\d+(?=[：:])", "说话人", spoken)
+    src_clean = mod._strip_dates(_strip_timestamps(spoken))
     src_nums = _numbers(src_clean)
     src_tokens = set(NUM_RE.findall(src_clean))
     src_cn = _cn_numbers(src_clean)      # 中文数字（「十五六」→ 15/16）
@@ -233,13 +310,18 @@ def evaluate(minutes_path: Path, source_text: str) -> dict:
     out_nums = _numbers(body)
     invented = sorted(n for n in out_nums if n not in src_all and n not in src_tokens)
 
-    fact_coverage = (len(out_nums) - len(invented)) / len(out_nums) if out_nums else 1.0
+    mismatches = _context_issues(src_clean, body)
+    issues = [message for _, message in mismatches]
+    unmatched = set(invented) | {value for value, _ in mismatches}
+    fact_coverage = len(out_nums - unmatched) / len(out_nums) if out_nums else None
 
     owners = [it.get("owner", "") for it in items]
     real_owners = [o for o in owners
                    if o and o not in {"待定", "未指定", "全体", "大家", "—", "-"}]
     grounded = [o for o in real_owners if o in src_clean]
-    owner_groundedness = len(grounded) / len(real_owners) if real_owners else 1.0
+    matches, owner_issues = _narrative_owners(spoken, sections.get("会议内容", "")) if not items else ([], [])
+    owner_count = len(real_owners) + len(matches)
+    owner_groundedness = (len(grounded) + sum(matches)) / owner_count if owner_count else None
 
     src_len_k = max(len(src_clean) / 1000.0, 1e-6)
     present = [k for k in required if (sections.get(k) or "").strip()]
@@ -253,42 +335,49 @@ def evaluate(minutes_path: Path, source_text: str) -> dict:
     anchored = [it for it in items if (it.get("source") or "")]
     grounded_anchors = [it for it in anchored
                         if mod.norm_anchor(it["source"]) in src_flat]
-    source_coverage = (len(grounded_anchors) / len(items)) if items else 1.0
+    source_coverage = (len(grounded_anchors) / len(items)) if items else None
     # 状态填充率：跨会跟踪能不能用，全看这一列有没有填。
     status_filled = (sum(1 for it in items if (it.get("status") or "") not in ("", "待定"))
-                     / len(items)) if items else 0.0
+                     / len(items)) if items else None
 
     metrics = {
         "invented_numbers": len(invented),
         "invented_number_list": invented[:10],
-        "fact_coverage": round(fact_coverage, 3),
-        "owner_groundedness": round(owner_groundedness, 3),
-        "source_coverage": round(source_coverage, 3),
-        "status_filled": round(status_filled, 3),
+        "fact_coverage": round(fact_coverage, 3) if fact_coverage is not None else None,
+        "owner_groundedness": round(owner_groundedness, 3) if owner_count else None,
+        "source_coverage": round(source_coverage, 3) if items else None,
+        "n_narrative_owners": len(matches),
+        "context_issues": issues[:10],
+        "owner_issues": owner_issues[:10],
+        "status_filled": round(status_filled, 3) if items else None,
         "decision_density": round(len(decisions) / src_len_k, 2),
         "action_density": round(len(items) / src_len_k, 2),
         "section_presence": round(section_presence, 3),
-        "owner_filled": round(len(real_owners) / len(owners), 3) if owners else 0.0,
+        "owner_filled": round(len(real_owners) / len(owners), 3) if owners else None,
         "due_filled": round(
             sum(1 for it in items if (it.get("due") or "") not in ("", "待定"))
-            / len(items), 3) if items else 0.0,
+            / len(items), 3) if items else None,
         "n_action_items": len(items),
         "n_decisions": len(decisions),
         "src_chars": len(src_clean),
     }
 
+    def threshold(key):
+        value = metrics[key]
+        return value >= GATES[key + "_min"] if value is not None else None
+
     checks = {
         "invented_numbers": metrics["invented_numbers"] <= GATES["invented_numbers_max"],
-        "owner_groundedness": metrics["owner_groundedness"] >= GATES["owner_groundedness_min"],
-        "fact_coverage": metrics["fact_coverage"] >= GATES["fact_coverage_min"],
+        "owner_groundedness": threshold("owner_groundedness"),
+        "fact_coverage": threshold("fact_coverage"),
+        "number_context": not issues,
         "section_presence": metrics["section_presence"] >= GATES["section_presence_min"],
-        # 出处覆盖率只对「有待办」的纪要有意义；没有待办时按 1.0 放行
-        "source_coverage": metrics["source_coverage"] >= GATES["source_coverage_min"],
+        "source_coverage": threshold("source_coverage"),
     }
-    verdict = "pass" if all(checks.values()) else "fail"
+    verdict = "fail" if False in checks.values() else "pass"
 
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "minutes": str(minutes_path),
         "metrics": metrics,
         "checks": checks,
@@ -311,38 +400,39 @@ def evaluate(minutes_path: Path, source_text: str) -> dict:
 def render_report(rep: dict) -> str:
     m = rep["metrics"]
     g = rep["gates"]
+    def metric(label, key):
+        value = m[key]
+        if value is None:
+            return f"{label}　未评估（无可核对项）"
+        return f"{label}　{value}　≥{g[key + '_min']}　{'PASS' if rep['checks'][key] else 'FAIL'}"
+
     rows = [
         "指标                        值        门槛        结论",
         "-" * 60,
         f"编造数字                    {m['invented_numbers']:<9}"
         f"≤{g['invented_numbers_max']:<10}"
         f"{'PASS' if rep['checks']['invented_numbers'] else 'FAIL'}",
-        f"数字溯源率                  {m['fact_coverage']:<9}"
-        f"≥{g['fact_coverage_min']:<10}"
-        f"{'PASS' if rep['checks']['fact_coverage'] else 'FAIL'}",
-        f"责任人溯源率                {m['owner_groundedness']:<9}"
-        f"≥{g['owner_groundedness_min']:<10}"
-        f"{'PASS' if rep['checks']['owner_groundedness'] else 'FAIL'}",
+        metric("数字溯源率", "fact_coverage"),
+        metric("责任人溯源率", "owner_groundedness"),
+        f"数字与单位错配　{'、'.join(m['context_issues']) or '未发现'}",
         f"必填节齐全度                {m['section_presence']:<9}"
         f"≥{g['section_presence_min']:<10}"
         f"{'PASS' if rep['checks']['section_presence'] else 'FAIL'}",
-        f"行动项出处覆盖率            {m['source_coverage']:<9}"
-        f"≥{g['source_coverage_min']:<10}"
-        f"{'PASS' if rep['checks']['source_coverage'] else 'FAIL'}",
+        metric("行动项出处覆盖率", "source_coverage"),
         "-" * 60,
         f"参考项（不设门槛）：决策 {m['n_decisions']} 条（密度 {m['decision_density']}/千字）、"
         f"行动项 {m['n_action_items']} 条（密度 {m['action_density']}/千字）",
-        f"                责任人填写率 {m['owner_filled']:.0%}、"
-        f"完成时间填写率 {m['due_filled']:.0%}、"
-        f"状态填写率 {m['status_filled']:.0%}",
     ]
     if m["n_action_items"] == 0:
         # 会议类新稿本来就没有行动项表（2026-12-07 起分工写进会议内容），
         # 0 条不是漏提取，报告里点明，免得读者照旧口径判成缺陷。
-        rows.append("说明：本稿无行动项表（会议类新稿已取消待办节），"
-                    "行动项相关指标按无表形态计，不代表漏提取。")
+        rows.append("本稿无行动项表，表格填写率未评估。")
+    else:
+        rows.append(f"责任人填写率 {m['owner_filled']:.0%}、完成时间填写率 {m['due_filled']:.0%}、"
+                    f"状态填写率 {m['status_filled']:.0%}")
     if m["invented_number_list"]:
         rows.append(f"编造数字明细：{'、'.join(m['invented_number_list'])}")
+    rows.extend(m["owner_issues"])
     rows.append("")
     rows.append("未评估（需人工或语义判断）：")
     for u in rep["unjudged"]:
@@ -512,9 +602,12 @@ def main(argv=None) -> int:
         return 2
     if not ns.source:
         ap.error("质量评测需要 --source 会议原文（没有原文就无法判断数字与责任人是否编造）")
-    source = Path(ns.source).read_text(encoding="utf-8", errors="replace")
-
-    rep = evaluate(path, source)
+    from minutes_quality import read_source_text
+    try:
+        rep = evaluate(path, read_source_text(Path(ns.source)))
+    except (OSError, ValueError) as exc:
+        print(f"评测失败：{exc}", file=sys.stderr)
+        return 2
     print(render_report(rep))
     if ns.json_path:
         Path(ns.json_path).write_text(json.dumps(rep, ensure_ascii=False, indent=2),

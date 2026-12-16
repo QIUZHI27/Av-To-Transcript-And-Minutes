@@ -47,7 +47,7 @@ import re
 import subprocess
 import sys
 import unicodedata
-from itertools import permutations
+import tempfile
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -130,7 +130,7 @@ def der_from_segments(ref_segments, hyp_segments, collar=0.25):
     def build(segs):
         ann = Annotation(uri="x")
         for s in segs:
-            spk = str(s.get("spk") or s.get("spk_name") or "?")
+            spk = str(s["spk"] if s.get("spk") is not None else s.get("spk_name") or "?")
             start = float(s.get("start_ms", 0)) / 1000.0
             end = float(s.get("end_ms", 0)) / 1000.0
             if end > start:
@@ -139,176 +139,292 @@ def der_from_segments(ref_segments, hyp_segments, collar=0.25):
 
     ref = build(ref_segments)
     hyp = build(hyp_segments)
-    if not ref or not hyp:
-        return None, {"reason": "参考或预测为空"}
+    if not ref:
+        return None, {"reason": "参考为空"}
     # collar 是构造参数而非调用参数（pyannote.metrics 4.x）：0.25s 容差让段边界的
     # 微抖动不计错误，这是 DER 评测的通行做法；传错位置会 TypeError。
     metric = DiarizationErrorRate(collar=collar)
     value = metric(ref, hyp)
     comp = metric[:]
     return float(value), {
-        "miss_s": round(float(comp.get("miss", 0.0)), 2),
+        "miss_s": round(float(comp["missed detection"]), 2),
         "false_alarm_s": round(float(comp.get("false alarm", 0.0)), 2),
         "confusion_s": round(float(comp.get("confusion", 0.0)), 2),
         "total_s": round(float(comp.get("total", 0.0)), 2),
     }
 
 
-def cpwer(ref_segs, hyp_segs):
-    """cpWER（concatenated minimum-permutation WER）：说话人归属对了没有。
+def cpwer(ref_segs, hyp_segs, assignment=None):
+    """按说话人匹配。两边都补空串，漏掉的发言算删除，多出的发言算插入。"""
+    if not ref_segs or any(s.get("spk") is None or not (s.get("text") or "").strip()
+                           for s in ref_segs):
+        return None
+    from scipy.optimize import linear_sum_assignment
 
-    DER 只看"这段时间谁在说"，说话人 A 的内容被标成 B、另一段反过来错标，
-    DER 会算两次混淆；cpWER 先把同一个人所有内容拼成一串再比字，问的是
-    "如果把标签按最优置换对上，每个人说的话错了几个字"——它同时惩罚归属错误
-    和识别错误，是会议场景里比 DER 更贴近实际可用性的数字（meet eval 的口径）。
+    def speakers(segments):
+        groups = {}
+        for seg in sorted(segments, key=lambda s: s.get("start_ms", 0)):
+            groups.setdefault(seg.get("spk"), []).extend(_norm_units(seg.get("text")))
+        return groups
 
-    要求参考标注带逐段文本：ref_segs 的元素需有 text 字段；只有时间轴没有文本时
-    返回 None（用时长按比例摊全文会把标注噪声算成模型错误，不如不算）。
-    """
-    if not ref_segs or not any((s.get("text") or "").strip() for s in ref_segs):
+    ref_groups, hyp_groups = speakers(ref_segs), speakers(hyp_segs or [])
+    ref, hyp = list(ref_groups.values()), list(hyp_groups.values())
+    total = sum(map(len, ref))
+    if not total:
         return None
-    if not hyp_segs:
-        return None
-    ref_by, hyp_by = {}, {}
-    for s in ref_segs:
-        ref_by.setdefault(str(s.get("spk")), []).append(s)
-    for s in hyp_segs:
-        if s.get("spk") is not None:
-            hyp_by.setdefault(str(s.get("spk")), []).append(s)
-    ref_keys = list(ref_by)
-    hyp_keys = list(hyp_by)
-    if not ref_keys or not hyp_keys:
-        return None
-    ref_txt = {k: "".join((x.get("text") or "") for x in ref_by[k]) for k in ref_keys}
-    hyp_txt = {k: "".join((x.get("text") or "") for x in hyp_by[k]) for k in hyp_keys}
-    total_ref = sum(len(_norm_units(t)) for t in ref_txt.values())
-    if total_ref == 0:
-        return None
-    # 人数很少（会议通常 2-6 人），穷举全排列就是最优解，不必写匈牙利算法
-    n = max(len(ref_keys), len(hyp_keys))
-    if n > 7:
-        return None      # 7! 已是 5040，再大人数远超实际场景，放弃最优解
-    best = None
-    for perm in permutations(range(n)):
-        err = 0
-        for i, hk in enumerate(hyp_keys):
-            j = perm[i] if i < len(perm) else i
-            rk = ref_keys[j] if j < len(ref_keys) else None
-            h = _norm_units(hyp_txt.get(hk, ""))
-            r = _norm_units(ref_txt.get(rk, "")) if rk is not None else []
-            err += edit_distance(r, h)
-        if best is None or err < best:
-            best = err
-    return best / total_ref if best is not None else None
+    n = max(len(ref), len(hyp))
+    ref.extend([[]] * (n - len(ref)))
+    hyp.extend([[]] * (n - len(hyp)))
+    distances = [[edit_distance(r, h) for h in hyp] for r in ref]
+    rows, cols = linear_sum_assignment(distances)
+    if assignment is not None:
+        labels, predicted = list(ref_groups), list(hyp_groups)
+        assignment.update({labels[i]: predicted[j] for i, j in zip(rows, cols)
+                           if i < len(labels) and j < len(predicted)})
+    return sum(distances[i][j] for i, j in zip(rows, cols)) / total
+
+
+def overlap_metrics(ref, hyp):
+    """统计重叠发言里重复的连续文本和短插话的同人召回。无短句标注时不报满分。"""
+    from difflib import SequenceMatcher
+
+    mapping = {}
+    score = cpwer(ref, hyp, mapping)
+    # 只有文字、没有时间轴的预测仍可算 cpWER，但不能把重复数误报为零。
+    if any(s.get("spk") is None or s.get("start_ms") is None or s.get("end_ms") is None
+           or s["end_ms"] <= s["start_ms"] for s in [*ref, *hyp]):
+        return {"cpwer": score, "duplicate_units": None, "short_count": None, "short_recall": None}
+    short = [s for s in ref if 0 < s["end_ms"] - s["start_ms"] <= 2500
+             and 0 < len(_norm_units(s.get("text"))) <= 8
+             and any(t["spk"] != s["spk"] and t["start_ms"] < s["end_ms"]
+                     and s["start_ms"] < t["end_ms"] for t in ref)]
+    recovered = 0
+    for s in short:
+        words = _norm_units(s["text"])
+        for t in hyp:
+            if (s["spk"] not in mapping or t["spk"] != mapping[s["spk"]]
+                    or t["start_ms"] >= s["end_ms"] or t["end_ms"] <= s["start_ms"]):
+                continue
+            tokens = _norm_units(t.get("text"))
+            if any(tokens[i:i+len(words)] == words for i in range(len(tokens))):
+                recovered += 1
+                break
+    duplicate = 0
+    active = []
+    for row in sorted(hyp, key=lambda s: s["start_ms"]):
+        active = [other for other in active if other["end_ms"] > row["start_ms"]]
+        for other in active:
+            if row["spk"] != other["spk"]:
+                matches = SequenceMatcher(None, _norm_units(row.get("text")), _norm_units(other.get("text")),
+                                          autojunk=False).get_matching_blocks()
+                duplicate += sum(block.size for block in matches if block.size >= 4)
+        active.append(row)
+    return {"cpwer": score, "duplicate_units": duplicate, "short_count": len(short),
+            "short_recall": recovered / len(short) if short and score is not None else None}
 
 
 # ---------------- 取预测结果 ----------------
 
-def find_hyp_json(media: Path) -> Path:
-    """在素材同目录与 separated_out/<stem>/ 下找管线的转写结果"""
-    cands = []
-    for root in (media.parent, media.parent / "separated_out" / media.stem):
-        if root.is_dir():
-            cands += sorted(root.glob("转写结果*.json"))
-            cands += sorted(root.glob(f"{media.stem}*.json"))
-    for c in cands:
-        if "ref" not in c.name:
-            return c
-    return None
+def reference_media(ref):
+    """同时支持 clip.wav.ref.json 和 clip.ref.json，裸名多义时拒绝猜测。"""
+    from av_to_transcript_and_minutes import MEDIA_EXTS
+    stem = ref.name[:-len(".ref.json")]
+    exact = ref.with_name(stem)
+    if exact.suffix.lower() in MEDIA_EXTS and exact.is_file():
+        return exact
+    candidates = [p for p in ref.parent.iterdir() if p.stem == stem and p.is_file()
+                  and p.suffix.lower() in MEDIA_EXTS]
+    return candidates[0] if len(candidates) == 1 else None
 
 
-def load_hyp(path: Path):
-    """读管线产物：lines 里带 spk/start_ms/end_ms/text，正是 DER/CER/cpWER 需要的三项输入"""
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    lines = payload.get("lines") or []
-    segs = [{"start_ms": l.get("start_ms", 0), "end_ms": l.get("end_ms", 0),
-             "spk": l.get("spk_name") or l.get("spk"), "text": l.get("text") or ""}
-            for l in lines]
-    text = "".join(l.get("text") or "" for l in lines)
-    if not text and payload.get("text"):
-        text = payload["text"]
-    return segs, text
+def engine_args(extra_args):
+    """未明确选引擎时固定本地 Qwen，避免继承全局云端配置。"""
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--asr-engine", default="qwen", choices=("qwen", "aed", "auto", "cloud"))
+    args, rest = parser.parse_known_args(extra_args)
+    return args.asr_engine, rest
 
 
-def run_pipeline(media: Path, extra_args):
-    """跑一遍管线产出转写结果（--no-separate 让人声分离不参与评测速度）"""
-    cmd = [sys.executable, str(SCRIPT_DIR / "av_to_transcript_and_minutes.py"),
-           str(media), "--meeting", "--force"] + list(extra_args)
-    print(f"[跑管线] {' '.join(cmd)}")
-    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if r.returncode != 0:
-        print(f"[跑管线] 失败 (exit {r.returncode}):\n{(r.stderr or r.stdout or '')[-2000:]}")
-    return r.returncode == 0
+def check_prediction(payload, engine):
+    """同时核对用户所选引擎与实际加载的模型，auto 只允许本地路由。"""
+    models = {"aed": ("FireRedASR2-AED",), "qwen": ("Qwen3-ASR-",),
+              "cloud": ("qwen-audio-", "qwen3.8-omni-"), "auto": ("Qwen3-ASR-", "FireRedASR2-AED")}
+    runtime = payload.get("_runtime") or {}
+    if (payload.get("_engine") != engine or not (payload.get("engine") or "").startswith(models[engine])
+            or runtime.get("asr") != "inference"
+            or (engine != "cloud" and not runtime.get("device", "").startswith("cuda"))):
+        raise ValueError("实际识别模型、设备或推理状态与评测设置不符")
+
+
+def run_pipeline(media, extra_args, meeting=True):
+    """独占工作目录，直接消费本次命令的逐段响应，禁止回捞旧结果。"""
+    engine, extra = engine_args(extra_args)
+    cmd = [sys.executable, str(SCRIPT_DIR / "av_to_transcript_and_minutes.py"), str(media.resolve())]
+    if meeting:
+        cmd.append("--meeting")
+    env = dict(os.environ, PYTHONUTF8="1", AV2M_REQUIRE_GPU="1")
+    env.pop("VOICE_ASR_SCRIPT", None)
+    with tempfile.TemporaryDirectory(prefix="av2m-eval-") as tmp:
+        cmd += [*extra, "--asr-engine", engine, "--require-gpu", "--force",
+                "--json", "--include-transcript", "-o", tmp]
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           env=env, timeout=7200)
+    if r.returncode:
+        raise ValueError(f"管线退出 {r.returncode}，{r.stderr[-500:]}")
+    response = json.loads(r.stdout)
+    item, = response["items"]
+    runtime = item["runtime"]
+    if (not response["success"] or Path(item["source"]).resolve() != media.resolve()
+            or response["options"]["engine"] != engine or not response.get("transcript")
+            or not (response.get("gpu_check") or {}).get("device", "").startswith("cuda")):
+        raise ValueError("本轮素材、引擎、GPU 或逐段结果不匹配")
+    payload = dict(response["transcript"], _runtime=runtime, _engine=engine)
+    check_prediction(payload, engine)
+    return payload
+
+
+def prediction_key(media, extra_args):
+    from tools.run_state import file_hash, digest
+    engine, params = engine_args(extra_args)
+    dictionaries = [SCRIPT_DIR / d for d in ("hotwords.txt", "replace_dict.txt")]
+    for i, arg in enumerate(params):
+        if arg.partition("=")[0] in ("--replace-file", "--speaker-db"):
+            path = arg.partition("=")[2] or (params[i+1] if i+1 < len(params) else "")
+            if path:
+                dictionaries.append(Path(path))
+    return {"sha256": file_hash(media), "engine": engine,
+            "settings": digest([params, [file_hash(p) if p.is_file() else None for p in dictionaries]])}
+
+
+def prediction_path(media, key):
+    from tools.run_state import digest
+    return media.parent / "separated_out" / "benchmark" / (digest([media.name, key]) + ".json")
 
 
 def evaluate_one(media: Path, ref_path: Path, hyp_path=None, run=True, extra_args=()):
-    ref = json.loads(ref_path.read_text(encoding="utf-8"))
-    if hyp_path is None:
-        hyp_path = find_hyp_json(media)
-        if hyp_path is None and run:
-            run_pipeline(media, extra_args)
-            hyp_path = find_hyp_json(media)
-    if hyp_path is None or not Path(hyp_path).is_file():
-        return {"media": media.name, "error": "找不到转写结果，且管线未能产出"}
-    hyp_segs, hyp_text = load_hyp(Path(hyp_path))
-
-    result = {"media": media.name, "hyp": str(hyp_path)}
-    ref_text = ref.get("text")
-    if ref_text:
-        c = cer(ref_text, hyp_text)
-        result["cer"] = None if c is None else round(c, 4)
-    ref_segs = ref.get("speakers") or []
-    if ref_segs:
-        d, detail = der_from_segments(ref_segs, hyp_segs)
-        result["der"] = None if d is None else round(d, 4)
-        result["der_detail"] = detail
-        # 无容差对照：与 0.25s collar 版一起看，才分得清"更准"和"边界更粗"
-        d0, _ = der_from_segments(ref_segs, hyp_segs, collar=0.0)
-        result["der_nocollar"] = None if d0 is None else round(d0, 4)
-        c = cpwer(ref_segs, hyp_segs)
-        if c is not None:
-            result["cpwer"] = round(c, 4)
-        result["ref_speakers"] = len({str(s.get("spk")) for s in ref_segs})
-        result["hyp_speakers"] = len({str(s.get("spk")) for s in hyp_segs if s.get("spk") is not None})
+    from tools.run_state import digest, write_json
+    name = media.name if media else ref_path.name
+    result = {"media": name}
+    try:
+        ref = json.loads(ref_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(ref, dict) or not (ref.get("speakers") or ref.get("text")):
+            raise ValueError("标注缺少正文和说话人")
+        result["reference_sha256"] = digest(ref)
+        key = prediction_key(media, extra_args) if media and media.is_file() else None
+        if hyp_path is None:
+            if not key:
+                raise ValueError("无配对素材，或同名素材不唯一")
+            hyp_path = prediction_path(media, key)
+            if run:
+                payload = run_pipeline(media, extra_args)
+                if prediction_key(media, extra_args) != key:
+                    raise ValueError("评测过程中输入或词表发生变化")
+                payload["_benchmark"] = key
+                payload["_checksum"] = digest(payload)
+                hyp_path.parent.mkdir(parents=True, exist_ok=True)
+                write_json(hyp_path, payload)
+            else:
+                if not hyp_path.is_file():
+                    raise ValueError("无匹配的基准快照。旧版结果请用 --hyp 明确指定")
+                payload = json.loads(hyp_path.read_text(encoding="utf-8"))
+                if payload.get("_benchmark") != key:
+                    raise ValueError("快照与当前素材或参数不匹配")
+        else:
+            payload = json.loads(Path(hyp_path).read_text(encoding="utf-8-sig"))
+            if payload.get("_benchmark") and key and payload["_benchmark"] != key:
+                raise ValueError("指定的基准快照与素材或参数不匹配")
+            if extra_args and not payload.get("_benchmark"):
+                raise ValueError("旧预测未记录参数，不能与 --asr-extra 联用")
+        if not isinstance(payload, dict) or not any(k in payload for k in ("lines", "segments", "text")):
+            raise ValueError("预测文件没有转写字段")
+        if key and payload.get("_benchmark") == key:
+            check_prediction(payload, key["engine"])
+            if payload.get("_checksum") != digest({k:v for k,v in payload.items() if k != "_checksum"}):
+                raise ValueError("预测快照校验失败，请重新执行基准")
+        result.update(hyp=str(hyp_path), verified=bool(key and payload.get("_benchmark") == key),
+                      model=payload.get("engine"),
+                      engine=payload.get("_engine") or payload.get("engine"), sha256=(key or {}).get("sha256"),
+                      settings=(key or {}).get("settings"), device=(payload.get("_runtime") or {}).get("device"))
+        hyp_segs = [dict(s, spk=s.get("spk") if s.get("spk") is not None else s.get("spk_name"))
+                    for s in payload.get("lines") or []]
+        hyp_text = "".join(l.get("text") or "" for l in hyp_segs or payload.get("segments") or [])
+        hyp_text = hyp_text or payload.get("text") or ""
+        ref_text, ref_segs = ref.get("text"), ref.get("speakers") or []
+        missing = result["missing"] = {}
+        if ref_text and _norm_units(ref_text):
+            result["ref_units"] = len(_norm_units(ref_text))
+            result["edits"] = edit_distance(_norm_units(ref_text), _norm_units(hyp_text))
+            result["cer"] = round(result["edits"] / result["ref_units"], 4)
+        else:
+            missing["cer"] = "无参考全文"
+        if ref_segs:
+            for field, collar in (("der", 0.25), ("der_nocollar", 0)):
+                d, detail = der_from_segments(ref_segs, hyp_segs, collar)
+                if field == "der":
+                    result["der_detail"] = detail
+                if d is None:
+                    missing[field] = detail["reason"]
+                else:
+                    result[field] = round(d, 4)
+            overlap = overlap_metrics(ref_segs, hyp_segs)
+            c = overlap.pop("cpwer")
+            result.update(overlap)
+            if overlap["duplicate_units"] is None:
+                missing["duplicate_units"] = "缺少有效时间轴或说话人"
+            if overlap["short_recall"] is None:
+                missing["short_recall"] = "缺少可核对的短插话标注"
+            if c is not None:
+                result["cpwer"] = round(c, 4)
+            else:
+                missing["cpwer"] = "缺少逐段参考文本或说话人"
+            result["ref_speakers"] = len({str(s.get("spk")) for s in ref_segs})
+            result["hyp_speakers"] = len({str(s["spk"]) for s in hyp_segs if s["spk"] is not None})
+        else:
+            missing.update(dict.fromkeys(("der", "der_nocollar", "cpwer", "duplicate_units",
+                                          "short_recall"), "无分人标注"))
+        if not any(k in result for k in ("der", "cer", "cpwer")):
+            result["error"] = "没有可比指标"
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired) as exc:
+        result["error"] = str(exc)
     return result
 
 
 def aggregate(results):
-    """汇总：CER 按参考长度加权（短素材不该与长素材同权），DER 取平均"""
-    cer_num = cer_den = 0
-    dens = []
-    for r in results:
-        if r.get("cer") is not None:
-            dens.append(r["cer"])
-        if r.get("der") is not None:
-            pass
-    out = {"count": len(results), "failed": sum(1 for r in results if r.get("error"))}
-    if dens:
-        out["cer_mean"] = round(sum(dens) / len(dens), 4)
-        out["cer_min"] = round(min(dens), 4)
-        out["cer_max"] = round(max(dens), 4)
-    ders = [r["der"] for r in results if r.get("der") is not None]
-    if ders:
-        out["der_mean"] = round(sum(ders) / len(ders), 4)
-        out["der_min"] = round(min(ders), 4)
-        out["der_max"] = round(max(ders), 4)
-    # 无容差 DER：与 der_mean 的差值是"边界精度"的量尺，差值变大说明改动把边界弄粗了
-    d0s = [r["der_nocollar"] for r in results if r.get("der_nocollar") is not None]
-    if d0s:
-        out["der_nocollar_mean"] = round(sum(d0s) / len(d0s), 4)
-    cpw = [r["cpwer"] for r in results if r.get("cpwer") is not None]
-    if cpw:
-        out["cpwer_mean"] = round(sum(cpw) / len(cpw), 4)
+    """CER 按参考单位总数加权，分人指标保留逐文件均值。"""
+    valid = [r for r in results if not r.get("error")]
+    out = {"count": len(results), "failed": len(results)-len(valid)}
+    for key in ("cer", "der", "der_nocollar", "cpwer", "duplicate_units", "short_recall"):
+        data = [r for r in valid if r.get(key) is not None]
+        out[key + "_count"] = len(data)
+        if data:
+            values = [r[key] for r in data]
+            mean = sum(values) / len(values)
+            if key == "cer" and all(r.get("ref_units") for r in data):
+                mean = sum(r["edits"] for r in data) / sum(r["ref_units"] for r in data)
+            out[key + "_mean"] = round(mean, 4)
+            out[key + "_min"] = min(values)
+            out[key + "_max"] = max(values)
     return out
 
 
 def compare(old, new):
     """两份报告对比：只报变化量与方向，不替用户判断好坏阈值"""
+    def samples(report, metric):
+        return sorted((r["sha256"], r["reference_sha256"]) for r in report["results"]
+                      if not r.get("error") and r.get(metric) is not None)
+
+    comparable = all(rep.get("results") and all(r.get("sha256") and r.get("reference_sha256")
+                     for r in rep["results"] if not r.get("error")) for rep in (old, new))
     rows = []
-    for key, label, better in (("cer_mean", "CER", "lower"), ("der_mean", "DER", "lower")):
+    for key, label, better in (("cer_mean", "CER", "lower"), ("der_mean", "DER", "lower"),
+                               ("der_nocollar_mean", "DER(无容差)", "lower"), ("cpwer_mean", "cpWER", "lower"),
+                               ("duplicate_units_mean", "重复单元", "lower"), ("short_recall_mean", "短插话召回率", "higher")):
         a, b = (old.get("summary") or {}).get(key), (new.get("summary") or {}).get(key)
         if a is None or b is None:
             continue
+        metric = key.removesuffix("_mean")
+        if comparable and samples(old, metric) != samples(new, metric):
+            raise ValueError(f"{label} 的素材或标注集合不同，不能比较均值")
         delta = b - a
         if abs(delta) < 1e-4:
             verdict = "持平"
@@ -396,7 +512,8 @@ def main():
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description="转写/分离质量基准：DER（分离错误率）+ CER（字错误率）")
     ap.add_argument("target", nargs="?", help="素材文件、素材目录，或单份 .ref.json")
-    ap.add_argument("--hyp", help="已有转写结果 JSON（省略则自动查找或跑管线）")
+    ap.add_argument("--hyp", help="明确指定单份预测 JSON。默认重新执行本地 CUDA 管线")
+    ap.add_argument("--strict", action="store_true", help="有失败样本、未验证预测或无法计算的已标注指标则非零退出")
     ap.add_argument("--report", help="把评测报告写到该 JSON")
     ap.add_argument("--compare", help="与旧报告对比，输出变化量")
     ap.add_argument("--no-run", action="store_true", help="不跑管线，只比对已有产物")
@@ -410,41 +527,23 @@ def main():
         ap.error("需要指定素材文件、目录或 .ref.json（或使用 --selftest）")
 
     target = Path(args.target)
-    extra_args = args.asr_extra.split() if args.asr_extra else []
-    pairs = []   # (media, ref_path)
-
-    if target.is_file() and target.name.endswith(".ref.json"):
-        stem = target.name[: -len(".ref.json")]
-        for ext in (".m4a", ".mp3", ".wav", ".mp4", ".mkv", ".mov", ".flac", ".aac", ".ogg"):
-            cand = target.parent / (stem + ext)
-            if cand.is_file():
-                pairs.append((cand, target))
-                break
+    from av_to_transcript_and_minutes import split_asr_extra
+    extra_args = split_asr_extra(args.asr_extra or "")
+    if target.is_dir():
+        pairs = [(reference_media(ref), ref) for ref in sorted(target.rglob("*.ref.json"))]
         if not pairs:
-            print(f"[warn] 找不到与 {target.name} 对应的媒体文件，仅按 --hyp 比对", file=sys.stderr)
-            pairs.append((None, target))
-    elif target.is_dir():
-        for ref in sorted(target.rglob("*.ref.json")):
-            stem = ref.name[: -len(".ref.json")]
-            media = None
-            for ext in (".m4a", ".mp3", ".wav", ".mp4", ".mkv", ".mov", ".flac", ".aac", ".ogg"):
-                cand = ref.parent / (stem + ext)
-                if cand.is_file():
-                    media = cand
-                    break
-            if media is None:
-                print(f"[warn] {ref.name} 找不到对应媒体，跳过", file=sys.stderr)
-                continue
-            pairs.append((media, ref))
-        if not pairs:
-            sys.exit(f"{target} 下没有 *.ref.json 标注文件")
+            ap.error(f"{target} 下没有 *.ref.json 标注文件")
+    elif target.is_file() and target.name.endswith(".ref.json"):
+        pairs = [(reference_media(target), target)]
     else:
         ref = target.with_name(target.name + ".ref.json")
         if not ref.is_file():
             ref = target.with_suffix(".ref.json")
         if not ref.is_file():
-            sys.exit(f"找不到标注文件（期望 {ref.name}）。请先按脚本头部说明准备 .ref.json")
-        pairs.append((target, ref))
+            ap.error(f"找不到标注文件 {ref.name}")
+        pairs = [(target, ref)]
+    if args.hyp and len(pairs) != 1:
+        ap.error("--hyp 只允许比对单份标注")
 
     results = []
     for media, ref in pairs:
@@ -461,9 +560,11 @@ def main():
                 parts.append(f"DER {r['der']:.2%}")
                 if r.get("der_nocollar") is not None:
                     parts.append(f"DER(无容差) {r['der_nocollar']:.2%}")
-                if r.get("cpwer") is not None:
-                    parts.append(f"cpWER {r['cpwer']:.2%}")
                 parts.append(f"说话人 参考{r.get('ref_speakers')}/预测{r.get('hyp_speakers')}")
+            if r.get("cpwer") is not None:
+                parts.append(f"cpWER {r['cpwer']:.2%}")
+            if not r["verified"]:
+                parts.append("手工指定预测，来源未验证")
             print("  " + "  ".join(parts) if parts else "  无可比指标（标注缺 speakers 或 text）")
 
     summary = aggregate(results)
@@ -478,6 +579,8 @@ def main():
                 print(f"  {r['media']}: miss {d['miss_s']}s / 误报 {d['false_alarm_s']}s / "
                       f"混淆 {d['confusion_s']}s / 总时长 {d['total_s']}s")
 
+    if args.compare and args.report and Path(args.compare).resolve() == Path(args.report).resolve():
+        ap.error("不能覆盖参与比较的旧报告")
     out_path = args.report
     if out_path:
         Path(out_path).write_text(json.dumps(report, ensure_ascii=False, indent=2),
@@ -487,13 +590,27 @@ def main():
     if args.compare:
         old = json.loads(Path(args.compare).read_text(encoding="utf-8"))
         print(f"\n=== 与 {args.compare} 对比 ===")
-        rows = compare(old, report)
+        if any(not r.get("verified") or not r.get("reference_sha256") or r.get("error")
+               for rep in (old, report) for r in (rep.get("results") or [{}])):
+            print("对比含失败样本或未核验的旧数据，不能确认样本一致", file=sys.stderr)
+            if args.strict:
+                return 1
+        try:
+            rows = compare(old, report)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
         if not rows:
             print("  两份报告没有可对比的指标")
         for row in rows:
-            print(f"  {row['metric']}: {row['before']:.2%} → {row['after']:.2%} "
-                  f"({row['delta']:+.2%}) {row['verdict']}")
-    return 0
+            fmt = ".2f" if row["metric"] == "重复单元" else ".2%"
+            print(f"  {row['metric']}: {row['before']:{fmt}} → {row['after']:{fmt}} "
+                  f"({row['delta']:+{fmt}}) {row['verdict']}")
+    if args.strict and any(r.get("error") or not r.get("verified")
+                           or ("der_detail" in r and r.get("der") is None) for r in results):
+        print("严格模式未通过，请检查失败样本、预测来源和指标依赖", file=sys.stderr)
+        return 1
+    return int(summary["failed"] == summary["count"])
 
 
 if __name__ == "__main__":

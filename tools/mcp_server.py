@@ -97,6 +97,7 @@ if _PYDANTIC_OK:
         emotion: bool = Field(False, description="标注每段语音的情绪")
         denoise: bool = Field(False, description="人声增强前处理，适用嘈杂或带背景音乐的素材")
         split_channels: bool = Field(False, description="按声道拆分后分别转写，适用双轨录音")
+        reconcile_overlap: bool = Field(False, description="实验性中文会议抢话校对，需要 CUDA、pyannote 和本地识别")
         require_gpu: bool = Field(False, description="CUDA 实测失败时停止")
         auto_separate: bool = Field(False, description="按信噪比判断纯音频是否需要分离")
         no_separate: bool = Field(False, description="跳过人声/背景音分离，纯人声素材可省大量时间")
@@ -142,6 +143,9 @@ if _PYDANTIC_OK:
                 raise ValueError("auto_separate 与 no_separate 互斥")
             if self.meeting and self.no_diarize:
                 raise ValueError("meeting 与 no_diarize 互斥：--meeting 需要说话人分离产出说话人标签")
+            if self.reconcile_overlap and (not self.meeting or self.split_channels
+                                           or self.diarize_engine == "campp" or self.asr_engine == "cloud"):
+                raise ValueError("reconcile_overlap 仅支持本地会议、pyannote 和非分声道输入")
             lo, hi = self.min_speakers, self.max_speakers
             if lo and hi and lo > hi:
                 raise ValueError(f"min_speakers({lo}) 不能大于 max_speakers({hi})")
@@ -159,6 +163,7 @@ _BOOL_FLAGS = {
     "denoise": "--denoise", "split_channels": "--split-channels",
     "no_separate": "--no-separate", "require_gpu": "--require-gpu",
     "auto_separate": "--auto-separate",
+    "reconcile_overlap": "--reconcile-overlap",
 }
 _VALUE_FLAGS = {
     "diarize_engine": "--diarize-engine", "num_speakers": "--num-speakers",
@@ -1073,11 +1078,11 @@ def build_server():
             # 没给原文时评测会大量误判「编造数字」，明确要求补齐
             raise ValueError("eval_minutes 需要 source 参数（原始转写稿路径），"
                              "否则数字溯源类指标全部失真")
-        rep = minutes_eval.evaluate(Path(minutes), Path(source).read_text(
-            encoding="utf-8", errors="replace"))
+        from minutes_quality import read_source_text
+        rep = minutes_eval.evaluate(Path(minutes), read_source_text(Path(source)))
         rc = int(gate and rep["verdict"] != "pass")
         log = minutes_eval.render_report(rep)
-        failed = [k for k, ok in (rep.get("checks") or {}).items() if not ok]
+        failed = [k for k, ok in (rep.get("checks") or {}).items() if ok is False]
         return MinutesEvalOut(exit_code=rc, verdict=rep.get("verdict"),
                               metrics=rep.get("metrics"), failed_checks=failed,
                               unjudged=rep.get("unjudged") or [], output=log)

@@ -17,6 +17,7 @@ funasr>=1.1,<2.0          # VAD 切段 / cam++ 声纹 / ct-punc 标点 / fa-zh �
 librosa                   # 音频重采样
 soundfile                 # wav 读写
 numpy
+scipy                     # 多人转写基准的最优匹配
 scikit-learn              # 声纹层次聚类（cam++ 引擎）
 opencc-python-reimplemented  # 繁→简转换（默认启用）
 

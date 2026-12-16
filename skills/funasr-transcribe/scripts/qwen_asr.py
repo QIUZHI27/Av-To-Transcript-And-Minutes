@@ -219,7 +219,10 @@ def scrub_units(units, log=print):
     """统一兜底：短段含外来字符的替换为「嗯。」，返回替换段数"""
     n = 0
     for u in units:
-        u["text"], hit = scrub_foreign_filler(u.get("text") or "")
+        original = u.get("text") or ""
+        u["text"], hit = scrub_foreign_filler(original)
+        if hit:
+            u["raw_text"] = original
         n += 1 if hit else 0
     if n:
         log(f"[5a] 碎段外语兜底: {n} 段替换为「嗯。」（碎段单独识别缺上下文导致语种误判）")
@@ -2103,7 +2106,7 @@ def _share_wespeaker_frames(pipe, stats):
 
 
 def run_pyannote(src, device, num_speakers=None, min_speakers=None, max_speakers=None,
-                 chunk_s=None, overlap_s=None, shared_stats=None, cuda_batch=True):
+                 chunk_s=None, overlap_s=None, shared_stats=None, cuda_batch=True, exclusive=None):
     """pyannote 说话人分离（community-1 全套本地模型）。
 
     返回 (turns, overlaps)：
@@ -2307,6 +2310,10 @@ def run_pyannote(src, device, num_speakers=None, min_speakers=None, max_speakers
                 next_gid += 1
                 mapping[spk] = gid
             global_turns.append((s_ms, e_ms, gid))
+
+        if exclusive is not None:
+            from overlap_review import exclusive_chunk
+            exclusive.extend(exclusive_chunk(dia, mapping, base_ms, keep_from))
 
         # 累积声纹：把本块各段的向量挂到它最终归属的全局标签上
         for i, (s_ms, e_ms, spk) in enumerate(raw):
@@ -2670,6 +2677,8 @@ def run_single(argv=None):
                     help="把本次识别到的说话人声纹写入 --speaker-db 指定的库(同名覆盖;auto 模式自动保存,无需此参)")
     ap.add_argument("--speaker-db-threshold", type=float, default=0.75,
                     help="声纹库命中阈值(余弦相似度,默认 0.75;同人被认成新人的话调低)")
+    ap.add_argument("--reconcile-overlap", action="store_true",
+                    help="实验性抢话去重，仅 CUDA 本地会议与 pyannote；不改原始时间轴")
     ap.add_argument("--device", default=None,
                     help="推理设备,默认自动选(cuda 可用则 cuda:0,否则 cpu);无 N 卡或装的是 CPU 版 torch 时自动走 cpu")
     ap.add_argument("--job-config", default=None,
@@ -2704,6 +2713,9 @@ def run_single(argv=None):
             pass  # torch 未装=只能走纯云端通道（omni/filetrans）
     if os.getenv("AV2M_REQUIRE_GPU") == "1" and not str(args.device).startswith("cuda"):
         sys.exit("已要求 GPU，当前转写进程未取得 CUDA 设备")
+    if args.reconcile_overlap and (not args.diarize or args.diarize_engine != "pyannote"
+                                   or args.engine == "cloud" or not str(args.device).startswith("cuda")):
+        ap.error("--reconcile-overlap 需要本地 CUDA、--diarize 和 --diarize-engine pyannote")
     if str(args.device).startswith("cuda"):
         import torch
         torch.cuda.init()
@@ -3108,6 +3120,7 @@ def run_single(argv=None):
     if not pipeline:
         audio = preloaded_audio if preloaded_audio is not None else librosa.load(src, sr=16000, mono=True)[0]
     overlaps = []
+    exclusive = [] if args.reconcile_overlap else None
     if args.diarize_engine == "pyannote":
         # pyannote 路径：分割模型原生给出「片段+说话人」，跳过 VAD/声纹聚类链
         dia_start = time.perf_counter()
@@ -3120,7 +3133,7 @@ def run_single(argv=None):
                 chunk_s=args.pyannote_chunk_s,
                 overlap_s=args.pyannote_overlap_s,
                 shared_stats=runtime if defer_qwen and not args.no_shared_frames else None,
-                cuda_batch=not args.no_pyannote_batch)
+                cuda_batch=not args.no_pyannote_batch, exclusive=exclusive)
             runtime["diarization_s"] = round(time.perf_counter() - dia_start, 3)
             return result
 
@@ -3146,7 +3159,8 @@ def run_single(argv=None):
             sys.exit("pyannote 未检测到语音")
         if defer_qwen:
             model, processor, load_s = load_model(args.device)
-            log(f"[ASR] QWEN 已加载到 {args.device} ({load_s:.1f}s)")
+            log(f"[ASR] QWEN 已加载到 {args.device} ({load_s:.1f}s)" if load_s
+                else f"[ASR] 复用常驻 QWEN {args.device}")
         spk_ids, segments, labels = {}, [], []
         for s, e, spk in turns:
             if spk not in spk_ids:
@@ -3385,9 +3399,40 @@ def run_single(argv=None):
         print(f"{label} [{mm1:02d}:{ss1:02d}-{mm2:02d}:{ss2:02d}] {text}")
         lines.append({"spk": u["spk"], "spk_name": u["spk_name"], "start_ms": s_ms, "end_ms": e_ms,
                       "text": text, "language": u.get("language"),
+                      **({"raw_text": u["raw_text"]} if "raw_text" in u else {}),
                       **({"confidence": u["confidence"]} if u.get("confidence") is not None else {}),
                       **({"silent": True} if u.get("silent") else {}),
                       **({"speech_confirmed": True} if u.get("speech_confirmed") else {})})
+
+    if args.reconcile_overlap:
+        from overlap_review import candidates, review
+        indexes = candidates(lines, overlaps)
+        stats = {"candidates": len(indexes), "modified": 0, "exclusive_spans": len(exclusive)}
+        runtime["overlap_review"] = stats
+        # 对齐选择独立于字幕开关及其缓存键。没有可靠对齐证据的区间保持原样。
+        if indexes and exclusive and unit_files and len(lines) == len(unit_files):
+            try:
+                from funasr import AutoModel
+                aligner = AutoModel(model="fa-zh", device=args.device, disable_update=True)
+                stats["device"] = str(next(aligner.model.parameters()).device)
+                if not stats["device"].startswith("cuda"):
+                    raise RuntimeError("抢话对齐没有使用 CUDA")
+                stamp_rows = align_batch(aligner, [unit_files[i] for i in indexes],
+                                         [lines[i]["text"] for i in indexes])
+                mapped = [(a, b, spk_ids[g]) for a, b, g in exclusive if g in spk_ids]
+                edits = review(lines, overlaps, mapped, dict(zip(indexes, stamp_rows)))
+                stats["aligned"] = sum(bool(row["ts"]) for row in stamp_rows)
+                stats["modified"] = len(edits)
+                for i, text in edits.items():
+                    lines[i]["review_text"] = text
+            except (ImportError, RuntimeError, OSError, ValueError, TypeError, KeyError, MemoryError,
+                    AttributeError, StopIteration, AssertionError) as exc:
+                stats["fallback"] = type(exc).__name__
+                log(f"[降级] 抢话校对失败（{type(exc).__name__}），保留原文")
+            finally:
+                aligner = None
+                gc_cuda()
+        log(f"[抢话校对] {stats}")
 
     emotions = analyze_emotion(audio_path, args.device) if args.emotion else None
     if emotions:

@@ -1036,7 +1036,7 @@ def _fmt_ts(ms) -> str:
 _CJK_FILLER_CHARS = "嗯啊哦呃唉呀诶嘛噢哎欸哪吧呢哈嘿額额"
 # 低信息口头语：整块等于其中之一才丢，不做子串匹配（「就是说」出现在长句里是正常表达）
 _LOW_INFO_FRAGMENTS = frozenset({
-    "就是", "那么", "这个", "然后", "对", "对呀", "好", "是的", "所以说",
+    "就是", "那么", "这个", "然后", "所以说",
     "反正就是说", "然后呢", "就是说", "这个呢", "嗯嗯", "嗯哼", "那个",
 })
 # 中文素材里出现这些字符区段，基本都是把语气词/杂音误识别成外语的幻觉。
@@ -1071,21 +1071,21 @@ def is_noise_text(text: str) -> bool:
 def _noise_kind(text: str):
     """噪声分类，决定这块该怎么处置；不是噪声返回 None。
 
-    「直接丢」与「可内联」必须分开：外语幻觉（「うん。」「Ừ.」）是识别错误，
-    丢掉就对了；而「嗯。」「对。」是真实的应答，信息量为零但**归属有意义**——
-    王总在阮总说话时插了一声「嗯」，读者该看到这声应答属于谁。
-    一刀切丢掉会把所有插话变成沉默，成稿比原来更失真。
+    区分已知的外语应答音、可内联的语气词和有实际含义的回答。
+    例如「嗯。」可以内联到前一段，「对。」和「好。」必须保留。
     """
     core = re.sub(r"^#+\s*", "", (text or "").strip()).strip("。，、！？…·~～ 　")
     if not core:
         return "empty"
-    if _FOREIGN_RANGES.search(core):
+    # 缩写、专名和混合语种的长句都可能是有效回答。只过滤已知应答音。
+    if _FOREIGN_RANGES.search(core) and core.rstrip(".!?").casefold() in {
+            "うん", "ええ", "네", "어", "ừ", "อือ"}:
         return "hallucination"
-    # 纯拉丁字母的短块（"# Ah!" "Mhm." 之类），中文素材里同属幻觉。
+    # “ERP”“OK”一类短回答不能按字数丢掉。
     # 判断前先剥掉 # 标记与标点——「# Ah # ah.」去掉符号后是「Ah  ah」，
     # 只按原串匹配会漏进成稿（实测残留过）。
     latin = re.sub(r"[#\s.!?'\",~-]+", "", core)
-    if latin and len(latin) <= 4 and latin.isascii() and latin.isalpha():
+    if latin.casefold() in {"ah", "ahah", "uh", "um", "mhm", "hmm"}:
         return "hallucination"
     # 去标点后什么都不剩：整块只有符号
     if not re.sub(r"[\W_]+", "", core):
@@ -1151,17 +1151,17 @@ def build_turns(lines, merge_gap_ms: int = TURN_MERGE_GAP_MS,
          同时消掉一次视觉换行；条件苛刻（又短又快），宁可漏折不可错折
       ③ 同一发言人的相邻块合并成一个大发言块
 
-    返回 [{"spk", "name", "start_ms", "end_ms", "text", "inline"}...]。
-    inline 记录被内联的插话条数，供调用方统计。
+    inline 记录内联的插话数，origins 记录每条发言在最终文本中的起始偏移和原始行号。
     """
     items = []
-    for l in lines or []:
-        text = (l.get("text") or "").strip()
+    for index, l in enumerate(lines or []):
+        text = ((l.get("raw_text") if not drop_noise else None) or l.get("text") or "").strip()
         if not text:
             continue
         # 先清语气词再判噪声：「嗯，那么。」清完是「那么。」，才够格当噪声丢掉；
         # 反过来先判后清，这种块会漏过过滤、最后以「那么。」单独占一段（实测 4 例）
-        text = strip_fillers(text)
+        if drop_noise:
+            text = strip_fillers(text)
         kind = _noise_kind(text) if drop_noise else None
         if kind in ("hallucination", "empty", "fragment"):
             continue
@@ -1171,7 +1171,7 @@ def build_turns(lines, merge_gap_ms: int = TURN_MERGE_GAP_MS,
             "spk": l.get("spk"),
             "name": l.get("spk_name") or f"说话人{l.get('spk')}",
             "start_ms": start, "end_ms": end,
-            "text": text, "inline": 0, "filler": is_filler,
+            "text": text, "inline": 0, "filler": is_filler, "origins": [(0, index)],
             # 「短」之外还要「说完且无内部停顿」才够格当插话：被打断的半句
             # （「但是呢，他们两。」）不算应答，带逗号说明话没说完。
             # 纯语气应答天然满足这些条件，单独放行。
@@ -1181,6 +1181,17 @@ def build_turns(lines, merge_gap_ms: int = TURN_MERGE_GAP_MS,
                        and not re.search(r"[，、；：]", text))),
         })
 
+    if not drop_noise and merge_gap_ms == 0:
+        return items
+
+    def append_turn(prev, item, inline=False):
+        # 跨段保留原始行号及其在成稿中的起点，避免同文异人串标。
+        offset = len(prev["text"])
+        prev["origins"].extend((offset + pos, idx) for pos, idx in item["origins"])
+        prev["text"] += f"〔{item['name']}：{item['text']}〕" if inline else item["text"]
+        prev["end_ms"] = max(prev["end_ms"], item["end_ms"])
+        prev["inline"] += item["inline"] + int(inline)
+
     folded = []
     for i, it in enumerate(items):
         prev = folded[-1] if folded else None
@@ -1188,18 +1199,16 @@ def build_turns(lines, merge_gap_ms: int = TURN_MERGE_GAP_MS,
         if it["short"] and prev is not None:
             # A：与前一块同一人 → 直接并进去，不当插话
             if prev["spk"] == it["spk"] and it["start_ms"] - prev["end_ms"] <= merge_gap_ms:
-                prev["text"] += it["text"]
-                prev["end_ms"] = max(prev["end_ms"], it["end_ms"])
+                append_turn(prev, it)
                 continue
             # B：异人短应答，且后一块回到 prev 的发言人 → 内联，不打乱发言主线。
             # 判据用起点而非终点：prev 可能是前一阶段刚合并出来的大块，end_ms 已被
             # 拉长到远超插话的位置（实测 43s 的块 end=43147，插话 end=42404），
             # 拿 end_ms 比会让条件恒假、插话全部漏折。
-            if (nxt is not None and prev["spk"] == nxt["spk"]
-                    and it["start_ms"] >= prev["start_ms"]):
-                prev["text"] += f"〔{it['name']}：{it['text']}〕"
-                prev["inline"] += 1
-                prev["end_ms"] = max(prev["end_ms"], it["end_ms"])
+            if (nxt is not None and prev["spk"] == nxt["spk"] != it["spk"]
+                    and prev["start_ms"] <= it["start_ms"] <= prev["end_ms"] + merge_gap_ms
+                    and nxt["start_ms"] - it["end_ms"] <= merge_gap_ms):
+                append_turn(prev, it, inline=True)
                 continue
         folded.append(it)
 
@@ -1208,14 +1217,9 @@ def build_turns(lines, merge_gap_ms: int = TURN_MERGE_GAP_MS,
         prev = merged[-1] if merged else None
         if (prev is not None and prev["spk"] == it["spk"]
                 and it["start_ms"] - prev["end_ms"] <= merge_gap_ms):
-            prev["text"] += it["text"]
-            prev["end_ms"] = max(prev["end_ms"], it["end_ms"])
-            prev["inline"] += it["inline"]
+            append_turn(prev, it)
         else:
             merged.append(it)
-    # 语气词已在入列表时清过一遍；合并会拼接新边界，所以末尾再清一次
-    for it in merged:
-        it["text"] = strip_fillers(it["text"])
     return merged
 
 
@@ -1266,23 +1270,17 @@ def meeting_md(payload: dict, stem: str, low_conf: float = None,
     `[mm:ss] 名字：文本`，续段是缩进段落——下游纪要校验器按这个前缀抓发言人归属，
     形态不变才不会打断提炼链路。
     """
-    # 置信度按原始逐句块记录：合并后只剩发言块，标在整块末尾没有意义，
-    # 所以先把低置信块的文本挑出来，合并完再看发言块里是否含它们
-    low_texts = set()
-    if low_conf is not None:
-        for l in payload.get("lines") or []:
-            t = (l.get("text") or "").strip()
-            if t and l.get("confidence") is not None and float(l["confidence"]) < low_conf:
-                low_texts.add(t)
-
-    turns = build_turns(payload.get("lines") or [], merge_gap_ms=merge_gap_ms,
+    lines = payload.get("lines") or []
+    low_ids = {i for i, row in enumerate(lines) if low_conf is not None
+               and row.get("confidence") is not None and float(row["confidence"]) < low_conf}
+    turns = build_turns(lines, merge_gap_ms=merge_gap_ms,
                         drop_noise=drop_noise)
     body = []
     for tn in turns:
         text = tn["text"]
         # 长发言按句切成多段：单块超过阈值时首段带标签，其余续段独立成段。
         # 不切的话 1000 字以上的发言块会糊成一片，读者定位不到中途的内容。
-        sents = _split_sentences(text)
+        sents = _split_sentences(text) if drop_noise else [text]
         paras, cur = [], ""
         for s in sents:
             if cur and len(cur) + len(s) > READABLE_PARA_CHARS:
@@ -1292,11 +1290,13 @@ def meeting_md(payload: dict, stem: str, low_conf: float = None,
                 cur += s
         if cur:
             paras.append(cur)
-        mark = "　【待校对】" if any(t in text for t in low_texts) else ""
-        head = f"[{_fmt_ts(tn['start_ms'])}] {tn['name']}：{paras[0] if paras else ''}"
-        body.append(head + mark)
-        for p in paras[1:]:
-            body.append(p)
+        positions = {pos for pos, idx in tn["origins"] if idx in low_ids}
+        offset = 0
+        for i, p in enumerate(paras):
+            mark = "　【待校对】" if any(offset <= pos < offset + len(p) for pos in positions) else ""
+            head = f"[{_fmt_ts(tn['start_ms'])}] {tn['name']}：" if not i else ""
+            body.append(head + p + mark)
+            offset += len(p)
     joined = "\n\n".join(body) if body else "（未检测到语音）"
     # 原文只放发言本体，不带「发言概览」统计块（2026-12-07 用户裁决）。
     # 概览里的段数/占比/重叠时长属于分析结论，混在逐字原文里会让读者把统计
@@ -1382,11 +1382,18 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
                   file=sys.stderr)
     if payload is None:
         payload = call_asr(vocals_asr, opts, force)
+    # 缓存一直保留常规轨。只有可读稿和相应的逐段响应使用有证据的抢话校对。
+    for line in payload.get("lines") or []:
+        if opts.get("raw_transcript") and "raw_text" in line:
+            line["text"] = line.pop("raw_text")
+        elif not opts.get("raw_transcript") and "review_text" in line:
+            line["unreviewed_text"] = line["text"]
+            line["text"] = line.pop("review_text")
     payload = state.correct(payload, opts.get("corrections"))
     if opts.get("include_transcript"):
         # 交付本次改名、纠错和声道合并后的内容，不让调用方猜识别缓存文件名。
         opts["runtime"]["transcript"] = {
-            key: payload[key] for key in ("lines", "segments", "speakers", "overlaps", "text")
+            key: payload[key] for key in ("schema_version", "engine", "lines", "segments", "speakers", "overlaps", "text")
             if key in payload}
     if (opts.get("corrections") or opts.get("split_channels")) and payload.get("sentences"):
         write_cached_subtitles(payload["sentences"], opts, stem_dir, vocals_asr.stem)
@@ -1586,7 +1593,7 @@ def separate_one(media: Path, out_dir: Path, force: bool, do_asr: bool = True,
                            opts.get("topic"))
     stamp = stem_dir / (".av-job-" + state.digest(out_stem)[:20] + ".json")
     previous = state.read_state(stamp)
-    job = state.job_key(opts)
+    job = state.job_key(dict(opts, meeting=meeting))
     opts["_output"] = out_stem
     opts["_refresh"] = previous.get("job") != job
     requested = ["." + key for key in ("srt", "vtt", "rttm") if opts.get(key)]
@@ -1839,6 +1846,8 @@ def _main():
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description="音视频全自动批量（拆轨 + 人声分离 + 说话人分离转写 → 转写文稿 / 结构化总结）")
     ap.add_argument("input", nargs="?", help="视频/音频文件或包含它们的文件夹（--watch 时可省略）")
+    ap.add_argument("--also-file", type=Path, action="append", default=[], metavar="FILE",
+                    help="与首个文件共用一次 Word 交付进程，可重复指定，仅处理明确选中的文件")
     ap.add_argument("--watch", metavar="DIR", default=None,
                     help="目录监视模式：持续扫 DIR，发现新素材（大小稳定后）自动跑完整管线；"
                          "本进程只做投递，实际转写起子进程。幂等由管线自身的完成判定与缓存键保证")
@@ -1859,6 +1868,8 @@ def _main():
                          "mdx_extra 更强但可能引入伪影。换模型会按新模型重跑分离")
     ap.add_argument("--meeting", action="store_true",
                     help="产出会议原文（带时间戳；默认产出转写文稿。转写恒带说话人分离）")
+    ap.add_argument("--reconcile-overlap", action="store_true",
+                    help="试验性中文抢话校对，需本地引擎、GPU、--meeting 和 pyannote")
     ap.add_argument("--raw-transcript", action="store_true",
                     help="会议原文保留逐句粒度（不合并发言块、不过滤语气词与外语幻觉）。"
                          "默认会把同一人连续发言合并成块、内联极短插话、丢弃纯语气块，"
@@ -2000,6 +2011,10 @@ def _main():
         emit_error(args.json_out, EXIT_CONFLICT, "--docx-only 不能与跳过转写、字幕、RTTM、平铺、日志或缓存淘汰合用")
         return EXIT_CONFLICT
     extra_draft = args.companion_docx or args.companion_md
+    if args.also_file and (not args.docx_only or not args.input or args.watch or extra_draft
+                           or args.include_transcript or Path(args.input).is_dir()):
+        emit_error(args.json_out, EXIT_CONFLICT, "--also-file 仅用于多文件 --docx-only，不支持附稿或单份原文响应")
+        return EXIT_CONFLICT
     if extra_draft:
         if not args.docx_only or not args.input or args.watch or not Path(args.input).is_file():
             emit_error(args.json_out, EXIT_CONFLICT, "附稿需要 --docx-only 和单个素材文件")
@@ -2059,17 +2074,19 @@ def _main():
     if not args.input:
         ap.error("缺少输入：请给出文件/文件夹，或用 --watch DIR 进入监视模式")
     src = Path(args.input)
-    if not src.exists():
+    if not src.exists() and not args.also_file:
         emit_error(args.json_out, EXIT_INPUT_MISSING, f"输入不存在：{src}")
         return EXIT_INPUT_MISSING
     out_dir = Path(args.output) if args.output else (
-        src.parent / "separated_out" if src.is_file() else src / "separated_out")
+        src.parent / "separated_out" if src.is_file() or args.also_file else src / "separated_out")
 
     # 缓存淘汰放在最前：先腾出空间再干活，避免长素材跑到一半才发现盘满。
     if args.cache_max_age is not None or args.cache_max_size:
         prune_cache_dir(out_dir, args.cache_max_age, args.cache_max_size)
 
-    if src.is_file():
+    if args.also_file:
+        medias = list(dict.fromkeys(p.resolve() for p in [src, *args.also_file]))
+    elif src.is_file():
         if src.suffix.lower() not in MEDIA_EXTS:
             emit_error(args.json_out, EXIT_USAGE, f"不支持的文件类型：{src.suffix}")
             return EXIT_USAGE
@@ -2104,6 +2121,13 @@ def _main():
             diarize_engine = None
     else:
         diarize_engine = args.diarize_engine
+    if args.reconcile_overlap:
+        if (not args.meeting or args.asr_engine == "cloud" or diarize_engine != "pyannote"
+                or args.split_channels or args.no_asr):
+            emit_error(args.json_out, EXIT_CONFLICT,
+                       "--reconcile-overlap 需要 --meeting、本地识别和 pyannote，不支持分声道")
+            return EXIT_CONFLICT
+        args.require_gpu = True
     # auto 持久化文件：声纹库仍放输出目录（跨素材共享）；纠错词典与热词表改放管线根目录固定位置
     # 项目级词表跨素材复用。
     speaker_db_arg = str(out_dir / "speaker_db.json") if args.speaker_db == "auto" else args.speaker_db
@@ -2171,6 +2195,8 @@ def _main():
             extra += ["--itn-backend", args.itn_backend]
     if args.emotion:
         extra.append("--emotion")
+    if args.reconcile_overlap:
+        extra.append("--reconcile-overlap")
     if args.align_engine and args.align_engine != "auto":
         # 对齐后端只影响字幕，不进缓存键（否则换后端要重转），但补字幕通道要用
         extra += ["--align-engine", args.align_engine]
@@ -2250,6 +2276,8 @@ def _main():
         runtime = {}
         delivered = []
         try:
+            if args.also_file and (not v.is_file() or v.suffix.lower() not in MEDIA_EXTS):
+                raise ValueError(f"找不到文件或不支持的素材类型：{v.name}")
             direct = args.no_separate or args.split_channels
             if args.auto_separate and not direct and v.suffix.lower() in AUDIO_EXTS:
                 snr = estimate_snr_db(v)

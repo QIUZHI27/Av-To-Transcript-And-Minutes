@@ -20,11 +20,13 @@
 python av_to_transcript_and_minutes.py <视频/音频文件或文件夹> [-o 输出目录] [--meeting] [--srt] …
 ```
 
-v2.17.0 ｜ Windows / Linux / macOS ｜ Python 3.10+ ｜ FFmpeg 需在 PATH
+v2.18.0 ｜ Windows / Linux / macOS ｜ Python 3.10+ ｜ FFmpeg 需在 PATH
 
 ## Windows 本地使用
 
-双击根目录的 **会议转写.cmd** 选择音视频，或把文件、文件夹拖到脚本上。多选文件依次处理，目录输入共用一次管线运行。桌面入口默认用 `--docx-only`，只向素材旁的 `separated_out` 交付原文 Word。每份素材使用独立临时目录，交付后自动清理音轨、识别 JSON、排版底稿等文件，不写日志或清单。旧文件保留，同名另存。原文由项目内置的 Word 工具生成，保留时间戳、说话人和发言内容。
+双击根目录的 **会议转写.cmd** 选择音视频，或把文件、文件夹拖到脚本上。多选时按输出目录分组，同组文件在一个进程内依次处理，复用 Qwen 模型。只处理所选文件，单个失败后继续。显式拖入目录才扫描目录。
+
+桌面入口默认用 `--docx-only`，只向素材旁的 `separated_out` 交付原文 Word。每份素材使用独立临时目录，交付后自动清理音轨、识别 JSON、排版底稿等文件，不写日志或清单。旧文件保留，同名另存。原文由项目内置的 Word 工具生成，保留时间戳、说话人和发言内容。
 
 用户指定总结稿或纪要时，Agent 阅读原文后撰写并审核，根据内容决定标题层级、重点、列表和表格。短结论可以直接成段，对照数据可用表格，不强制套用章节。桌面入口本身只转写，不调用模型代写附稿。
 
@@ -187,7 +189,9 @@ python av_to_transcript_and_minutes.py 会议录音.m4a --meeting
 | 参数 | 说明 |
 | --- | --- |
 | `--meeting` | 产出会议原文而非普通转写文稿 |
-| `--raw-transcript` | 会议原文保留逐句粒度（不合并发言块、不过滤语气词与外语幻觉）；默认输出可读版 |
+| `--raw-transcript` | 保留逐句粒度、语气词和独立应答，跳过抢话校对。旧缓存没有保留清洗前的文字时，需要加 `--force` 重新识别才能回查 |
+| `--also-file 文件` | 与 `--docx-only` 同用，可重复传入选中的文件。多文件模式不接收单份附稿或 `--include-transcript` |
+| `--reconcile-overlap` | 实验性中文会议抢话校对，默认关闭。需 CUDA、本地识别、`--meeting` 和 pyannote，不支持分声道 |
 | `--no-diarize` | 单人素材跳过说话人分离，与 `--meeting` 互斥 |
 | `-o` / `--output` | 输出目录，默认输入旁 `separated_out/` |
 | `--asr-engine qwen\|aed\|auto\|cloud` | 识别引擎 |
@@ -249,11 +253,19 @@ python av_to_transcript_and_minutes.py 会议录音.m4a --meeting
 
 - 同一发言人、间隔 2.5 秒内的连续语句合并成一块，只有说话人真正换人才起新行
 - 极短应答（≤8 字、≤2.5 秒、说完且无内部停顿）内联进前一段，形如 `〔王总：嗯。〕`——保留归属，不打断主线
-- 纯语气块与外语幻觉块（`うん。`/`Ừ.`/`# Ah!`）不进成稿；句首语气词（`啊，他联系了我`）清掉，句中保留
+- 过滤纯语气块和已知的外语应答音。保留 `ERP`、`OK`、好、对及含外语专名的长句。校对标记跟随原始段号，同文异人不会相互影响
 - 时间戳超过 1 小时自动带小时位（`1:52:09`），1 小时内保持 `52:09`
 - 单个发言块超过 200 字按句切段，续段不带时间戳前缀
 
-实测 1 小时 52 分的双人通话：1017 个逐句块压缩到 263 个发言块（3.9 倍），成稿从 25 页降到 11 页，5.1% 的外语幻觉块清零。需要逐句回查原始识别结果时加 `--raw-transcript`。
+要试用抢话校对，可运行以下命令。
+
+```bash
+python av_to_transcript_and_minutes.py 录音.wav --meeting --asr-engine qwen --diarize-engine pyannote --reconcile-overlap
+```
+
+程序只给重叠发言做 fa-zh 逐字对齐。两路连续相同的中文超过 8 字、字时段重合、独占时间轴在两路上均有至少 80% 的有效发音时长指向同一人时，才考虑删去另一人的完整重复分句。短应答、检测到的反对意见、某人仅有的发言及证据不足的片段均保留。它不能补回识别遗漏的声音。实际会议请抽听复核。
+
+开关使用独立识别缓存。只调整可读稿和相应的逐段响应，保留原始分离、重叠区间、字幕和 RTTM。`--json --include-transcript` 结果里的变更行带有 `unreviewed_text`，可回看处理前的内容。
 
 自动编号与发言块合并不改变 `[mm:ss] 名字：文本` 这个首行形态，纪要提炼链路（`meeting-notes-expert`）与 `tools/speaker_timeline.py` 都按它解析，无需改动。
 
@@ -396,7 +408,7 @@ MCP 暴露 10 个工具，覆盖从投递到验收的完整链路：
 
 三个设计要点：
 
-- **参数自描述**。`transcribe_start` 的 `options` 是 Pydantic 模型，24 个字段的类型与合法枚举值全部进 `inputSchema`，`additionalProperties: false`。agent 拼错参数在 schema 校验阶段就失败，不必等运行时。
+- **参数自描述**。`transcribe_start` 的 `options` 是 Pydantic 模型，25 个字段的类型与合法枚举值全部进 `inputSchema`，`additionalProperties: false`。其中 `reconcile_overlap` 默认关闭。拼错参数在 schema 校验阶段就会失败。
 - **结构化输出**。每个工具声明 `outputSchema` 并返回结构化结果，字段名是稳定契约。工具还带 `readOnlyHint`/`destructiveHint`/`idempotentHint` 注解，将来要做只读模式可直接按注解过滤注册。
 - **大结果不塞上下文**。成稿挂在 `meeting://{stem}/transcript`、`/minutes`、`/timeline` 三个资源模板上，agent 按需读取；逐段内容用分页，不会把上万字稿件一次压进对话。
 
@@ -433,7 +445,7 @@ CLI 可用 `--json --include-transcript` 获取同一份结构化结果。此选
 
 CLI 侧加 `--json`：stdout 只出一个可被 `jq .` 解析的 JSON 对象（进度与日志走 stderr），退出码固定为 `0` 成功 / `1` 有素材失败 / `2` 参数错误 / `20` 输入不存在 / `30` 参数冲突，错误体含 `code` 与 `suggestion`。不带 `--json` 时人类可读输出与旧版完全一致。
 
-`minutes_eval.py` 只做能机械判定的指标。语义忠实度、无依据量化、说话人张冠李戴三类必须读语义，机械判定会把同义改写误判成编造，故列入报告的 `unjudged` 字段，不参与门禁。
+命令行和 MCP 的纪要校验共用纪要技能的原文读取器，`--source` 可给 Word 或 Markdown。读取失败或正文为空会报错。`minutes_eval.py --gate` 会剔除小时级时间戳和时间范围，核对数字、相邻单位、常见指标和会议内容里的明确分工。没有可核对项时，报告显示“未评估”，JSON 对应值为 `null`。历史行动项表仍可校验，新会议稿无需添加待办表或在交付稿中写出处。模糊指代、同义改写和语义判断仍需人工复核。
 
 ## 项目结构
 
@@ -518,6 +530,7 @@ python skills/funasr-transcribe/scripts/test_cloud_units.py
 python skills/funasr-transcribe/scripts/test_cache_fingerprint.py
 python skills/funasr-transcribe/scripts/test_firered_mem_patch.py
 python tests/test_tools_units.py
+python tests/test_meeting_regressions.py -v
 python tests/test_backend.py
 python tests/test_workflow.py
 python scripts/benchmark_backend.py  # 合成 2 万段分页和 10 万条背景数据的索引更新，需 mcp
@@ -531,13 +544,13 @@ python benchmark_quality.py --selftest
 python scripts/check_skill_sync.py --selftest
 ```
 
-CI 分五组 job，展开后 8 个 matrix 实例。`offline`（3.10 / 3.12）只装 numpy，跑语法检查与全 mock 单测——它同时守着一条契约：工具的纯函数必须零依赖可导入；`skill-minutes`（3.10 / 3.12）装 python-docx，跑 Word 交付回归及两个纪要工具的自检；`engine-units` 装 funasr 与 soundfile，跑引擎纯函数单测；`mcp-e2e`（mcp 1.x / 2.x 各一档）真起 stdio 子进程走 JSON-RPC 握手，验协议层契约；`quality-baseline` 只验证入口存在与环境自检，真实门槛在本机跑。需要模型与显卡的 e2e 与质量基线不在 CI 内。
+CI 的 `offline` 组在 Python 3.10 和 3.12 上安装 NumPy、SciPy，检查语法并用合成文本验证评分、抢话校对与生成逻辑。`skill-minutes` 组验证 Word 交付与纪要工具，`engine-units` 组验证识别引擎的纯函数，`mcp-e2e` 组通过 stdio 验证 MCP 1.x 和 2.x。`quality-baseline` 组只验证入口与环境自检。需要模型和显卡的质量门槛在本机执行。
 
 ### 质量基准
 
-合成素材只能验证管线不炸，验不出转得准不准。改切分策略、说话人数、声纹库或对齐后端之前，先攒几份带标注素材做基线。
+合成对话用于回归。有代表性的业务录音需另行标注，独立验证。录音、原文、词典和基准快照只保存在本地。
 
-素材由 `scripts/make_fixtures.py` 现场合成，音频不入库。标注放素材同目录，命名 `<素材名>.ref.json`：
+可用 `scripts/make_fixtures.py` 生成样本。标注放在素材同目录，优先按 `<文件名含扩展名>.ref.json` 命名。同名只有一份素材时也支持 `<主文件名>.ref.json`。以下为标注结构示例。
 
 ```json
 {
@@ -550,14 +563,24 @@ CI 分五组 job，展开后 8 个 matrix 实例。`offline`（3.10 / 3.12）只
 ```
 
 ```bash
-# 评测单份
-python benchmark_quality.py 会议录音.m4a --report 基线.json
+# 本地 CUDA 回归。缺少素材时严格模式会失败
+python tests/test_quality_baseline.py --strict --compare-overlap
+
+# 评测单份，强制本轮识别
+python benchmark_quality.py 会议录音.m4a --strict --report 基线.json
 
 # 改完代码后对比
-python benchmark_quality.py 会议录音.m4a --report 新.json --compare 基线.json
+python benchmark_quality.py 会议录音.m4a --strict --report 新.json --compare 基线.json
+
+# 离线复核上次同参数预测
+python benchmark_quality.py 会议录音.m4a --strict --no-run
 ```
 
-DER 走 pyannote.metrics 标准实现（0.25 秒 collar）。CER 中文按字、英文按词，标点与全半角不计。v2.5 起同时报三个数：容差 DER、无容差 DER、cpWER。前者可与论文数字对齐，中者量边界精度，后者把每人的话拼串比字，同时惩罚归属错与识别错。cpWER 需要参考标注带逐段 `text`，缺逐段文本时不报。
+基准默认固定本地 Qwen 和 CUDA，忽略机器上的默认引擎。需要对比其他引擎时可指定 `--asr-extra "--asr-engine aed"`。评测直接读取本次转写响应，核对素材、模型和推理设备，在素材旁的 `separated_out/benchmark/` 保留预测。`--no-run` 校验素材、参数、词典和快照内容。用 `--hyp` 明确指定的历史 JSON 若缺少来源记录，会标为未验证，严格模式拒绝。比较报告时还会核对每项指标的有效素材和参考标注。
+
+DER 采用 pyannote.metrics，同时报告 0.25 秒容差和无容差两种结果。CER 对中文按字、英文按词计分，汇总时按参考长度加权。cpWER 需要逐段 `text`，用 SciPy 匹配说话人，漏掉和多出的说话人也计错。每个指标单列有效样本数，未评估项在各条结果的 `missing` 中说明原因。
+
+抢话对照共用一次识别的前后两版文本，检查跨说话人的重复单元数与 cpWER。短插话召回率按与另一人重叠、时长不超过 2.5 秒且不超过 8 个单元的参考发言统计，要求在相交时段找回对应说话人的文字。没有此类标注时不计分。
 
 当前基线（合成双人素材）：DER 9.86%、CER 0、重叠检测 1 处 5.4 秒。质量门槛：DER ≤ 0.25、CER ≤ 0.30。
 
