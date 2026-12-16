@@ -210,12 +210,7 @@ def _minutes_module():
 
 
 def _action_items_of(vm, sections):
-    """按校验器判定的 action_section 取行动项，会议类新稿返回空。
-
-    2026-12-07 起会议类骨架不再出「待办事项」表（分工写进会议内容），
-    写死 `sections["待办事项"]` 对新稿永远读空、对复盘/分层稿也读错节。
-    定位交给 validate_minutes 的 _kind_action_section，历史稿带待办节时它已回填。
-    """
+    """按各骨架的 action_section 取行动项，兼容历史「待办事项」表。"""
     kind = vm.detect_kind(sections)
     section = vm._kind_action_section(kind)
     if section is None and sections.get("待办事项"):
@@ -225,9 +220,9 @@ def _action_items_of(vm, sections):
 
 
 def extract_action_items(path):
-    """从纪要 md 里抽行动项表（含状态/强度/出处）。无表时返回 []。
+    """从 Markdown 或 Word 纪要里抽行动项表。无表时返回 []。
 
-    注意：返回空既可能是「真没有行动项」（会议类新稿的常态），也可能是「技能没装好」。
+    注意：返回空既可能确实没有行动项，也可能是技能未正确安装。
     两者对跨会查询的含义完全不同，故解析失败要打印一行到 stderr，
     不要让 except 静默吞掉——上一版就是把拆分返回值变更导致的 TypeError 吞了，
     待办索引空了一整轮没人发现（实测）。
@@ -238,7 +233,7 @@ def extract_action_items(path):
               "（可用 MEETING_SKILL_DIR 指定）", file=sys.stderr)
         return []
     try:
-        blocks = vm.parse_md(path.read_text(encoding="utf-8", errors="replace"))
+        blocks = vm.parse_input(path)
         _basic, sections, _tbl, _unknown = vm.split_sections(blocks)
         return _action_items_of(vm, sections)
     except Exception as e:
@@ -264,7 +259,7 @@ def extract_minutes_meta(path):
         if vm is None:
             print("[meeting_index] 未找到纪要技能，跳过行动项抽取", file=sys.stderr)
             return "", []
-        blocks = vm.parse_md(path.read_text(encoding="utf-8", errors="replace"))
+        blocks = vm.parse_input(path)
         basic, sections, _tbl, _unknown = vm.split_sections(blocks)
         return _meeting_date_of(basic), _action_items_of(vm, sections)
     except Exception as e:

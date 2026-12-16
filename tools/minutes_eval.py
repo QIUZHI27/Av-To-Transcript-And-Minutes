@@ -17,7 +17,7 @@
   覆盖度类
     decision_density    原文每千字对应几条决策                  过低=漏判定
     action_density      原文每千字对应几条行动项                过低=漏提取
-                        （会议类新稿无行动项表，该项恒为 0，不视为漏提取）
+                        （只对确有明确分工的会议判断是否漏提取）
     section_presence    必填节齐全度                            应为 1.0
 
   结构类
@@ -64,12 +64,9 @@ GATES = {
 }
 
 # 骨架识别用：出现其中任一节就按会议纪要口径评。含「待办事项」是为了认历史稿——
-# 2026-12-07 起新稿不再出该节，但历史归档件带它时仍是会议稿，不能误判成通用总结。
 MEETING_SECTIONS = ("会议结论", "关键决策", "待办事项", "会议内容")
-# 必填节：与技能 v1.18 起的 sections.json 一致——meeting.required 只有这两项。
-# 「关键决策」是条件节：无决议删决策节合法；「待办事项」2026-12-07 起为 legacy，
-# 新稿整节不出现，历史稿带它照常校验。旧口径把四项全当必填，导致按新规则删掉
-# 决策节的合格稿被判 section_presence=0.75 FAIL（实测：一份无决议的五方磋商纪要）。
+# 以下常量用于兼容旧版纪要。
+# 历史叙述式纪要只需两节。新版六节及表头直接使用纪要技能的章节配置。
 MEETING_REQUIRED = ("会议结论", "会议内容")
 # 通用总结（访谈/播客/讲座）的必填节，见 SKILL.md「通用骨架」。
 GENERIC_REQUIRED = ("核心结论", "关键要点", "内容详情")
@@ -258,10 +255,9 @@ def _body_without_list_numbers(data: dict) -> str:
     sections = data.get("sections") or {}
     chunks = []
     for key, text in sections.items():
-        if key == "待办事项":
+        if key in ("待办事项", "待办任务表"):
             # 待办表整节跳过：它的数字全在表格的序号列里，任务本体已在 action_items 中
             # 单独参与责任人溯源；数字层面的核对交由待办正文里的数字各自判断。
-            # 仅历史稿会有这一节；会议类新稿无表，循环自然不吃到它。
             continue
         # 去掉行首列表序号（"1. " / "1）"）与表格前的序号列
         cleaned = re.sub(r"(?m)^\s*\d+[.、)]\s+", "", text)
@@ -288,6 +284,9 @@ def evaluate(minutes_path: Path, source_text: str) -> dict:
     # 合格的总结判成「必填节齐全度 0」直接 fail（实测踩到）。
     is_meeting = any(k in sections for k in MEETING_SECTIONS)
     required = MEETING_REQUIRED if is_meeting else GENERIC_REQUIRED
+    is_agenda = data.get("document_kind") == "agenda"
+    if is_agenda:
+        required = mod._kind_required("agenda")
 
     # 时间戳、说话人编号和标题中的日期均不属于发言事实。
     spoken = re.sub(r"(?m)^#\s*会议原文[：:].*$", "", source_text or "")
@@ -300,6 +299,8 @@ def evaluate(minutes_path: Path, source_text: str) -> dict:
 
     # 纪要做数字统计时剔掉结构性序号（待办表序号列、决策列表前缀），只看事实内容
     body = _body_without_list_numbers(data)
+    if is_agenda:
+        body = mod.strip_agenda_numbering(body)
     # 稿件侧同样要剥时间戳：访谈/播客稿的引述会带「（00:15）」这类锚点，
     # 不剥的话 01、38、54 全被当成编造数字（实测：一份中文稿被判 12 条编造）。
     body = _strip_timestamps(body)
@@ -320,6 +321,19 @@ def evaluate(minutes_path: Path, source_text: str) -> dict:
                    if o and o not in {"待定", "未指定", "全体", "大家", "—", "-"}]
     grounded = [o for o in real_owners if o in src_clean]
     matches, owner_issues = _narrative_owners(spoken, sections.get("会议内容", "")) if not items else ([], [])
+    if is_agenda:
+        # 责任人与协办人分列，不能因为两人都参会就放过明确的对调。
+        assigned = list(_assignments(spoken))
+        grounded = []
+        for item in items:
+            name, task = item.get("owner"), item.get("task")
+            if name not in real_owners:
+                continue
+            expected = {n for n, t in assigned if t and t == task}
+            if name in src_clean and (not expected or name in expected):
+                grounded.append(name)
+            else:
+                owner_issues.append(f"{name}（{task}，请复核责任人）")
     owner_count = len(real_owners) + len(matches)
     owner_groundedness = (len(grounded) + sum(matches)) / owner_count if owner_count else None
 
@@ -335,7 +349,8 @@ def evaluate(minutes_path: Path, source_text: str) -> dict:
     anchored = [it for it in items if (it.get("source") or "")]
     grounded_anchors = [it for it in anchored
                         if mod.norm_anchor(it["source"]) in src_flat]
-    source_coverage = (len(grounded_anchors) / len(items)) if items else None
+    # 六列交付表无需在备注写内部出处。工作稿已写出处时仍校验锚点。
+    source_coverage = len(grounded_anchors) / len(items) if items and (anchored or not is_agenda) else None
     # 状态填充率：跨会跟踪能不能用，全看这一列有没有填。
     status_filled = (sum(1 for it in items if (it.get("status") or "") not in ("", "待定"))
                      / len(items)) if items else None
@@ -345,11 +360,11 @@ def evaluate(minutes_path: Path, source_text: str) -> dict:
         "invented_number_list": invented[:10],
         "fact_coverage": round(fact_coverage, 3) if fact_coverage is not None else None,
         "owner_groundedness": round(owner_groundedness, 3) if owner_count else None,
-        "source_coverage": round(source_coverage, 3) if items else None,
+        "source_coverage": round(source_coverage, 3) if source_coverage is not None else None,
         "n_narrative_owners": len(matches),
         "context_issues": issues[:10],
         "owner_issues": owner_issues[:10],
-        "status_filled": round(status_filled, 3) if items else None,
+        "status_filled": round(status_filled, 3) if items and not is_agenda else None,
         "decision_density": round(len(decisions) / src_len_k, 2),
         "action_density": round(len(items) / src_len_k, 2),
         "section_presence": round(section_presence, 3),
@@ -374,6 +389,8 @@ def evaluate(minutes_path: Path, source_text: str) -> dict:
         "section_presence": metrics["section_presence"] >= GATES["section_presence_min"],
         "source_coverage": threshold("source_coverage"),
     }
+    if is_agenda:
+        checks["agenda_structure"] = data.get("document_status") != "failed"
     verdict = "fail" if False in checks.values() else "pass"
 
     return {
@@ -423,13 +440,13 @@ def render_report(rep: dict) -> str:
         f"参考项（不设门槛）：决策 {m['n_decisions']} 条（密度 {m['decision_density']}/千字）、"
         f"行动项 {m['n_action_items']} 条（密度 {m['action_density']}/千字）",
     ]
+    if rep["checks"].get("agenda_structure") is False:
+        rows.append("会议纪要结构不合格，请复核七项会议信息、章节、议题和六列待办表。")
     if m["n_action_items"] == 0:
-        # 会议类新稿本来就没有行动项表（2026-12-07 起分工写进会议内容），
-        # 0 条不是漏提取，报告里点明，免得读者照旧口径判成缺陷。
-        rows.append("本稿无行动项表，表格填写率未评估。")
+        rows.append("本稿没有待办任务，表格填写率未评估。")
     else:
-        rows.append(f"责任人填写率 {m['owner_filled']:.0%}、完成时间填写率 {m['due_filled']:.0%}、"
-                    f"状态填写率 {m['status_filled']:.0%}")
+        status = f"、状态填写率 {m['status_filled']:.0%}" if m["status_filled"] is not None else ""
+        rows.append(f"责任人填写率 {m['owner_filled']:.0%}、完成时间填写率 {m['due_filled']:.0%}{status}")
     if m["invented_number_list"]:
         rows.append(f"编造数字明细：{'、'.join(m['invented_number_list'])}")
     rows.extend(m["owner_issues"])
@@ -550,13 +567,13 @@ def selftest() -> int:
         ck("删条件节不扣分", rep6["metrics"]["section_presence"] == 1.0,
            str(rep6["metrics"]["section_presence"]))
 
-        # 新稿形态：会议类骨架 2026-12-07 起无待办表，分工写进会议内容。
+        # 历史叙述稿的分工写进会议内容，不含待办表。
         # 这类稿必须能判 pass，且行动项相关指标按无表形态计（不是漏提取）。
-        new_style = """# 会议纪要：新稿
+        legacy_style = """# 会议纪要：历史稿
 
 ## 会议基本信息
 
-会议主题：新稿
+会议主题：历史稿
 会议时间：2026-12-07
 会议性质：工作推进
 
@@ -570,13 +587,13 @@ def selftest() -> int:
 
 会议明确由李四在 2026-12-20 前核对毛利率口径，目标销售额 3000 万。
 """
-        p7 = Path(td) / "new_style.md"
-        p7.write_text(new_style, encoding="utf-8")
+        p7 = Path(td) / "legacy_style.md"
+        p7.write_text(legacy_style, encoding="utf-8")
         rep7 = evaluate(p7, src)
-        ck("无待办表新稿判 pass", rep7["verdict"] == "pass", str(rep7["checks"]))
-        ck("无待办表新稿行动项为 0", rep7["metrics"]["n_action_items"] == 0,
+        ck("无待办表历史稿判 pass", rep7["verdict"] == "pass", str(rep7["checks"]))
+        ck("无待办表历史稿行动项为 0", rep7["metrics"]["n_action_items"] == 0,
            str(rep7["metrics"]["n_action_items"]))
-        ck("无待办表新稿必填节齐全", rep7["metrics"]["section_presence"] == 1.0,
+        ck("无待办表历史稿必填节齐全", rep7["metrics"]["section_presence"] == 1.0,
            str(rep7["metrics"]["section_presence"]))
 
     print("SELFTEST", "PASS" if not fails else f"FAIL（{len(fails)} 项）")

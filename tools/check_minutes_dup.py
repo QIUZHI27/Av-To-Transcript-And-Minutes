@@ -29,8 +29,9 @@ import tempfile
 from pathlib import Path
 
 # 参与比对的正文章节。「待办事项」是表格（仅历史稿还有），「会议基本信息」是字段区，都排除。
-# 会议类新稿无待办节，分工写在「会议内容」里，本来就参与比对。
-CHECK_SECTIONS = ("会议结论", "关键决策", "风险与顾虑", "待定与开放问题", "会议内容")
+# 议程和任务表是索引，不与议题正文逐句互判。
+CHECK_SECTIONS = ("会议目的", "会议内容摘要", "下次会议计划", "其他需要说明的事项",
+                  "会议结论", "关键决策", "风险与顾虑", "待定与开放问题", "会议内容")
 
 # 句子切分：句末标点与分号。中英标点都认。
 SENT_SPLIT_RE = re.compile(r"[。；;！!？?]")
@@ -75,6 +76,7 @@ def split_sections(text):
     out = []
     for block in re.split(r"^## ", text, flags=re.M)[1:]:
         name = block.split("\n", 1)[0].strip()
+        name = re.sub(r"^[一二三四五六七八九十]+、\s*", "", name)
         if name in CHECK_SECTIONS:
             out.append((name, block))
     return out

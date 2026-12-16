@@ -101,6 +101,47 @@ class Minutes(LocalCases):
             with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(ev.main([str(self.note), "--source", str(source), "--gate"]), 2)
 
+    def test_six_section_minutes(self):
+        import check_minutes_dup as dup
+        import meeting_index
+        import word_layout
+        example = quality._skill_dir() / "references/agenda-example.md"
+        if not example.is_file():
+            self.skipTest("需要纪要技能 v1.28.0 的六节示例")
+        draft = example.read_text(encoding="utf-8")
+        src = ("林晓负责完成试样，周宁协办。陈雨负责核对色差，林晓协办。周宁负责寄出样品。"
+               "统一验收标准，两种颜色合并寄送。")
+        docx = self.note.with_suffix(".docx")
+        self.note.write_text(draft, encoding="utf-8")
+        word_layout.render_word(self.note, docx)
+        for path in (self.note, docx):
+            report = ev.evaluate(path, src)
+            self.assertEqual(report["verdict"], "pass", report)
+            self.assertTrue(report["checks"]["agenda_structure"])
+            metrics = report["metrics"]
+            self.assertEqual(metrics["section_presence"], 1.0)
+            self.assertEqual(metrics["n_decisions"], 3)
+            self.assertEqual(metrics["n_action_items"], 3)
+            self.assertEqual(metrics["invented_number_list"], [])
+            self.assertIsNone(metrics["source_coverage"])
+            self.assertIsNone(metrics["status_filled"])
+            self.assertNotIn("状态填写率", ev.render_report(report))
+            date, rows = meeting_index.extract_minutes_meta(path)
+            self.assertEqual(date, "2026-12-16")
+            self.assertEqual(len(rows), 3)
+            self.assertEqual([it["collaborator"] for it in rows], ["周宁", "林晓", "—"])
+            self.assertEqual(meeting_index.extract_action_items(path), rows)
+            body = dup.read_any(path)
+            self.assertFalse(dup.find_dups(body))
+            self.assertTrue(dup.find_dups(body + "\n客户希望在订货前确认面料的手感和颜色。"))
+        swapped = draft.replace("| 完成试样 | 林晓 | 周宁 |", "| 完成试样 | 周宁 | 林晓 |")
+        self.note.write_text(swapped, encoding="utf-8")
+        report = ev.evaluate(self.note, src)
+        self.assertEqual(report["verdict"], "fail")
+        self.assertIn("周宁", report["metrics"]["owner_issues"][0])
+        self.note.write_text(draft.replace("协办人", "优先级"), encoding="utf-8")
+        self.assertFalse(ev.evaluate(self.note, src)["checks"]["agenda_structure"])
+
     def test_hour_and_range(self):
         for anchor in ("[1:01:35]", "[00:35]", "（1:00:12–1:01:35）", "01:01:20,000 --> 01:01:35,000"):
             report = self.report(self.body.replace("15%", "35%"), anchor+" 甲："+self.body)
