@@ -447,11 +447,16 @@ def test_mcp_options_model():
     check("显式 True 产生参数", m.TranscribeOptions(meeting=True).to_cli() == {"meeting": True})
     check("显式 False 不产生参数", m.TranscribeOptions(meeting=False).to_cli() == {})
     check("带值参数保留", m.TranscribeOptions(num_speakers=2).to_cli() == {"num_speakers": 2})
+    review = m.TranscribeOptions(meeting=True, asr_engine="qwen", reconcile_overlap=True)
+    check("抢话校对开关透传", "--reconcile-overlap" in m.build_cmd("a.wav", review.to_cli()))
 
     # 互斥组合必须在提交时拒绝。否则 transcribe_start 已返回 job_id，
     # agent 要轮询到 failed 才知道参数错，而原因埋在 run.log 里。
     for kw, label in (
         ({"meeting": True, "no_diarize": True}, "meeting 与 no_diarize 互斥"),
+        ({"reconcile_overlap": True}, "非会议拒绝抢话校对"),
+        ({"meeting": True, "reconcile_overlap": True, "asr_engine": "cloud"}, "云端拒绝抢话校对"),
+        ({"meeting": True, "reconcile_overlap": True, "split_channels": True}, "分声道拒绝抢话校对"),
         ({"min_speakers": 5, "max_speakers": 2}, "min>max 被拒"),
         ({"num_speakers": 2, "min_speakers": 1}, "num 与区间同时给被拒"),
     ):
@@ -539,7 +544,7 @@ def test_mcp_tool_contracts():
     opts = defs.get("TranscribeOptions") or {}
     props = opts.get("properties") or {}
     check("GPU 与自动分离可显式设置", {"require_gpu", "auto_separate"} <= set(props))
-    check("options 展开为具名字段", len(props) == 24,
+    check("options 展开为具名字段", len(props) == 25 and props["reconcile_overlap"]["default"] is False,
           str(len(opts.get("properties") or {})))
     check("options 禁止额外字段", opts.get("additionalProperties") is False)
 

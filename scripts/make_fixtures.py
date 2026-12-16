@@ -158,19 +158,20 @@ def build_dialog(outdir: Path):
         pitch_shift(raw, shifted, cfg["pitch"])
         segs.append(shifted)
         d = dur(shifted)
-        speakers.append({"start_ms": int(t * 1000), "end_ms": int((t + d) * 1000), "spk": spk})
+        speakers.append({"start_ms": int(t * 1000), "end_ms": int((t + d) * 1000),
+                         "spk": spk, "text": text})
         t += d + (GAP_S if i < len(DIALOG) - 1 else 0)
     wav = outdir / "dialog.wav"
     concat(segs, wav)
     ref = outdir / "dialog.wav.ref.json"
-    ref.write_text(json.dumps({"speakers": speakers}, ensure_ascii=False, indent=2),
+    ref.write_text(json.dumps({"speakers": speakers, "text": "".join(t for _, t in DIALOG)},
+                              ensure_ascii=False, indent=2),
                    encoding="utf-8")
     return wav, ref
 
 
 def build_overlap(outdir: Path):
-    """抢话素材：两句同时起播，制造真实重叠语音，用于验 overlaps 字段。
-    没有标注——重叠段的归属本身无唯一正解，这里只验"能被检测出来"。"""
+    """第二句延迟 1.5 秒起播。用 OVERLAP_LINES 对照两人文本，不生成精确字级标注。"""
     work = outdir / "_parts"
     work.mkdir(parents=True, exist_ok=True)
     clips = []

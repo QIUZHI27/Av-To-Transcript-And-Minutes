@@ -75,6 +75,8 @@ for blank in ("", "   ", "\n"):
 units = [{"text": "아."}, {"text": "嗯。"}, {"text": "うん。"}, {"text": "这是正常句子"}]
 n = scrub_units(units, log=lambda *_: None)
 check("scrub_units 计数", n == 2, f"期望 2，得到 {n}")
+check("只给发生替换的行保留逐句原文",
+      [u.get("raw_text") for u in units] == ["아.", None, "うん。", None])
 check("scrub_units 结果", [u["text"] for u in units] == ["嗯。", "嗯。", "嗯。", "这是正常句子"],
       str([u["text"] for u in units]))
 

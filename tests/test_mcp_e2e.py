@@ -46,6 +46,32 @@ def check(name, cond, detail=""):
         print(f"  FAIL {name}" + (f"  <<{detail}>>" if detail else ""))
 
 
+async def check_minutes_formats(session, folder):
+    sys.path.insert(0, str(ROOT / "tools"))
+    import minutes_quality
+    if not minutes_quality._skill_dir():
+        print("  SKIP 原文格式对照（未安装独立纪要技能）")
+        return
+    from word_layout import render_word
+    source = folder / "原文-采购.md"
+    source.write_text("# 会议原文：采购\n\n[1:01:35] 甲：陈工负责采购材料，预算 3768 万元，折扣 15%。",
+                      encoding="utf-8")
+    render_word(source, source.with_suffix(".docx"), transcript=True)
+    minutes = folder / "纪要-采购.md"
+    minutes.write_text("# 采购会议纪要\n\n## 会议结论\n\n同意采购。\n\n## 会议内容\n\n"
+                       "陈工负责采购材料，预算 3768 万元，折扣 15%。", encoding="utf-8")
+    scores = []
+    for path in (source, source.with_suffix(".docx")):
+        args = {"minutes":str(minutes), "source":str(path)}
+        res = await session.call_tool("eval_minutes", dict(args, gate=True))
+        report = json.loads(res.content[0].text)
+        check(f"{path.suffix} 原文门禁通过", report["exit_code"] == 0 and not report["failed_checks"])
+        scores.append([report["metrics"][key] for key in ("fact_coverage", "owner_groundedness")])
+        res = await session.call_tool("export_minutes", dict(args, out=str(folder / f"{path.suffix}.json")))
+        check(f"{path.suffix} 原文结构化导出成功", json.loads(res.content[0].text)["exported"])
+    check("两种格式的数字、责任人均已核对", scores == [[1, 1], [1, 1]], str(scores))
+
+
 async def run_session():
     # SDK 1.x 与 2.x 的客户端入口不同：2.x 把 streamablehttp/stdio 客户端挪了位置，
     # 但 stdio_client 在 2.x 仍在 mcp.client.stdio（迁移指南未列改名）。
@@ -95,6 +121,7 @@ async def run_session():
                 check("发现 10 个工具", len(tools.tools) == 10, str(len(tools.tools)))
                 check("纪要工具可见",
                       {"export_minutes", "eval_minutes"} <= names, str(sorted(names)))
+                await check_minutes_formats(session, Path(td))
 
                 # 2. 客户端视角看 schema：每个工具都要有 outputSchema，参数要是对象
                 no_out = [t.name for t in tools.tools if not attr(t, "outputSchema", "output_schema")]

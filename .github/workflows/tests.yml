@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  # 轻量离线job：零重依赖（仅 numpy），秒级完成——语法检查 + 全 mock 单测
+  # 离线测试仅需 numpy / scipy，不加载识别模型。
   offline:
     runs-on: ubuntu-latest
     strategy:
@@ -19,9 +19,11 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: 安装最小依赖
-        run: pip install numpy
+        run: pip install numpy scipy
       - name: 语法检查（全部脚本）
-        run: python -m py_compile av_to_transcript_and_minutes.py test_pipeline_e2e.py benchmark_quality.py scripts/make_fixtures.py tests/test_quality_baseline.py tests/test_tools_units.py tests/test_mcp_e2e.py tools/*.py skills/funasr-transcribe/scripts/*.py
+        run: python -m py_compile av_to_transcript_and_minutes.py test_pipeline_e2e.py benchmark_quality.py scripts/make_fixtures.py scripts/meeting_launcher.py tests/test_meeting_regressions.py tests/test_quality_baseline.py tests/test_tools_units.py tests/test_mcp_e2e.py tools/*.py skills/funasr-transcribe/scripts/*.py
+      - name: 转写渲染、多人评分、批量选择和抢话校对（独立纪要技能缺席项单列）
+        run: python tests/test_meeting_regressions.py -v
       - name: tools 工具单测（清单/MCP 参数/索引/泳道图，零依赖）
         run: python tests/test_tools_units.py
       - name: 素材隔离与出稿缓存回归
@@ -112,6 +114,8 @@ jobs:
           python-version: "3.12"
       - name: 安装引擎依赖（funasr + 音频 IO）
         run: pip install numpy soundfile funasr
+      - name: 清洗前文字保留与短应答保护
+        run: python skills/funasr-transcribe/scripts/test_foreign_scrub.py
       - name: 引擎单元测试（切句/时间戳/碎段合并/字幕细分/词典合并等）
         run: python skills/funasr-transcribe/scripts/test_qwen_asr_units.py
 

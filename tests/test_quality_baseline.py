@@ -14,6 +14,7 @@
   python tests/test_quality_baseline.py              # 跑全部基线
   python tests/test_quality_baseline.py --no-generate  # 不自动补素材，缺了就跳过
   python tests/test_quality_baseline.py --der-max 0.25 # 自定义 DER 门槛
+  python tests/test_quality_baseline.py --strict --compare-overlap  # 追加两组同轮抢话对照
 
 判定门槛（本机实测值留了余量）：
   DER ≤ 0.25   双人清晰对话，实测 0.10-0.14；放到 0.25 抗模型小版本波动
@@ -21,7 +22,6 @@
 """
 import argparse
 import json
-import os
 import re
 import subprocess
 import sys
@@ -29,9 +29,9 @@ import unicodedata
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 FIXTURES = ROOT / ".tmp" / "fixtures"
 MAKE_FIXTURES = ROOT / "scripts" / "make_fixtures.py"
-BENCHMARK = ROOT / "benchmark_quality.py"
 
 fails = []
 
@@ -91,102 +91,36 @@ def cer(ref, hyp):
 
 
 def der(ref_segs, hyp_segs):
-    """说话人分离错误率。
-
-    优先用 pyannote.metrics 的标准实现（0.25s collar，论文口径）：
-    自写的网格近似在标签映射上容易出错（实测同一份完美标注被误判成 0.50）。
-    缺 pyannote 环境时退回简化实现，只作趋势参考，门槛相应放宽。
-    """
-    try:
-        from pyannote.core import Annotation, Segment
-        from pyannote.metrics.diarization import DiarizationErrorRate
-        ref = Annotation()
-        for s in ref_segs:
-            ref[Segment(s["start_ms"] / 1000, s["end_ms"] / 1000)] = s["spk"]
-        hyp = Annotation()
-        for s in hyp_segs:
-            if s.get("spk") is None:
-                continue
-            hyp[Segment(s["start_ms"] / 1000, s["end_ms"] / 1000)] = str(s["spk"])
-        # skip_overlap=False：重叠段也计入，与 README 里引用的 DER 口径一致
-        metric = DiarizationErrorRate(collar=0.25, skip_overlap=False)
-        return abs(metric(ref, hyp))
-    except ImportError:
-        return _der_simple(ref_segs, hyp_segs)
-
-
-def _der_simple(ref_segs, hyp_segs):
-    """无 pyannote 时的网格近似：100ms 切片比对，无 collar。
-    只用于"变好还是变坏"的趋势判断，绝对值不可与论文 DER 直接比。"""
-    if not ref_segs:
-        return None
-    tmax = max(max(s["end_ms"] for s in ref_segs), max((s["end_ms"] for s in hyp_segs), default=0))
-    step = 100
-    grid_n = max(1, tmax // step)
-
-    def at(segs, t):
-        for s in segs:
-            if s["start_ms"] <= t < s["end_ms"]:
-                return s["spk"]
-        return None
-
-    # 标签映射：按共现时长投票，不只认首次出现（首个回合可能正好在切点上）
-    votes = {}
-    for i in range(grid_n):
-        t = i * step + step / 2
-        r, h = at(ref_segs, t), at(hyp_segs, t)
-        if r and h is not None:
-            votes[(h, r)] = votes.get((h, r), 0) + 1
-    mapping, taken = {}, set()
-    for (h, r), n in sorted(votes.items(), key=lambda kv: -kv[1]):
-        if h in mapping or r in taken:
-            continue
-        mapping[h] = r
-        taken.add(r)
-
-    err = 0
-    for i in range(grid_n):
-        t = i * step + step / 2
-        r, h = at(ref_segs, t), at(hyp_segs, t)
-        h = mapping.get(h, h) if h is not None else None
-        if (r and not h) or (h and not r) or (r and h and r != h):
-            err += 1
-    return err / grid_n
-
-
-def find_hyp_json(media: Path):
-    """只读取本次清单对应的目录，避免误取同名旧样本。"""
-    root = FIXTURES / media.stem
-    item = json.loads((root / "manifest.json").read_text(encoding="utf8"))["items"][0]
-    work = Path(item["work_dir"])
-    cands = list(work.glob("转写结果*.json"))
-    return max(cands, key=lambda p: p.stat().st_mtime) if cands else None
+    """与报告共用标准 DER。缺依赖时明确未评估，避免近似值被当作已达标。"""
+    from benchmark_quality import der_from_segments
+    score, detail = der_from_segments(ref_segs, hyp_segs)
+    if score is None:
+        print(f"  DER 未评估：{detail['reason']}")
+    return score
 
 
 def run_pipeline(media: Path, extra=()):
-    """跑一次完整管线拿结构化结果。--force 保证用当前代码而非旧缓存。
-    不默认加 --meeting：它与 --no-diarize 互斥，由调用方按素材类型决定。"""
-    out = FIXTURES / media.stem
-    cmd = [sys.executable, str(ROOT / "av_to_transcript_and_minutes.py"),
-           str(media), "--force", "-o", str(out)] + list(extra)
-    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if r.returncode != 0:
-        print(f"  [管线失败] {(r.stderr or r.stdout or '')[-600:]}")
+    """基线始终本地重跑，不受机器默认引擎或旧目录影响。"""
+    from benchmark_quality import run_pipeline as predict
+    try:
+        payload = predict(media, extra, meeting=False)
+        print(f"  引擎={payload['_engine']} 设备={payload['_runtime']['device']}")
+        return payload
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
+        print(f"  [管线失败] {exc}")
         return None
-    return find_hyp_json(media)
 
 
 def test_dialog_der(der_max):
     print("[1] 双人对话：说话人分离质量（DER）")
     media = FIXTURES / "dialog.wav"
     ref_path = FIXTURES / "dialog.wav.ref.json"
-    hyp_path = run_pipeline(media, ["--meeting", "--diarize-engine", "pyannote", "--num-speakers", "2"])
-    if not hyp_path:
+    payload = run_pipeline(media, ["--meeting", "--diarize-engine", "pyannote", "--num-speakers", "2"])
+    if not payload:
         check("管线产出结构化结果", False, "找不到转写结果 json")
         return
     check("管线产出结构化结果", True)
 
-    payload = json.loads(hyp_path.read_text(encoding="utf-8"))
     check("结果带 schema_version", "schema_version" in payload, list(payload)[:5])
     lines = payload.get("lines") or []
     check("lines 非空", bool(lines), f"line 数={len(lines)}")
@@ -214,30 +148,74 @@ def test_dialog_der(der_max):
         check(f"含关键词「{kw}」", ok, text[:60])
 
 
-def test_overlap(der_max):
+def test_overlap(compare=False):
     print("[2] 抢话素材：重叠检测")
     media = FIXTURES / "overlap.wav"
-    hyp_path = run_pipeline(media, ["--meeting", "--diarize-engine", "pyannote"])
-    if not hyp_path:
+    flags = ["--meeting", "--diarize-engine", "pyannote"]
+    if compare:
+        flags.append("--reconcile-overlap")
+    payload = run_pipeline(media, flags)
+    if not payload:
         check("管线产出结构化结果", False, "找不到转写结果 json")
         return
-    payload = json.loads(hyp_path.read_text(encoding="utf-8"))
     ov = payload.get("overlaps") or []
     # 重叠区是"检测到几处"的信号：合成素材两句交叠约 5s，至少要抓到一处
     check("检测到重叠区间", len(ov) >= 1, f"overlaps={len(ov)}")
     if ov:
         total = sum((o["end_ms"] - o["start_ms"]) for o in ov) / 1000
         check("重叠总时长 > 1s", total > 1.0, f"{total:.1f}s")
+    if compare:
+        from scripts.make_fixtures import DIALOG, OVERLAP_LINES
+        import tempfile
+        import wave
+
+        compare_review(payload, OVERLAP_LINES)
+        # 在同一段抢话前加四轮分人对话，检查有独立声纹证据时能否去重。
+        # 只拼接已生成的 PCM 帧，不重采样，原素材和参考文件保持不变。
+        with tempfile.TemporaryDirectory() as tmp:
+            combined = Path(tmp) / "conversation.wav"
+            with wave.open(str(combined), "wb") as out:
+                out.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                for part in (FIXTURES / "dialog.wav", media):
+                    with wave.open(str(part), "rb") as wav:
+                        if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (1, 2, 16000):
+                            check("合成素材须为 16kHz 单声道 PCM16", False)
+                            return
+                        if part == media:
+                            out.writeframes(bytes(16000 * 2 * 2))
+                        out.writeframes(wav.readframes(wav.getnframes()))
+            print("  附加对照：先对话，再抢话")
+            longer = run_pipeline(combined, flags)
+            if longer:
+                compare_review(longer, DIALOG + OVERLAP_LINES)
+            else:
+                check("带上下文的抢话转写", False)
+        print("  两条音频均为长句交叠，短插话召回率未评估。短回复与反对意见另用带标注的文本回归。")
+
+
+def compare_review(payload, reference):
+    from benchmark_quality import cpwer, overlap_metrics
+    # 两版共用同一份分离与识别，避免 Demucs 的随机平移干扰比较。
+    lines = payload["lines"]
+    original = [dict(s, text=s.get("unreviewed_text", s["text"])) for s in lines]
+    ref = [{"spk": who, "text": text} for who, text in reference]
+    stats = payload["_runtime"].get("overlap_review", {})
+    print(f"  抢话校对 {stats}")
+    check("对齐使用 CUDA 且有时间戳", stats.get("device", "").startswith("cuda")
+          and stats.get("aligned", 0) > 0 and not stats.get("fallback"))
+    before, after = cpwer(ref, original), cpwer(ref, lines)
+    dupe = [overlap_metrics([], rows)["duplicate_units"] for rows in (original, lines)]
+    print(f"  抢话 cpWER={before:.4f} → {after:.4f}，重复字数={dupe[0]} → {dupe[1]}")
+    check("抢话归属和重复均未退化", after <= before and dupe[1] <= dupe[0])
 
 
 def test_single_cer(cer_max):
     print("[3] 单人素材：字错误率（CER）")
     media = FIXTURES / "single.wav"
-    hyp_path = run_pipeline(media, ["--no-diarize"])
-    if not hyp_path:
+    payload = run_pipeline(media, ["--no-diarize"])
+    if not payload:
         check("管线产出结构化结果", False, "找不到转写结果 json")
         return
-    payload = json.loads(hyp_path.read_text(encoding="utf-8"))
     # --no-diarize 走整段识别路径，结果在顶层 text；分离路径才有 lines。
     # 两条路都要能取到文本，否则回归会因为布局差异误判转写为空。
     lines = payload.get("lines") or []
@@ -254,17 +232,22 @@ def main():
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description="合成素材质量回归基线")
     ap.add_argument("--no-generate", action="store_true", help="缺素材时不自动生成")
+    ap.add_argument("--strict", action="store_true", help="缺少合成素材时非零退出")
+    ap.add_argument("--compare-overlap", action="store_true", help="同一轮转写对比抢话校对前后的按人字错率与重复字数")
     ap.add_argument("--der-max", type=float, default=0.25, help="DER 上限（默认 0.25）")
     ap.add_argument("--cer-max", type=float, default=0.30, help="CER 上限（默认 0.30）")
     ap.add_argument("--only", choices=["dialog", "overlap", "single"], help="只跑某一组")
     args = ap.parse_args()
 
     if not ensure_fixtures(auto=not args.no_generate):
+        if args.strict:
+            print("FAIL：严格模式需要完整合成素材")
+            return 1
         print("SKIP：素材不可用（环境不支持或未生成），本次不判失败")
         return 0
 
     tasks = {"dialog": lambda: test_dialog_der(args.der_max),
-             "overlap": lambda: test_overlap(args.der_max),
+             "overlap": lambda: test_overlap(args.compare_overlap),
              "single": lambda: test_single_cer(args.cer_max)}
     for name, fn in tasks.items():
         if args.only and args.only != name:

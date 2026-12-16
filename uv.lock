@@ -347,7 +347,7 @@ wheels = [
 
 [[package]]
 name = "av-to-transcript-and-minutes"
-version = "2.17.0"
+version = "2.19.0"
 source = { virtual = "." }
 dependencies = [
     { name = "demucs", version = "4.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and sys_platform == 'darwin'" },
@@ -364,6 +364,9 @@ dependencies = [
     { name = "python-docx" },
     { name = "scikit-learn", version = "1.7.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "scikit-learn", version = "1.9.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "scipy", version = "1.15.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
+    { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "soundfile" },
     { name = "torch" },
     { name = "torchaudio" },
@@ -411,6 +414,7 @@ requires-dist = [
     { name = "rapidfuzz", marker = "extra == 'fuzzy'" },
     { name = "requests", marker = "extra == 'cloud'" },
     { name = "scikit-learn" },
+    { name = "scipy" },
     { name = "soundfile" },
     { name = "textgrid", marker = "extra == 'aed'", specifier = ">=1.5,<2" },
     { name = "torch", specifier = ">=2.0,<3.0", index = "https://download.pytorch.org/whl/cu130" },
