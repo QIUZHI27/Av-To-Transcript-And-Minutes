@@ -104,6 +104,7 @@ python tools/minutes_quality.py demo/agenda-example.docx --check --export --out 
 
 ```bash
 python tools/minutes_quality.py "纪要-样品试制-20261216.md" --check --source "separated_out/原文-样品试制-20261216.docx"
+python tools/minutes_eval.py "纪要-样品试制-20261216.md" --source "separated_out/原文-样品试制-20261216.docx" --gate
 python tools/word_layout.py "纪要-样品试制-20261216.md" -o "交付"
 ```
 
@@ -311,17 +312,28 @@ MCP 每次新投递时保留最近 50 个已结束任务（`AV2M_JOBS_KEEP` 可�
 | [prune_cache.py](tools/prune_cache.py) | 预览或清理可重建的转写缓存。 |
 | [mcp_server.py](tools/mcp_server.py) | 通过标准输入输出提供 MCP 服务。 |
 
+**从 Word 原文生成说话人时间轴**　下方命令读取单文件转写示例中的发言时间和姓名。Word 原文只有发言起点，工具会用下一段的起点估算结束时间。需要精确区间时可使用转写结果 JSON 或 RTTM。
+
 ```bash
 python tools/speaker_timeline.py "separated_out/原文-样品试制-20261216.docx" -o 时间轴.html
-python tools/meeting_index.py add "separated_out"
-python tools/meeting_index.py add "交付"
-python tools/meeting_index.py search "标准光源" --speaker 陈雨
-python tools/meeting_index.py open --owner 陈雨
-python tools/meeting_index.py open --topic 核对色差 --since 2026-12-01
-python tools/minutes_eval.py "纪要-样品试制-20261216.md" --source "separated_out/原文-样品试制-20261216.docx" --gate
 ```
 
-索引默认保存在 `~/.av2m/meetings.db`，可通过 `AV2M_INDEX` 更改。索引和 MCP 任务快照可能包含会议全文与文件路径，请妥善保管。
+**检索原文**　`meeting_index.py add` 扫描目录中的 Markdown 和转写 JSON。只有 Word 的交付目录不会产生索引记录。以下命令使用上方批量转写示例保留的「输出」目录。把关键词和说话人换成素材中的实际内容。
+
+```bash
+python tools/meeting_index.py add "输出" --db demo/meetings.db
+python tools/meeting_index.py search "标准光源" --speaker 陈雨 --db demo/meetings.db
+```
+
+**查询待办**　用纪要技能附带的 Markdown 示例即可验证。两条查询都能在示例中找到陈雨负责的「核对色差」，完成时限为 12 月 21 日。
+
+```bash
+python tools/meeting_index.py add "$HOME/.codex/skills/meeting-notes-expert/references/agenda-example.md" --db demo/meetings.db
+python tools/meeting_index.py open --owner 陈雨 --db demo/meetings.db
+python tools/meeting_index.py open --topic 核对色差 --since 2026-12-01 --db demo/meetings.db
+```
+
+示例用 `--db` 指定独立数据库，建议为真实会议另选数据库。省略该参数时，工具读取 `AV2M_INDEX`，默认路径为 `~/.av2m/meetings.db`。索引和 MCP 任务快照可能包含会议全文与文件路径，请妥善保管。
 
 跨会议检索按三字滑窗建索引，三字及以上的词走 FTS5，一到两个字走 LIKE 字面匹配。索引识别 `[mm:ss]` 和 `[h:mm:ss]`，无时间戳的续段归入上一位发言人。每份文件在独立事务中更新。旧索引中未改动的长会议原文需执行一次 `python tools/meeting_index.py add <原目录> --force` 才能补齐之前漏掉的段落。
 
