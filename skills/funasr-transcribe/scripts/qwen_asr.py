@@ -2710,7 +2710,7 @@ def run_single(argv=None):
     ap.add_argument("--short-confirm-aed", action="store_true",
                     help="短插话疑似漏否定或归属互换时，用本地 FireRedASR2-AED 独立核对")
     ap.add_argument("--review-short-turns", action="store_true",
-                    help="额外复核极短应答、重叠的首字和独立碎句的说话人，需 --short-confirm-aed")
+                    help="额外复核短答上下文、交接重叠、极短应答、词首和碎句归属，需 --short-confirm-aed")
     ap.add_argument("--device", default=None,
                     help="推理设备,默认自动选(cuda 可用则 cuda:0,否则 cpu);无 N 卡或装的是 CPU 版 torch 时自动走 cpu")
     ap.add_argument("--job-config", default=None,
@@ -3170,6 +3170,7 @@ def run_single(argv=None):
     if not pipeline:
         audio = preloaded_audio if preloaded_audio is not None else librosa.load(src, sr=16000, mono=True)[0]
     overlaps = []
+    reviewed_overlaps = []
     exclusive = [] if args.reconcile_overlap else None
     if args.diarize_engine == "pyannote":
         # pyannote 路径：分割模型原生给出「片段+说话人」，跳过 VAD/声纹聚类链
@@ -3491,14 +3492,14 @@ def run_single(argv=None):
         if short_weights is not None:
             from overlap_review import recover_short, resolve_conflicts
 
-            def recognize_short(batch):
+            def recognize_short(batch, *, neutral=False):
                 clips, prompts = zip(*batch)
                 inputs = processor.apply_transcription_request(
                     audio=list(clips), language="Chinese",
-                    prompt=["、".join(filter(None, (hotwords, p))) for p in prompts],
+                    prompt=list(prompts) if neutral else ["、".join(filter(None, (hotwords, p))) for p in prompts],
                     return_tensors="pt")
                 return transcribe_batch(model, processor, None, prepared=inputs, max_new_tokens=64,
-                                        t2s=t2s, matcher=matcher, itn=itn_fn)
+                                        t2s=t2s, matcher=None if neutral else matcher, itn=itn_fn)
 
             def confirm_voice(i, clips=None):
                 # AED 只接收原始片段或分离后的两路声音，不给文字提示。
@@ -3531,7 +3532,7 @@ def run_single(argv=None):
                 def listen(batch):
                     return qwen_transcribe_oom_safe(batch, recognize_short, log)
 
-                edits, alternatives, transfers = recover_short(
+                edits, alternatives, transfers, additions = recover_short(
                     lines, overlaps, audio, short_weights, args.device, listen, short_stats,
                     confirm_voice if args.review_short_turns else None)
                 resolve_conflicts(lines, alternatives, edits, short_stats,
@@ -3545,11 +3546,18 @@ def run_single(argv=None):
                     lines[i]["review_text"] = text
                 stats["modified"] += len(edits)
                 if args.review_short_turns:
-                    from overlap_review import review_isolated
+                    from overlap_review import review_isolated, review_replies
                     details = short_stats["isolated"] = {}
                     words, owners = review_isolated(
                         lines, overlaps, audio, args.device, listen, confirm_voice,
                         lambda spans: _turn_embeddings(audio, spans, args.device, details), details)
+                    def neutral_listen(batch):
+                        return qwen_transcribe_oom_safe(batch, lambda jobs: recognize_short(jobs, neutral=True), log)
+
+                    words.update(review_replies(lines, overlaps, audio, neutral_listen, confirm_voice, details))
+                    details["text_edits"] = len(words)
+                    if additions:
+                        reviewed_overlaps = _merge_spans(overlaps + additions)
                     for i, text in words.items():
                         lines[i]["review_text"] = text
                     for i, owner in owners.items():
@@ -3577,6 +3585,8 @@ def run_single(argv=None):
         # 的信号，比把交叠内容强行判给某一个人更诚实。
         payload["overlaps"] = [{"start_ms": int(s), "end_ms": int(e)} for s, e in overlaps]
         log(f"[5b] 重叠语音区间 {len(overlaps)} 处（已写入 overlaps 字段）")
+    if reviewed_overlaps:
+        payload["review_overlaps"] = [{"start_ms": a, "end_ms": b} for a, b in reviewed_overlaps]
     if emotions:
         payload["emotions"] = emotions
     if aligns is not None:

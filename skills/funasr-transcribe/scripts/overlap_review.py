@@ -320,6 +320,21 @@ def resolve_conflicts(lines, alternatives, edits, stats, confirm=None, transfers
     stats["modified"] = len(edits)
 
 
+def _separate(audio, left, right, model, device):
+    """两路分离共用同一输入和尺度估计，保留未缩放音轨供复听。"""
+    import torch
+    from torchaudio.functional import resample
+
+    buf = torch.as_tensor(audio[left*16:right*16], dtype=torch.float32, device=device)
+    mixture = resample(buf, 16000, 8000)
+    tracks = model(mixture[None, None])[0]
+    if not tracks.is_cuda or tracks.shape != (2, len(mixture)) or not tracks.isfinite().all():
+        raise RuntimeError("短插话分离没有返回有效 CUDA 音轨")
+    # Conv-TasNet 的输出增益不固定。按与原信号的投影标定能量，避免把微弱残差放大成语音。
+    gain = (tracks * mixture).sum(1) / tracks.square().sum(1).clamp_min(1e-12)
+    return tracks, gain
+
+
 def _separated_clip(audio, row, model, device, margin=800, lead=None):
     """按内外能量比选取只在插话期间活跃的一路，无法区分时放弃。"""
     import torch
@@ -330,14 +345,8 @@ def _separated_clip(audio, row, model, device, margin=800, lead=None):
     right = min(len(audio) // 16, lead["end_ms"] if lead else end + margin)
     if start - left < 200 or right - end < 100:
         return None
-    buf = torch.as_tensor(audio[left*16:right*16], dtype=torch.float32, device=device)
-    mixture = resample(buf, 16000, 8000)
-    tracks = model(mixture[None, None])[0]
-    if not tracks.is_cuda or not tracks.isfinite().all():
-        raise RuntimeError("短插话分离没有返回有效 CUDA 音轨")
+    tracks, gain = _separate(audio, left, right, model, device)
     a, b = (start - left) * 8, (end - left) * 8
-    # Conv-TasNet 的输出增益不固定。先按与原信号的投影标定能量，不能把微弱残差放大成语音。
-    gain = (tracks * mixture).sum(1) / tracks.square().sum(1).clamp_min(1e-12)
     inside = tracks[:, a:b].square().mean(1)
     outside = torch.cat((tracks[:, :a-800], tracks[:, b+800:]), 1).square().mean(1)
     contrast = inside / (outside + 1e-12)
@@ -440,9 +449,12 @@ def recover_short(lines, overlaps, audio, weights, device, infer, stats, confirm
     from pypinyin import lazy_pinyin
 
     pairs = short_pairs(lines, overlaps)
+    centers = _handoffs(lines, overlaps) if confirm is not None else []
     stats.update(candidates=len(pairs), separated=0, modified=0)
-    if not pairs:
-        return {}, {}, {}
+    if confirm is not None:
+        stats.update(handoffs=len(centers), overlap_edits=0)
+    if not pairs and not centers:
+        return {}, {}, {}, []
     model = torchaudio.models.conv_tasnet_base(num_sources=2)
     model.load_state_dict(torch.load(io.BytesIO(weights), map_location="cpu", weights_only=True))
     model.to(device).eval()
@@ -451,6 +463,7 @@ def recover_short(lines, overlaps, audio, weights, device, infer, stats, confirm
         raise RuntimeError("短插话分离需要 CUDA")
     edits, alternatives, transfers = {}, {}, {}
     with torch.inference_mode():
+        additions = _review_handoffs(centers, overlaps, audio, model, device)
         for offset in range(0, len(pairs), 4):
             selected, batch = [], []
             for i, lead_idx, context in pairs[offset:offset+4]:
@@ -514,7 +527,9 @@ def recover_short(lines, overlaps, audio, weights, device, infer, stats, confirm
                                 i, lines[i], lead, pair[1], clips, expected, confirm)):
                             edits[lead_idx] = expected[1]
                             stats["duplicates"] = stats.get("duplicates", 0) + 1
-    return edits, alternatives, transfers
+    if additions:
+        stats["overlap_edits"] = len(additions)
+    return edits, alternatives, transfers, additions
 
 
 def _isolated_groups(lines):
@@ -533,6 +548,128 @@ def _isolated_groups(lines):
 
 def _span(lines, indexes):
     return lines[indexes[0]]["start_ms"], lines[indexes[-1]]["end_ms"]
+
+
+def _handoffs(lines, overlaps):
+    """仅复核两侧留空、长句与另一人短答紧接或轻微交叠的交接点。"""
+    centers = []
+    for group in _isolated_groups(lines):
+        if not 2 <= len(group) <= 5:
+            continue
+        rows = [lines[i] for i in group]
+        voiced = [s for s in rows if _words(s["text"])]
+        if len(voiced) != 2 or voiced[0] is not rows[0]:
+            continue
+        lead, reply = voiced
+        a, b = lead["start_ms"], reply["end_ms"]
+        end, start = lead["end_ms"], rows[1]["start_ms"]
+        speakers = {lead["spk"], reply["spk"]}
+        # 分人偶尔在交接点来回切出几个空碎片。只容许其出现在交接附近，不跨过第三人。
+        if (len(speakers) != 2 or None in speakers or end-a <= 2500 or not 400 <= b-reply["start_ms"] <= 2500
+                or not 0 <= end-start <= 200 or reply["start_ms"]-start > 200
+                or any(s.get("language") != "Chinese" for s in voiced)
+                or any(s["spk"] not in speakers or s.get("silent") or s["end_ms"] <= s["start_ms"]
+                       for s in rows)
+                or any(s is not reply and s["end_ms"] > start+200 for s in rows[1:])):
+            continue
+        nearby = [(x, y) for x, y in overlaps if x < b and y > a]
+        if not nearby:
+            centers.append((start+end)//2)
+        elif len(nearby) == 1:
+            x, y = nearby[0]
+            if start <= x < y <= start+200:
+                centers.append((x+y)//2)
+    return centers
+
+
+def _joint_activity(tracks, fine=False):
+    """10 ms 步长。两路须交换主次并排除串音，返回交接前后 300 ms 的活动掩码。"""
+    valid_widths = (1210*8,) if fine else (1040*8, 1240*8)
+    if (tracks.ndim != 2 or tracks.shape[0] != 2 or tracks.shape[1] not in valid_widths
+            or not tracks.is_cuda or not tracks.isfinite().all()):
+        raise ValueError("交接复核需要两条完整的 CUDA 音轨")
+    width = 10 if fine else 40
+    frames = tracks.unfold(1, width*8, 10*8)
+    energy = frames.square().mean(2)
+    # 各窗口最外侧 300 ms 作为独讲参考，主声轨须强至少 20 dB。
+    left, right = energy[:, :30].mean(1), energy[:, -30:].mean(1)
+    if (left.argmax() == right.argmax() or any(
+            p.max() < 1e-7 or p.max() < 100*p.min() for p in (left, right))):
+        return None
+    corr = (frames[0]*frames[1]).mean(1).abs() / (energy[0]*energy[1]).clamp_min(1e-20).sqrt()
+    # 短帧定位音节边缘，不能单独触发补检。主发声部分始终用 40 ms 帧核对。
+    ratio, limit = (.001, .75) if fine else (.01, .5)
+    active = ((energy.amin(0) >= 1e-7) & (energy.amin(0) >= ratio*energy.amax(0))
+              & (energy >= ratio*energy.amax(1, keepdim=True)).all(0) & (corr < limit))
+    mid = len(active)//2
+    return active[mid-30:mid+31].tolist()
+
+
+def _joint_run(masks):
+    """只取两种窗口都逐帧支持且穿过交接点的连续段，遇空即止。"""
+    if len(masks) != 2 or any(mask is None or len(mask) != 61 for mask in masks):
+        return None
+    joint = [a and b for a, b in zip(*masks)]
+    mid = lo = hi = len(joint)//2
+    if not joint[mid]:
+        return None
+    while lo > 0 and joint[lo-1]:
+        lo -= 1
+    while hi+1 < len(joint) and joint[hi+1]:
+        hi += 1
+    if lo == 0 or hi == len(joint)-1:
+        return None  # 缺少一侧的终止证据
+    start, end = (lo-mid)*10-5, (hi-mid)*10+5
+    if start <= -40 and end >= 40 and end-start >= 120:
+        return start, end
+    return None
+
+
+def _edge_run(coarse, fine):
+    """交接点偏移时，须由两种窗口、两种帧长共同确认，两条音节边界各自对齐。"""
+    if any(len(pair) != 2 or any(m is None or len(m) != 61 for m in pair) for pair in (coarse, fine)):
+        return None
+    if not all(m[30] for m in coarse + fine):
+        return None
+    edges = [[i for i, active in enumerate(mask) if active] for mask in fine]
+    if any(points[0] == 0 or points[-1] == 60 for points in edges):
+        return None
+    if any(abs(edges[0][k]-edges[1][k]) > 3 for k in (0, -1)):
+        return None
+    joint = [i for i, (a, b) in enumerate(zip(*fine)) if a and b]
+    lo, hi = joint[0], joint[-1]
+    # 短帧双路同时活跃至少八成，断裂不超过一个长帧。长帧独立支持至少 120 ms 且过半。
+    strong = [i for i in range(lo, hi+1) if coarse[0][i] and coarse[1][i]]
+    if (len(joint)*5 < (hi-lo+1)*4 or any(b-a > 4 for a, b in zip(joint, joint[1:]))
+            or len(strong) < 12 or 2*len(strong) <= hi-lo+1):
+        return None
+    # 两种帧长、两次分离在首尾都同时听见两人，才采纳该边界。
+    supported = [i for i in strong if fine[0][i] and fine[1][i]]
+    if supported[0] <= 26 and supported[-1] >= 34:
+        return (supported[0]-30)*10-5, (supported[-1]-30)*10+5
+    return None
+
+
+def _review_handoffs(centers, overlaps, audio, model, device):
+    additions = []
+    for center in centers:
+        if center < 1200 or center+800 > len(audio)//16:
+            continue
+        windows = []
+        for pre in (800, 1200):
+            tracks, gain = _separate(audio, center-pre, center+800, model, device)
+            windows.append(tracks[:, (pre-620)*8:(pre+620)*8] * gain[:, None])
+        # 两组独讲参考区相差 100 ms，分别检查连续段和音节边缘。两种证据都必须跨过交接点。
+        core = _joint_run([_joint_activity(w[:, 100*8:-100*8]) for w in windows])
+        edges = _edge_run([_joint_activity(w) for w in windows],
+                          [_joint_activity(w[:, 15*8:-15*8], fine=True) for w in windows])
+        spans = [s for s in (core, edges) if s]
+        if spans:
+            a = center + min(s[0] for s in spans)
+            b = center + max(s[1] for s in spans)
+            if not any(x <= a and y >= b for x, y in overlaps):
+                additions.append((a, b))
+    return additions
 
 
 def isolated_candidates(lines, overlaps):
@@ -654,6 +791,84 @@ def _check_owners(pending, anchors, embeddings):
         if speaker_agrees([[m[k] for k in order] for m in vectors], len(old), len(new)):
             result[tuple(ids)] = other
     return result
+
+
+def _reply_candidates(lines, overlaps, tones):
+    """上句出现了读音相近的字时才考虑联听。候选字不传给识别引擎。"""
+    groups = list(_isolated_groups(lines))
+    pairs = []
+    for left, right in zip(groups, groups[1:]):
+        if len(left) != 1 or len(right) != 1:
+            continue
+        i, j = left[0], right[0]
+        lead, reply = lines[i], lines[j]
+        a, b = lead["start_ms"], reply["end_ms"]
+        text, old = _words(lead["text"]), _words(reply["text"])
+        if (lead["spk"] == reply["spk"] or reply["start_ms"]-lead["end_ms"] > 1500
+                or not 2800 <= lead["end_ms"]-a <= 8000 or not 750 <= b-reply["start_ms"] <= 2500
+                or any(s["spk"] is None or s.get("silent") or s.get("language") != "Chinese"
+                       or not .95 <= (s.get("confidence") or 0) <= 1
+                       or {"raw_text", "review_text", "review_spk", "review_conflict"} & s.keys()
+                       for s in (lead, reply))
+                or not re.fullmatch(r"[\u3400-\u9fff]{8,32}", text)
+                or not re.fullmatch(r"[\u3400-\u9fff]{3,8}[。！？]?", reply["text"])
+                or old[-1] in text or any(x < b and y > a for x, y in overlaps)):
+            continue
+        last = tones(old)[-1]
+        if not re.fullmatch("[a-z]+[1-4]", last):
+            continue
+        sounds = tones(text)
+        donors = {c for c, sound in zip(text, sounds) if re.fullmatch(last[:-1]+"[1-4]", sound)}
+        if len(donors) != 1 or last in sounds:
+            continue
+        donor, = donors
+        if not re.search(r"[零〇一二三四五六七八九十百千万亿两]", old[-1]+donor):
+            pairs.append((i, j, donor))
+    return pairs
+
+
+def _reply_vote(lead, reply, donor, votes, aed):
+    """需联听原音、带上文短答与独立 AED 全文相符，末字确实在回复区间。"""
+    if len(votes) != 2 or not all(.98 <= (r.get("confidence") or 0) <= 1 for r in [*votes, aed]):
+        return None
+    old = _words(reply["text"])
+    new = _words(votes[1]["transcription"])
+    joint = _words(lead["text"]) + new
+    if (new != old[:-1]+donor or new in _words(lead["text"])
+            or re.findall(_CUES, old) != re.findall(_CUES, new)
+            or _words(votes[0]["transcription"]) != joint or aed["text"] != joint):
+        return None
+    start = reply["start_ms"]-lead["start_ms"]
+    end = reply["end_ms"]-lead["start_ms"]
+    if not _spoken_during_reply(aed, start, end):
+        return None
+    token, a, b = aed["timestamp"][-1]
+    if token == donor and start <= a*1000 < b*1000 <= end:
+        return new + reply["text"][len(old):]
+    return None
+
+
+def review_replies(lines, overlaps, audio, infer, confirm, stats):
+    from pypinyin import Style, lazy_pinyin
+
+    pairs = _reply_candidates(lines, overlaps, lambda text: lazy_pinyin(text, style=Style.TONE3))
+    edits = {}
+    for i, j, donor in pairs:
+        lead, reply = lines[i], lines[j]
+        # 不拼音频、不截停顿、不提示目标字。两引擎联听的是同一原始连续区间。
+        joint = audio[lead["start_ms"]*16:reply["end_ms"]*16]
+        short = audio[reply["start_ms"]*16:reply["end_ms"]*16]
+        votes = infer([(joint, ""), (short, lead["text"])])
+        if len(votes) != 2:
+            raise ValueError("短答上下文复听结果不完整")
+        if _words(votes[1]["transcription"]) == _words(reply["text"]):
+            continue
+        aed, = _aed_votes(confirm, j, [joint])
+        new = _reply_vote(lead, reply, donor, votes, aed)
+        if new:
+            edits[j] = new
+    stats.update(reply_candidates=len(pairs), reply_edits=len(edits))
+    return edits
 
 
 def review_isolated(lines, overlaps, audio, device, infer, confirm, embeddings, stats):
