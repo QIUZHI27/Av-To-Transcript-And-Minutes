@@ -100,7 +100,9 @@ from qwen_asr import (aed_batch_plan, aed_transcribe_oom_safe, merge_aed_results
                       split_wav_at_quiet)
 import soundfile as sf
 
-tmp = Path(tempfile.mkdtemp(prefix="t_mem_patch_"))
+# 固定让临时目录含 _d，覆盖用例 B 曾把目录名误当成切片标记的情况。
+workspace = tempfile.TemporaryDirectory(prefix="t_mem_patch_d_")
+tmp = Path(workspace.name)
 wavs = []
 for i, dur in enumerate((2.0, 3.0, 4.0)):
     p = tmp / f"w{i}.wav"
@@ -175,16 +177,23 @@ res = aed_transcribe_oom_safe(m, wavs, ctx)
 check("拆单后全成功", [r["text"] for r in res] == [f"ok:w{i}" for i in range(3)], f"got {[r['text'] for r in res]}")
 check("调用序列 1 批 + 3 单", len(m.calls) == 4 and len(m.calls[0]) == 3, f"got {len(m.calls)}")
 
-# 用例 B: 单长段空 → 二分重试并合并
-wlong = tmp / "long.wav"
+# 用例 B: 仅原文件返回空结果。目录和原文件名里的 _d 都不能让它跳过重试。
+logs.clear()
+wlong = tmp / "long_demo.wav"
 sf.write(str(wlong), y, sr)  # 2s 带静音
-beh_b = lambda u, paths: ok(u, paths) if any("_d" in p for p in paths) else empty(u, paths)
+beh_b = lambda u, paths: empty(u, paths) if paths == [str(wlong)] else ok(u, paths)
 m = FakeModel(beh_b)
 res = aed_transcribe_oom_safe(m, [str(wlong)], ctx)
+left, right = tmp / "long_demo_d0a.wav", tmp / "long_demo_d0b.wav"
+check("二分重试按原文件、前段、后段依次调用", m.calls == [[str(wlong)], [str(left)], [str(right)]],
+      f"got {m.calls}")
 check("二分重试合并为单结果", len(res) == 1, f"got {len(res)}")
-check("合并文本含两半", " " in res[0]["text"] and res[0]["text"].startswith("ok:long"), f"got {res[0]['text']!r}")
-check("合并含时间戳平移", len(res[0]["timestamp"]) == 2 and res[0]["timestamp"][1][1] > 0.5,
-      f"got {res[0]['timestamp']}")
+merged = res[0] if res else {}
+check("合并文本含两半", merged.get("text") == f"ok:{left.stem} ok:{right.stem}", f"got {merged.get('text')!r}")
+# 与用例 [5] 使用相同的音频，后半段时间戳应按静音切点平移。
+offset = split_ms / 1000.0
+check("合并含时间戳平移", merged.get("timestamp") == [["你", 0.0, 0.5], ["你", offset, offset + 0.5]],
+      f"got {merged.get('timestamp')}")
 check("重试链有日志", any("拆小重试" in s for s in logs))
 
 # 用例 C: 段短于 min_split_s → 不重试
@@ -197,6 +206,7 @@ m = FakeModel(empty)
 res = aed_transcribe_oom_safe(m, wavs, {**ctx, "min_split_s": 100.0})
 check("拆单到限返回原状", len(m.calls) == 4 and [r["text"] for r in res] == [""] * 3,
       f"calls={len(m.calls)}")
+workspace.cleanup()
 
 print("[8] GPU 显存对比(patch 前 vs 后)" + ("" if torch.cuda.is_available() else " —— 无 GPU,跳过"))
 if torch.cuda.is_available():
