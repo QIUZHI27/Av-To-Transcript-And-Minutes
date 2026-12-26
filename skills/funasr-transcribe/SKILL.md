@@ -5,7 +5,7 @@ description: "本地音视频转文字（离线、无需 API 密钥）：录音/
 
 # FunASR / Qwen3-ASR 本地语音转写
 
-> **本副本归属 ZCode 侧仓库**（`skills/funasr-transcribe/`，随仓库分发；ZCode 会话经技能钩子加载本副本）。
+> **会议交付**　转写原文保留字面内容。常规会议纪要使用 `meeting-notes-expert` v1.29.0 起的办公规范第二版，保留七项信息、六节结构和六列待办表。用该技能的 `scripts/word.py create 底稿.md --kind minutes -o 纪要.docx` 出稿，或在转写项目根目录运行 `python tools/word_layout.py 底稿.md -o 交付目录`。总结沿用听脑风格。
 > 脚本真源在本仓库根 `av_to_transcript_and_minutes.py` 与 `skills/funasr-transcribe/scripts/`（2026-11-02 自 `Daily Use/publish/av-to-transcript-and-minutes` 整体移入项目根）。
 >
 > **本机（2026-11-02 起）只走云端识别**：识别环节统一用阿里云百炼 `--engine cloud`，不加载本地 ASR 大模型。本机默认值由环境变量 `ASR_ENGINE=cloud` 提供（管线 `--asr-engine` 默认读它），密钥走 `DASHSCOPE_API_KEY`。**本地仍保留说话人分离**（fsmn-vad 切段 + cam++ 声纹聚类，依赖 torch/funasr/sklearn），会议与访谈原文必须靠它出说话人标签。依赖装在项目内 `.venv`（Python 3.12，uv 管理）。
@@ -65,7 +65,7 @@ python qwen_asr.py 嘈杂.m4a --denoise              # 含 BGM/强噪前处理
 python qwen_asr.py 录音.m4a --vad firered           # 强制 FireRedVAD 切段（默认 auto：分离链路 fsmn、纯分段 firered）
 python qwen_asr.py 录音.m4a --rttm                 # 额外出 .rttm 说话人日志（pyannote.metrics/meeteval 可直接读）
 python qwen_asr.py 录音.m4a --srt --max-cps 9      # 字幕按 9 字/秒补足展示时长（默认 12）
-python qwen_asr.py 长录音.m4a --hotwords "十三希诺,ZCode"   # 热词偏置（prompt 层，弱于 --replace）
+python qwen_asr.py 长录音.m4a --hotwords "十三希诺,试样单"   # 热词偏置（prompt 层，弱于 --replace）
 ```
 
 输出：stdout 全文；音频同目录落 `.json`（结构化：segments / sentences）；`--srt` 时额外落 `.srt`。
@@ -246,9 +246,7 @@ python av_to_transcript_and_minutes.py 录像.mp4 --max-cps 9 --min-dur 800   # 
 
 ## 脚本真源说明
 
-本工作区为 ZCode 侧副本：真源在本仓库根的 `av_to_transcript_and_minutes.py` 与
-`skills/funasr-transcribe/scripts/`（2026-11-02 主仓库已从 `Daily Use/publish/av-to-transcript-and-minutes` 整体移入项目根）。
-技能目录内脚本与仓库根脚本同批维护；ZCode 会话经技能钩子加载本副本，不再回写 Daily Use 工作目录。
+转写项目 `av-to-transcript-and-minutes` 的管线入口为仓库根目录的 `av_to_transcript_and_minutes.py`。纪要排版、校验与导出优先使用 `MEETING_SKILL_DIR`，默认读取 `~/.codex/skills/meeting-notes-expert/`。已有底稿可直接生成附稿，无需重新转写。
 单元自测：`python skills/funasr-transcribe/scripts/test_qwen_asr_units.py`、`.../test_itn_zh.py`；
 链路回归：`python test_pipeline_e2e.py`（自动合成 TTS 视频跑全链路，17 项断言，期望 ALL PASS）。
 

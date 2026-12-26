@@ -14,13 +14,13 @@
       └─ ⑤ 组稿与排版      转写文稿（普通）或会议原文（带时间戳与说话人）→ 规范 docx
 ```
 
-管线不生成纪要。它产出带 `[分:秒] 说话人N：` 标签的会议原文，再由会话内 AI 按 [meeting-notes-expert](https://github.com/ADC1920/meeting-notes-expert) 模板提炼。确定性工作留给脚本，理解性工作交给 AI。
+管线不生成纪要。它产出带 `[分:秒] 说话人N：` 标签的会议原文，再由会话内 AI 按 [meeting-notes-expert](https://github.com/QIUZHI27/meeting-notes-expert) 模板提炼。确定性工作留给脚本，理解性工作交给 AI。
 
 ```bash
 python av_to_transcript_and_minutes.py <视频/音频文件或文件夹> [-o 输出目录] [--meeting] [--srt] …
 ```
 
-v2.19.0 ｜ Windows / Linux / macOS ｜ Python 3.10+ ｜ FFmpeg 需在 PATH
+v2.20.0 ｜ Windows / Linux / macOS ｜ Python 3.10+ ｜ FFmpeg 需在 PATH
 
 ## Windows 本地使用
 
@@ -30,7 +30,7 @@ v2.19.0 ｜ Windows / Linux / macOS ｜ Python 3.10+ ｜ FFmpeg 需在 PATH
 
 用户指定总结稿或纪要时，Agent 阅读原文后撰写并审核，根据内容决定标题层级、重点、列表和表格。短结论可以直接成段，对照数据可用表格，不强制套用章节。桌面入口本身只转写，不调用模型代写附稿。
 
-- 安装 meeting-notes-expert v1.28.1 或更高版本，新建纪要按格式 2 排版，详见下方六节说明。总结沿用听脑风格，可用 `> ` 标出概要、`## [03:20] 议题` 生成章节速览。技能缺失时使用本地基础版式。原文按字面排版，已排好的 DOCX 照原样交付。三类成稿页底居中显示动态页码 `-n-`。
+- 安装 `meeting-notes-expert` v1.29.0 或更高版本。常规纪要采用办公规范第二版，页脚左列会议主题、右列动态页码及总页数。总结沿用听脑风格，可用 `> ` 标出概要、`## [03:20] 议题` 生成章节速览。原文按字面保留，原文和总结的页码仍居中显示 `-n-`。已排好的 DOCX 保留原样。技能缺失时使用本地基础版式。
 - 已有原文时，Agent 可直接制作 Word，也可在临时目录写好底稿后运行 `python tools/word_layout.py "临时目录/总结-主题-日期.md" -o "交付目录"`。只生成附稿，无需重新识别。核验后清理 Agent 创建的临时底稿，保留用户提供的文件。
 - 已有附稿时，单文件 `--docx-only` 命令可加 `--companion-docx "总结-主题-日期.docx"` 原样发布定稿，或加 `--companion-md "纪要-主题-日期.md"` 将指定底稿转成 Word。两项互斥，程序不会自动挑选附近文件。
 - 内置工具支持 UTF-8 底稿中的 `#` 至 `####` 标题、`**重点**`、`- 列表`、`> 提示` 和首尾带竖线的表格（分隔行每列至少三个短横线）。更复杂的版式由 Agent 直接制作 DOCX。附稿结构标记不会用于解释转写原话。
@@ -275,7 +275,7 @@ python av_to_transcript_and_minutes.py 录音.wav --meeting --asr-engine qwen --
 python tools/minutes_quality.py 会议纪要-x.docx --export --check --source 会议原文-x.md
 ```
 
-纪要技能 v1.28.1 导出 schema_version 4。
+纪要技能 v1.29.0 导出 schema_version 4。
 
 - 新纪要的 `document_kind` 为 `agenda`。`action_items[]` 从「待办事项」提取 `id`、`task`、`owner`、`collaborator`、`due`、`note`。无任务时返回空数组。历史会议稿及其他文种仍可读取。
 - `decisions[]`：`{text, source}` 对象数组；`decision_texts[]` 保留纯文本形态供旧消费方使用
@@ -305,14 +305,14 @@ python tools/strip_minutes_sources.py --selftest
 
 ### 纪要文体：一事一说
 
-会议纪要按格式 2 输出。标题居中，紧接会议主题、会议时间、会议地点、主持人、记录人、参会人员、缺席人员七行。一级标题为红色二号宋体加粗，二、三级为三号仿宋加粗，正文为三号仿宋_GB2312，缺少字库时使用标准仿宋。
+常规会议纪要用 A4 纵向，四边留 25 毫米。标题、会议主题居中。底稿中会议时间、会议地点、主持人、记录人各一行，Word 中自动分栏。参会和缺席名单各自通栏。一级、二级标题用 16、14 磅黑体，正文用 12 磅宋体。每个议题下将核心讨论和决议按标签对齐，未决事项说明原因。
 
 | 顺序 | 内容 |
 | --- | --- |
 | 一、会议目的 | 两三句话说明背景和目标 |
 | 二、会议议程 | 逐条列出当次会议议程 |
 | 三、会议内容摘要 | 各议题分别写核心讨论和结论/决议 |
-| 四、待办事项 | 全表无底色，表头黑字加粗，六列依次为序号、待办任务内容、责任人、协办人、完成时限、备注 |
+| 四、待办事项 | 全表无底色，表头与责任人黑字加粗，六列依次为序号、待办任务内容、责任人、协办人、完成时限、备注 |
 | 五、下次会议计划 | 预计时间和预计议题 |
 | 六、其他需要说明的事项 | 需协调、上报或延期的事项 |
 
@@ -425,7 +425,7 @@ CLI 可用 `--json --include-transcript` 获取同一份结构化结果。此选
 
 ### 接入 MCP 客户端
 
-以 ZCode 为例，在 `~/.zcode/cli/config.json` 的 `mcp.servers` 下加一项即可，下次会话自动加载：
+在支持 stdio 的客户端注册本地服务。以下为示意，按客户端要求填写解释器及脚本的绝对路径。
 
 ```json
 {
@@ -493,15 +493,15 @@ Av-To-Transcript-And-Minutes/
 
 ## 纪要与 Word 文档技能（独立项目）
 
-纪要的模板、校验器与排版脚本在独立仓库 [ADC1920/meeting-notes-expert](https://github.com/ADC1920/meeting-notes-expert)，本仓不携带副本。统一入口 `meeting-notes-expert` 可整理总结、生成 Word，也可对现有文档做修订、批注和预览。基础 Word 出稿随转写项目提供。
+纪要的模板、校验器与排版脚本在独立仓库 [QIUZHI27/meeting-notes-expert](https://github.com/QIUZHI27/meeting-notes-expert)，本仓不携带副本。统一入口 `meeting-notes-expert` 可整理总结、生成 Word，也可对现有文档做修订、批注和预览。基础 Word 出稿随转写项目提供。
 
 ```bash
-git clone https://github.com/ADC1920/meeting-notes-expert.git ~/.zcode/skills/meeting-notes-expert
-python "$HOME/.zcode/skills/meeting-notes-expert/scripts/validate_minutes.py" --selftest
+git clone https://github.com/QIUZHI27/meeting-notes-expert.git ~/.codex/skills/meeting-notes-expert
+python "$HOME/.codex/skills/meeting-notes-expert/scripts/validate_minutes.py" --selftest
 ```
 
 本仓的 `tools/minutes_quality.py` 与 `tools/meeting_index.py` 按
-`MEETING_SKILL_DIR` → `~/.zcode/skills` → `~/.agents/skills` → `~/.claude/skills` → `~/.codex/skills`
+`MEETING_SKILL_DIR` → `~/.codex/skills` → `~/.agents/skills` → `~/.claude/skills`
 顺序自动找技能。缺失时会提示并跳过导出或索引，不影响转写。
 
 开发时将独立仓库放在本项目同级。运行 `python scripts/check_skill_sync.py` 可检查文件和版本，`--user-root` 可明确指定安装根目录，例如 `~/.codex/skills`。如需同步，先核对本机差异并保留需要的修改，再运行 `python scripts/check_skill_sync.py --fix`。

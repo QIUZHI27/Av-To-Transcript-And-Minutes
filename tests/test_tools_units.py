@@ -217,6 +217,18 @@ def test_minutes_quality():
         print("  SKIP python-docx 未安装（由 skill-minutes job 覆盖）")
         return
     import minutes_quality as mq
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as root, patch.object(Path, "home", return_value=Path(root)), \
+            patch.dict(os.environ, {"MEETING_SKILL_DIR": ""}):
+        check("未安装时不使用仓库副本", mq._skill_dir() is None)
+        agents = Path(root) / ".agents/skills/meeting-notes-expert"
+        codex = Path(root) / ".codex/skills/meeting-notes-expert"
+        for path in (agents, codex):
+            (path / "scripts").mkdir(parents=True)
+            (path / "scripts/validate_minutes.py").touch()
+            check(f"可定位 {path.parts[-3]} 安装", mq._skill_dir() == path)
+        os.environ["MEETING_SKILL_DIR"] = str(agents)
+        check("明确指定目录优先", mq._skill_dir() == agents)
     check("技能可定位", mq._skill_dir() is not None)
     mod = mq._load_validator()
     check("校验器可加载", hasattr(mod, "validate"))
@@ -1054,7 +1066,7 @@ def test_shared_rules_check():
     import check_shared_rules as sr
 
     # 规则一：无标记时能插到锚点之后，且不破坏仓特有内容
-    doc = "# 规则\n\n通用规则见全局 `~/.zcode/AGENTS.md`。\n\n## 仓特有\n\n内容。\n"
+    doc = "# 规则\n\n通用规则见全局 `~/.codex/AGENTS.md`。\n\n## 仓特有\n\n内容。\n"
     body = "\n## 共享\n\n规则正文。\n"
     filled = sr.replace_shared(doc, body)
     check("无标记可插入", filled is not None and sr.BEGIN in filled)
