@@ -2,7 +2,7 @@
 
 把录音和视频转成带时间戳、说话人标签的 Word 原文。支持批量转写、断点续跑、SRT / VTT 字幕、跨会议检索和 MCP 工具调用。
 
-**v2.21.0** · Python 3.10+ · FFmpeg · [MIT 许可](LICENSE) · [转写技能](skills/funasr-transcribe/SKILL.md) · [纪要技能](https://github.com/QIUZHI27/meeting-notes-expert)
+**v2.21.1** · Python 3.10+ · FFmpeg · [MIT 许可](LICENSE) · [转写技能](skills/funasr-transcribe/SKILL.md) · [纪要技能](https://github.com/QIUZHI27/meeting-notes-expert)
 
 [快速开始](#快速开始) · [从原文到纪要](#从原文到纪要) · [常用参数](#常用参数) · [输出文件](#输出文件) · [工具与检索](#工具与检索) · [接入 MCP 客户端](#接入-mcp-客户端) · [验证与质量基线](#验证与质量基线)
 
@@ -12,7 +12,7 @@
 | 保留底稿，后续改名、校对或补字幕 | 使用 `--meeting`，按需加 `--srt`、`--vtt` 或 `--rttm` | Markdown、Word、转写缓存、运行清单和所选附加文件 |
 | 会议纪要或总结 | 将原文交给 AI 助手，用 [meeting-notes-expert](https://github.com/QIUZHI27/meeting-notes-expert) 提炼并审阅 | 六节会议纪要和待办表，或按主题整理的总结稿 |
 
-**本版更新**　v2.21.0 增加[短插话音频回归](#短插话音频回归)和可选的中文短插话复听，覆盖抢话、短回复与反对意见。
+**本版更新**　v2.21.1 在[短插话音频回归](#短插话音频回归)中增加双男声和运动会两组对照。新增可选的短句复核，检查极短回复、重叠词首及被切碎的说话人归属。
 
 v2.20.0 接入 `meeting-notes-expert` v1.29.0 的办公规范第二版。常规纪要和「格式 2」使用同一版式。技能查找优先读取 `MEETING_SKILL_DIR` 和 Codex 用户目录。已有原文或纪要底稿时，可直接[生成 Word 并校验](#从原文到纪要)，无需重新识别。
 
@@ -278,7 +278,13 @@ python av_to_transcript_and_minutes.py "录音.wav" --meeting --asr-engine qwen 
 
 当插话疑似被记到主讲人名下时，程序先检查短句串音及主讲段内唯一的完整分句，再按整段重新分离。只有 Qwen 和 FireRed 各自核对短句与主讲人其余全文都相符时，才能同时修正两人的文字。未解决的冲突保留原话，逐段响应的 `review_conflict` 给出另一种读法，运行统计的 `overlap_review.short_recovery.unresolved_ms` 列出复核位置。
 
-开关使用独立识别缓存。只调整可读稿和相应的逐段响应，保留原始分离、重叠区间、字幕和 RTTM。`--json --include-transcript` 结果里的变更行带有 `unreviewed_text`，可回看处理前的内容。
+需要额外复核时，在 `--asr-extra` 中同时启用 `--short-confirm-aed --review-short-turns`。此选项默认关闭。
+
+- 首音被盖住时，复听结果须得到另一引擎的支持。对于转写为空的极短片段，还要扩大分离范围，在两种无提示窗口中确认同一单字。
+- 同一句话出现在两人名下时，短句保留。只有两路分离后的全文都经 Qwen 和 FireRed 核对，且在插话时段能定位主讲人的其他发音，才去掉长句中重复的完整分句。两人确实说了同一句时保留两份。
+- 对与相邻发言隔开的短句，检查是否有单个音节被误拆成两个字。程序会核对能量峰、读音和两种裁剪边界下的双引擎结果。两人会议中，只有一人有文字、另一人仅有空碎片时，整句复听须吻合，且每人至少有三段独立长句。CAM++ 与 WeSpeaker 对整句和有字区间都支持换人，才修正归属。声纹复核需要本地 ModelScope 缓存中的 CAM++ 和 pyannote community-1 的 embedding，缺失时保留原归属并记录降级。
+
+开关使用独立识别缓存，只调整可读稿和相应的逐段响应。原始分段、重叠区间、字幕和 RTTM 保持不变。`--json --include-transcript` 中的 `unreviewed_text` 和 `unreviewed_spk` 分别保留修改前的文字与说话人编号。`--raw-transcript` 可查看原始版本。语气词弱读、极短发言和声线相近时仍可能误识别，关键意见请回听。
 
 ### 纪要核对与交付
 
@@ -531,6 +537,22 @@ python tests/test_quality_baseline.py --only short --strict --no-generate --shor
 - 同一批语音生成 `short_control.wav`（顺序对照）、`short.wav`（单声道混音）及两份 `.wav.ref.json`。默认放在 `.tmp/fixtures/`，仅使用合成台词，音频、权重和实测结果不入库。
 - 抢话、短回复、反对意见各 4 条，覆盖句尾与句中重叠、不同音量和互换发言人。先用两段独立发言确认身份，再按标注时间、有效发声、文件指纹和顺序版重建的波形验证素材。两版均使用 `--no-separate` 跳过背景音乐分离，禁用业务热词和纠错词典。
 - 顺序对照至少命中 10/12，不能出现伪重叠或误改。混音至少检出 10 个标注重叠位置。每段检测至少一半需在对应标注内，去重后须覆盖标注重叠时长的一半且不少于 80 毫秒。原去重至少命中 7/12，每类至少 2/4。开启短插话复听后至少命中 11/12，每类至少 3/4，反对意见须 4/4。校对不能丢失原来正确的任何一句，也不能增加按人字错率和重复单元数。这些下限只适用于上述合成回归集。
+
+**复现双男声和运动会对照**
+
+生成与测试使用相同的 `--short-profile`。下列命令在 `.tmp/fixtures/library/` 生成新素材。将两处 `library` 换成表内其他组名即可分别运行，每次报告另取新文件名。
+
+```bash
+python scripts/make_fixtures.py --only short --short-profile library --kokoro-dir "模型目录"
+python tests/test_quality_baseline.py --only short --short-profile library --strict --no-generate --short-separator conv_tasnet_base_libri2mix.pt --short-confirm-aed --review-short-turns --short-report .tmp/library.json
+```
+
+| 原版 | 发音对照 | `voices/` 下所需音色 | 对照处理 |
+| --- | --- | --- | --- |
+| `library-original` | `library` | `zm_029.pt`、`zm_050.pt` | 保留“知道啦”的台词，将末字从轻声改为清晰的一声读法。裁静音时忽略间隔超过 200 毫秒的孤立弱脉冲。 |
+| `sports-original` | `sports` | `zf_038.pt`、`zm_053.pt` | 对单独合成容易带尾音的男声双字回复，附加下文合成。只在预计词界附近有唯一可靠的静音间隔时分开，无法确认时生成失败。 |
+
+各组独立保存，发音对照沿用原台词、音色、增益和混音规则，按实际波形重新计算起止时间。评分不合并“了”和“啦”，也不接受多出的尾字。报告中的 `control_before`、`control` 是同一条顺序音轨复核前后的结果，`before`、`after` 对应同一条混音。只有启用短句复核时才允许改动顺序对照，每处改动必须对应一条从漏句变成完整命中的目标。两组发音对照开启短句复核时，顺序与混音各须命中 12/12 且无跨人重复。原版按原门槛单独评测，比较识别改进时须核对音频指纹。
 
 本项目的回归阈值为 DER ≤ 0.25、CER ≤ 0.30。历史合成双人样本曾测得 DER 9.86%、CER 0，检测到 1 处 5.4 秒重叠。该结果只描述对应的测试素材。
 

@@ -1,4 +1,4 @@
-"""保守的抢话去重。原始发言、RTTM 和字幕不变，仅给可读稿提供候选文本。"""
+"""保守的抢话与短句复核。保留原始发言、RTTM 和字幕，候选文字和归属仅应用于可读稿。"""
 from collections import defaultdict
 import re
 
@@ -259,15 +259,15 @@ def _words(text):
     return re.sub(r"[，。！？、,.!?\s]", "", text)
 
 
-def _transfer_candidate(short, lead, plain, prompted):
-    """短句落在另一人名下的疑点，必须是一处完整分句，不能拆掉否定词。"""
+def _transfer_candidate(short, lead, plain, prompted, *, duplicate=False):
+    """短句落在长句中，必须是一处完整分句。重复与错位分别核对。"""
     phrase = _words(plain["transcription"])
     old = _words(short["text"])
     text = lead["text"]
     if (not re.fullmatch(r"[\u3400-\u9fff]{2,8}", phrase)
-            or phrase != _words(prompted["transcription"]) or phrase in old
+            or phrase != _words(prompted["transcription"])
             or not all(.98 <= (p.get("confidence") or 0) <= 1 for p in (plain, prompted))
-            or re.search(_CUES, old) or "review_text" in lead or text.count(phrase) != 1
+            or "review_text" in lead or text.count(phrase) != 1
             or lead["end_ms"] - lead["start_ms"] > 10000
             or not lead["start_ms"] + 200 <= short["start_ms"] < short["end_ms"] <= lead["end_ms"] - 200):
         return None
@@ -275,7 +275,13 @@ def _transfer_candidate(short, lead, plain, prompted):
     if not match:
         return None
     remainder = text[:match.start()] + text[match.end():]
-    # 首轮短句须含有主讲人的连续文字，不能覆盖清晰的独立应答。
+    if duplicate:
+        if (phrase == old and len(phrase) >= 4 and .98 <= (short.get("confidence") or 0) <= 1
+                and min(len(_words(text[:match.start()])), len(_words(text[match.end():]))) >= 4):
+            return short["text"], remainder
+        return None
+    if phrase in old or re.search(_CUES, old):
+        return None
     if any(old[k:k+3] in remainder for k in range(len(old) - 2)):
         return prompted["transcription"], remainder
     return None
@@ -348,7 +354,85 @@ def _separated_clip(audio, row, model, device, margin=800, lead=None):
     return clip
 
 
-def recover_short(lines, overlaps, audio, weights, device, infer, stats):
+def _aed_votes(confirm, i, clips):
+    """FireRed 原生结果用 text，统一到复听使用的 transcription。不得把缺失投票视为否决。"""
+    rows = confirm(i, clips)
+    if (not rows or len(rows) != len(clips) or any(not isinstance(r.get("text"), str) for r in rows)):
+        raise ValueError("FireRed 复听结果不完整")
+    return [dict(r, transcription=r["text"]) for r in rows]
+
+
+def _spoken_during_reply(vote, start_ms, end_ms):
+    """主讲人的其余文字必须在插话位置仍有发音，不能仅凭两人说了同一句就删。"""
+    stamps = vote.get("timestamp") or []
+    previous, tokens, inside = 0, [], 0
+    for token, a, b in stamps:
+        if not previous <= a < b or b == float("inf"):
+            return False
+        tokens.append(token)
+        previous = b
+        if start_ms <= (a + b) * 500 <= end_ms:
+            inside += 1
+    return inside >= 2 and "".join(tokens) == vote.get("text")
+
+
+def _confirm_duplicate(i, row, lead, other, clips, expected, confirm):
+    # 从主讲人整段分离出两路，同时核对两路全文、插话期间的字级时间和有声帧。
+    start = row["start_ms"] - lead["start_ms"]
+    end = row["end_ms"] - lead["start_ms"]
+    frames = other[start*16:end*16].unfold(0, 160, 160)
+    active = frames.square().mean(1) > .0225 * other.square().mean()
+    if active.float().mean() < .5:
+        return False
+    votes = _aed_votes(confirm, i, clips)
+    return (_verified_pair(votes, expected, "transcription")
+            and _spoken_during_reply(votes[1], start+120, end+120))
+
+
+def _onset_candidate(row, lead, plain, prompted, pinyin):
+    """重叠发生在词首。首音后只容许第二字同音，否定、表决或数字均保留。"""
+    old = _words(row["text"])
+    new = _words(prompted["transcription"])
+    confidence = row.get("confidence") or 0
+    overlap = lead["end_ms"] - row["start_ms"]
+    return (80 <= overlap <= (row["end_ms"] - row["start_ms"]) / 2
+            and re.fullmatch(r"[\u3400-\u9fff]{3,8}", old)
+            and re.fullmatch(r"[\u3400-\u9fff]{3,8}", new)
+            and new[0] != old[0] and new[2:] == old[2:] and pinyin(new[1]) == pinyin(old[1])
+            and new not in _words(lead["text"])
+            and not re.search(_CUES + r"|[零〇一二两三四五六七八九十百千万亿]", old + new)
+            and 0 < confidence < 1 and _words(plain["transcription"]) == new
+            and all(max(.98, confidence+.04) <= (r.get("confidence") or 0) <= 1
+                    for r in (plain, prompted)))
+
+
+def _empty_candidate(row, context, plain, prompted):
+    """空转写的极短语音，补静音后可能多出尾字。存在语义冲突时禁止补写。"""
+    word = _words(plain["transcription"])
+    other = _words(prompted["transcription"])
+    return (not row["text"] and row["end_ms"] - row["start_ms"] < 500
+            and .95 <= (plain.get("confidence") or 0) <= 1
+            and re.fullmatch(r"[\u3400-\u9fff]", word) and word not in context
+            and (other == word or (other == word + "的" and 0 < (prompted.get("confidence") or 0) < .90))
+            and not re.search(_CUES, word))
+
+
+def _verify_empty(audio, row, model, device, plain, infer):
+    """扩大分离窗口，只去掉额外的低能量尾垫。双窗口复听必须一致。"""
+    batch = []
+    # 不把同时发言的长句作为提示，避免单字结果被上文带偏。
+    for margin in (1200, 1600):
+        clip = _separated_clip(audio, row, model, device, margin=margin)
+        if clip is None or clip[-1600:].square().mean() > .0025 * clip[:-1600].square().mean():
+            return False
+        batch.append((clip[:-1600].cpu().numpy(), ""))
+    votes = infer(batch)
+    return len(votes) == 2 and all(
+        .98 <= (r.get("confidence") or 0) <= 1
+        and _words(r["transcription"]) == _words(plain["transcription"]) for r in votes)
+
+
+def recover_short(lines, overlaps, audio, weights, device, infer, stats, confirm=None):
     """在 CUDA 上分离人声。用不同的静音边界及上下文交叉核对，整轮成功才采用。"""
     import io
     import torch
@@ -395,17 +479,234 @@ def recover_short(lines, overlaps, audio, weights, device, infer, stats):
                     edits[i] = text
                 elif conflicts:
                     alternatives[i] = conflicts[0]
+                elif confirm and _onset_candidate(lines[i], lines[lead_idx], results[2*j],
+                                                  results[2*j+1], lazy_pinyin):
+                    expected = results[2*j]["transcription"]
+                    votes = _aed_votes(confirm, i, [batch[2*j][0], batch[2*j+1][0]])
+                    if _verified_pair(votes, (expected, expected), "transcription"):
+                        edits[i] = expected
+                        stats["onsets"] = stats.get("onsets", 0) + 1
+                elif confirm and _empty_candidate(lines[i], context, results[2*j], results[2*j+1]):
+                    if _verify_empty(audio, lines[i], model, device, results[2*j], infer):
+                        edits[i] = results[2*j]["transcription"]
+                        stats["empty"] = stats.get("empty", 0) + 1
                 else:
                     lead = lines[lead_idx]
-                    expected = _transfer_candidate(lines[i], lead, results[2*j], results[2*j+1])
+                    duplicate = bool(confirm and _words(lines[i]["text"]) == _words(results[2*j]["transcription"])
+                                     and any(a <= lines[i]["start_ms"] and lines[i]["end_ms"] <= b
+                                             for a, b in overlaps))
+                    expected = _transfer_candidate(lines[i], lead, results[2*j], results[2*j+1],
+                                                   duplicate=duplicate)
                     if not expected:
                         continue
-                    alternatives[i] = expected[0]
+                    if not duplicate:
+                        alternatives[i] = expected[0]
                     # 用完整主讲段再分一次。两路无提示复听须恰好得到插话和去掉该句的全文。
                     pair = _separated_clip(audio, lines[i], model, device, lead=lead)
                     if pair is not None:
                         clips = [torch.nn.functional.pad(part, (1920, 1920)).cpu().numpy() for part in pair]
                         votes = infer([(clip, "") for clip in clips])
-                        if _verified_pair(votes, expected, "transcription"):
+                        if not _verified_pair(votes, expected, "transcription"):
+                            continue
+                        if not duplicate:
                             transfers[i] = lead_idx, expected[1], clips
+                        elif (lead_idx not in edits and _confirm_duplicate(
+                                i, lines[i], lead, pair[1], clips, expected, confirm)):
+                            edits[lead_idx] = expected[1]
+                            stats["duplicates"] = stats.get("duplicates", 0) + 1
     return edits, alternatives, transfers
+
+
+def _isolated_groups(lines):
+    """只看两侧留空的完整发言。交叠、邻近他人发言和已校对的片段不参与。"""
+    group, right = [], -1
+    for i in sorted(range(len(lines)), key=lambda k: lines[k]["start_ms"]):
+        start = lines[i]["start_ms"]
+        if group and start - right >= 400:
+            yield group
+            group = []
+        group.append(i)
+        right = max(right, lines[i]["end_ms"])
+    if group:
+        yield group
+
+
+def _span(lines, indexes):
+    return lines[indexes[0]]["start_ms"], lines[indexes[-1]]["end_ms"]
+
+
+def isolated_candidates(lines, overlaps):
+    """按原始时间轴筛出疑似误拆的双字词、分人碎段，以及独立的长句声纹样本。"""
+    words, turns, anchors = [], [], defaultdict(list)
+    speakers = {s["spk"] for s in lines}
+    for group in _isolated_groups(lines):
+        if len(group) > 5:
+            continue
+        rows = [lines[i] for i in group]
+        a, b = _span(lines, group)
+        if (any(s.get("silent") or "review_text" in s or "raw_text" in s or "review_conflict" in s
+                or s["spk"] is None or s["end_ms"] <= s["start_ms"] for s in rows)
+                or any(not 0 <= y["start_ms"] - x["end_ms"] <= 40 for x, y in zip(rows, rows[1:]))
+                or any(x < b and y > a for x, y in overlaps)):
+            continue
+        voiced = [i for i in group if lines[i]["text"].strip()]
+        if not voiced or any(lines[i].get("language") != "Chinese" for i in voiced):
+            continue
+        text = "".join(_words(lines[i]["text"]) for i in voiced)
+        if len(group) == 1:
+            row = rows[0]
+            if 2800 <= b-a <= 10000 and len(text) > 8:
+                anchors[row["spk"]].append((a, b))
+            elif (350 <= b-a <= 700 and re.fullmatch(r"[\u3400-\u9fff]{2}", text)
+                  and not re.search(_CUES, text)):
+                words.append(group[0])
+            continue
+        # 同一句被交替贴了两种标签。只允许一个人有文字，另一人全是空片段。
+        if (len(speakers) != 2 or {s["spk"] for s in rows} != speakers
+                or len({lines[i]["spk"] for i in voiced}) != 1 or len(voiced) > 2
+                or not 750 <= b-a <= 2500 or not re.fullmatch(r"[\u3400-\u9fff]{2,8}", text)
+                or not all(.95 <= (lines[i].get("confidence") or 0) <= 1 for i in voiced)
+                or any(r["end_ms"] - r["start_ms"] > 400 for r in rows if not r["text"].strip())):
+            continue
+        x, y = _span(lines, voiced)
+        if y-x >= 550 and (a, b) != (x, y) and all(
+                lines[v]["start_ms"] - lines[u]["end_ms"] <= 200 for u, v in zip(voiced, voiced[1:])):
+            turns.append((voiced, (a, b), (x, y)))
+    return words, turns, anchors
+
+
+def _one_syllable(rms):
+    """单个连续能量峰且末端有静音，取两种不同的首尾裁剪，单位为 10 ms。"""
+    import math
+    if not rms or not all(math.isfinite(r) and r >= 0 for r in rms) or max(rms) < .001:
+        return []
+    peak = max(rms)
+    strong = [i for i, r in enumerate(rms) if r >= peak * .4]
+    if len(strong) < 8 or any(b-a > 3 for a, b in zip(strong, strong[1:])):
+        return []
+    bounds = []
+    for level in (.05, .1):
+        active = [i for i, r in enumerate(rms) if r > peak * level]
+        lo, hi = active[0], active[-1] + 1
+        if not 20 <= hi-lo <= 50 or hi > len(rms)-5:
+            return []
+        bounds.append((lo * 160, hi * 160))
+    return bounds if bounds[0] != bounds[1] else []
+
+
+def _syllable_vote(old, votes, pinyin):
+    """仅检查鼻音韵尾后疑似多出的同部位塞音。两种边界、两种引擎都要认成同一字。"""
+    if len(votes) != 4 or not re.fullmatch(r"[\u3400-\u9fff]{2}", old):
+        return False
+    new = _words(votes[0].get("transcription", ""))
+    if (not re.fullmatch(r"[\u3400-\u9fff]", new) or re.search(_CUES, old + new)
+            or not all(_words(r.get("transcription", "")) == new and
+                       minimum <= (r.get("confidence") or 0) <= 1
+                       for r, minimum in zip(votes, (.98, .98, .30, .30)))):
+        return False
+    sounds = pinyin(old)
+    return (len(sounds) == 2 and sounds[0].endswith("ng") and sounds[1].startswith(("g", "k"))
+            and pinyin(new) == sounds[:1])
+
+
+def speaker_agrees(matrices, n_old, n_new):
+    """两套声纹均需在整句和有字区间支持换人，且逐段比对与质心一致。"""
+    import numpy as np
+    if len(matrices) != 2 or min(n_old, n_new) < 3:
+        return False
+    for vectors in matrices:
+        vectors = np.asarray(vectors)
+        if (vectors.ndim != 2 or len(vectors) != n_old+n_new+2 or not np.isfinite(vectors).all()
+                or not np.allclose(np.linalg.norm(vectors, axis=1), 1, atol=.001)):
+            return False
+        old, new = vectors[:n_old], vectors[n_old:-2]
+        means = np.stack([old.mean(0), new.mean(0)])
+        norms = np.linalg.norm(means, axis=1, keepdims=True)
+        if norms.min() < .5:
+            return False
+        centers = means / norms
+        for probe in vectors[-2:]:
+            first, second = centers @ probe
+            if (second < .55 or second-first < .20
+                    or np.min(new @ probe) <= np.max(old @ probe)):
+                return False
+    return True
+
+
+def _check_owners(pending, anchors, embeddings):
+    """同一录音的参考声纹只提一次，按原说话人排序后逐项核对。"""
+    if not pending:
+        return {}
+    refs, indexes = [], {}
+    for who, rows in anchors.items():
+        indexes[who] = list(range(len(refs), len(refs) + min(len(rows), 8)))
+        refs.extend(rows[:8])
+    spans = refs + [span for _, _, whole, spoken in pending for span in (whole, spoken)]
+    vectors = embeddings(spans)
+    if len(vectors) != 2 or any(len(matrix) != len(spans) for matrix in vectors):
+        raise ValueError("复核声纹与时间片段数不一致")
+    result = {}
+    for j, (ids, current, _, _) in enumerate(pending):
+        other, = indexes.keys() - {current}
+        old, new = indexes[current], indexes[other]
+        first = len(refs) + 2*j
+        order = old + new + [first, first+1]
+        if speaker_agrees([[m[k] for k in order] for m in vectors], len(old), len(new)):
+            result[tuple(ids)] = other
+    return result
+
+
+def review_isolated(lines, overlaps, audio, device, infer, confirm, embeddings, stats):
+    """独立短句的可选复核。没有足够证据时保留原始文字和归属。"""
+    import torch
+    from pypinyin import lazy_pinyin
+
+    words, turns, anchors = isolated_candidates(lines, overlaps)
+    stats.update(word_candidates=len(words), speaker_candidates=len(turns))
+    texts, speakers, pending = {}, {}, []
+    for i in words:
+        old = _words(lines[i]["text"])
+        sounds = lazy_pinyin(old)
+        if len(sounds) != 2 or not sounds[0].endswith("ng") or not sounds[1].startswith(("g", "k")):
+            continue
+        a, b = _span(lines, [i])
+        clip = audio[16*a:16*b]
+        signal = torch.as_tensor(clip, dtype=torch.float32, device=device)
+        if not signal.is_cuda:
+            raise RuntimeError("复听需要 CUDA")
+        rms = signal.unfold(0, 160, 160).square().mean(1).sqrt().tolist()
+        bounds = _one_syllable(rms)
+        windows = [clip[x:y] for x, y in bounds]
+        if len(windows) != 2:
+            continue
+        # 与分离复听统一峰值。独立引擎仍读原音量，避免共用增益错误。
+        probe = signal * (.8 / signal.abs().max())
+        votes = infer([(probe[x:y].cpu().numpy(), "") for x, y in bounds])
+        if len(votes) != 2:
+            raise ValueError("短句双边界复听结果不完整")
+        if _words(votes[0]["transcription"]) != _words(votes[1]["transcription"]):
+            continue
+        if _syllable_vote(old, votes + _aed_votes(confirm, i, windows), lazy_pinyin):
+            texts[i] = votes[0]["transcription"]
+    for ids, whole, spoken in turns:
+        current = lines[ids[0]]["spk"]
+        if len(anchors) != 2 or current not in anchors or min(map(len, anchors.values())) < 3:
+            continue
+        a, b = whole
+        clip = audio[16*a:16*b]
+        original = "".join(_words(lines[i]["text"]) for i in ids)
+        votes = infer([(clip, "")])
+        if len(votes) != 1:
+            raise ValueError("独立短句复听结果数量不符")
+        if not re.fullmatch(original + r"[。！？]?", votes[0]["transcription"]):
+            continue
+        votes = votes + _aed_votes(confirm, ids[0], [clip])
+        if _verified_pair(votes, (original, original), "transcription"):
+            pending.append((ids, current, whole, spoken))
+    for ids, owner in _check_owners(pending, anchors, embeddings).items():
+        speakers.update(dict.fromkeys(ids, owner))
+        # 只去掉误切处的句末标点，由可读稿按同人相邻规则拼接，保留各段时间戳。
+        for i in ids[:-1]:
+            texts[i] = lines[i]["text"].rstrip("，。！？、,.!? ")
+    stats.update(text_edits=len(texts), speaker_edits=len(speakers))
+    return texts, speakers

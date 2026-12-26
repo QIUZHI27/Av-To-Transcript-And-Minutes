@@ -273,6 +273,100 @@ class Benchmark(LocalCases):
                 predict.assert_not_called()
             run.assert_not_called()
 
+    def test_short_profiles_and_clicks(self):
+        for key in ("library", "sports"):
+            raw = key + "-original"
+            self.assertEqual(make_fixtures.short_spec(key), make_fixtures.short_spec(raw))
+            self.assertNotEqual(make_fixtures.short_dir(self.root, key), make_fixtures.short_dir(self.root, raw))
+            lengths = [4000, 4000] + [4000, 900] * 12
+            mixed = make_fixtures.short_plan(lengths, profile=key)
+            self.assertEqual(len(bench.short_targets(mixed)), 12)
+            self.assertEqual(mixed, make_fixtures.short_plan(lengths, profile=raw))
+            with patch.object(baseline, "FIXTURES", self.root):
+                (self.root / "short.wav").write_bytes(b"stale")
+                self.assertFalse(baseline.ensure_fixtures(False, "short", profile=key))
+        self.assertEqual(make_fixtures.short_turns("library")[5], ("A", "知道啦。"))
+        with self.assertRaises(ValueError):
+            make_fixtures.short_spec("missing")
+        clean = make_fixtures._clean_bounds
+        head = list(range(50))
+        rms = [1.] * 50 + [0.] * 42 + [.08, .07]
+        self.assertEqual(clean(head + [92, 93], rms, None), head)
+        self.assertEqual(clean(head + [92], rms, None), head)
+        for tail, signal in (([92, 93], [1., .06]), ([92, 93, 94], [.07]*3)):
+            self.assertEqual(clean(head+tail, rms[:92]+signal, None), head+tail)
+        self.assertEqual(clean(head+[70], rms, None), head+[70])
+        self.assertEqual(clean(head + [70, 71], rms[:70]+[1., 1.], (52, 69)), head)
+        for active, pause in ((head, (40, 50)), (head+[60], (49, 62)),
+                              (head+[68, 85], (48, 86)), (head+[72], (100, 110))):
+            with self.assertRaises(ValueError):
+                clean(active, rms, pause)
+
+    def test_reviewed_identity_raw_cache_and_short_score(self):
+        rows = make_fixtures.short_plan([4000, 4000] + [4000, 900] * 12, True, "library")
+        ref = {"control": True, "audio_sha256": "x", "speakers": rows}
+        original = [dict(s, spk=int(s["spk"] == "B")) for s in rows]
+        original[-1].update(spk=1, review_spk=0)
+        original[17].update(text="性格。", review_text="行。")
+        original[5].update(text="知道了。")
+        raw = [dict(s) for s in original]
+        pipe.apply_transcript_reviews(raw, raw=True)
+        self.assertEqual((raw[-1]["spk"], raw[17]["text"]), (1, "性格。"))
+        lines = [dict(s) for s in original]
+        payload = dict(lines=lines, engine="Qwen3-ASR-test", _runtime=dict(device="cuda:0"))
+        pipe.apply_name_overrides(payload, "0=甲,1=乙")
+        pipe.apply_transcript_reviews(lines)
+        self.assertEqual((lines[-1]["spk"], lines[-1]["spk_name"], lines[-1]["unreviewed_spk"]), (0, "甲", 1))
+        self.assertEqual(lines[17]["unreviewed_text"], "性格。")
+        self.assertEqual(lines[-1]["start_ms"], raw[-1]["start_ms"])
+        before, after = [baseline.score_short(ref, payload, raw=flag) for flag in (True, False)]
+        self.assertEqual((before["hits"], after["hits"]), (9, 11))
+        self.assertFalse(after["cases"][1]["hit"])  # 啦与了不能互换
+        self.assertTrue(baseline.control_changes_ok(payload, before, after, True))
+        self.assertFalse(baseline.control_changes_ok(payload, before, after, False))
+        self.assertFalse(baseline.control_changes_ok(dict(payload, overlaps=[(1, 2)]), before, after, True))
+        self.assertFalse(baseline.control_changes_ok(payload, after, before, True))
+        extra = dict(lines[-1], text="不同意。")
+        self.assertFalse(baseline.control_changes_ok(dict(payload, lines=lines+[extra]), before, after, True))
+        lines[0]["unreviewed_text"] = "额外改动"
+        self.assertFalse(baseline.control_changes_ok(payload, before, after, True))
+        with self.assertRaises(ValueError):
+            pipe.apply_transcript_reviews([dict(raw[0], review_spk=9)])
+        self.assertNotEqual(pipe.asr_cache_name(extra=["--short-confirm-aed"]),
+                            pipe.asr_cache_name(extra=["--short-confirm-aed", "--review-short-turns"]))
+
+    def test_review_keeps_rttm_speaker_and_current_name(self):
+        for names, expected in ((None, "spk1"), ("0=甲,1=乙", "乙"), ("0=甲,1=", "spk1")):
+            with self.subTest(names=names):
+                lines = [row(0, "开场。"), dict(row(1, "我不同意。", 5000, 5990), review_spk=0)]
+                pipe.apply_name_overrides({"lines": lines}, names)
+                raw, reviewed = self.root / "raw.rttm", self.root / "reviewed.rttm"
+                self.assertEqual(pipe.write_rttm(lines, raw, "sample"), 2)
+                pipe.apply_transcript_reviews(lines)
+                self.assertEqual(lines[-1]["spk"], 0)
+                self.assertEqual(pipe.write_rttm(lines, reviewed, "sample"), 2)
+                self.assertEqual(reviewed.read_bytes(), raw.read_bytes())
+                self.assertEqual(reviewed.read_text(encoding="utf-8").splitlines()[-1].split()[7], expected)
+
+    def test_turn_metrics_reject_missing_evidence(self):
+        moved = dict(row(0, "我不同意。"), unreviewed_spk=1)
+        stats = dict(modified=1, short_recovery=dict(aed_device="cuda:0", modified=1,
+                     isolated=dict(text_edits=0, speaker_edits=1, speaker_devices=["cuda:0", "cuda:0"])))
+        payload = dict(lines=[moved], _runtime=dict(device="cuda:0", overlap_review=stats))
+
+        def accepted(test, enabled=True):
+            with patch.object(baseline, "fails", []), contextlib.redirect_stdout(io.StringIO()):
+                baseline.check_turn_review(test, enabled)
+                return not baseline.fails
+
+        self.assertTrue(accepted(payload))
+        self.assertFalse(accepted(payload, False))
+        self.assertFalse(accepted(dict(payload, lines=[dict(moved, unreviewed_spk=0)])))
+        for field, value in (("aed_device", "cpu"), ("fallback", "MemoryError"), ("isolated", {}),
+                             ("isolated", dict(speaker_edits=1, speaker_devices=["cuda:0", "cpu"]))):
+            invalid = dict(stats, short_recovery=dict(stats["short_recovery"], **{field: value}))
+            self.assertFalse(accepted(dict(payload, _runtime=dict(device="cuda:0", overlap_review=invalid))))
+
     def test_short_overlap_requires_local_timing(self):
         rows = make_fixtures.short_plan([4000, 4000] + [4000, 800] * 12)
         detect = lambda spans: baseline.detected_short_overlaps(rows, spans)

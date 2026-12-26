@@ -958,14 +958,16 @@ def write_rttm(lines, path: Path, uri: str) -> int:
     """
     rows = []
     for l in lines or []:
-        if l.get("spk") is None:
+        # 可读稿可换人，但日志必须能还原本次改名后的原始分离轨。
+        spk = l.get("unreviewed_spk", l.get("spk"))
+        if spk is None:
             continue
         start = max(0.0, int(l.get("start_ms", 0)) / 1000.0)
         end = max(start, int(l.get("end_ms", 0)) / 1000.0)
         if end - start <= 0:
             continue
-        label = str(l.get("spk_name") or f"spk{l['spk']}")
-        label = re.sub(r"\s+", "_", label) or f"spk{l['spk']}"
+        name = l.get("unreviewed_spk_name") if "unreviewed_spk" in l else l.get("spk_name")
+        label = re.sub(r"\s+", "_", str(name or f"spk{spk}"))
         rows.append(f"SPEAKER {uri} 1 {start:.3f} {end - start:.3f} <NA> <NA> {label} <NA> <NA>")
     path.write_text("".join(r + "\n" for r in rows), encoding="utf-8")
     return len(rows)
@@ -1310,6 +1312,26 @@ def render_docx(md_path: Path, docx_path: Path):
     render_word(md_path, docx_path, transcript=True)
 
 
+def apply_transcript_reviews(lines, raw=False):
+    """只在可读稿采用复核结果。按本次改名后的身份取名，保留原文和原说话人。"""
+    names = {s.get("spk"): s.get("spk_name") for s in lines if "spk" in s}
+    for line in lines:
+        if raw:
+            if "raw_text" in line:
+                line["text"] = line.pop("raw_text")
+            continue
+        if "review_spk" in line:
+            target = line.pop("review_spk")
+            if type(target) is not int or target not in names or target == line["spk"]:
+                raise ValueError("短句复核返回了无效的说话人")
+            line["unreviewed_spk"] = line["spk"]
+            line["unreviewed_spk_name"] = line.get("spk_name")
+            line["spk"], line["spk_name"] = target, names[target]
+        if "review_text" in line:
+            line["unreviewed_text"] = line["text"]
+            line["text"] = line.pop("review_text")
+
+
 def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
                                  meeting: bool = False, opts: dict = None,
                                  media_dir: Path | None = None) -> str:
@@ -1383,12 +1405,7 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
     if payload is None:
         payload = call_asr(vocals_asr, opts, force)
     # 缓存一直保留常规轨。只有可读稿和相应的逐段响应使用有证据的抢话校对。
-    for line in payload.get("lines") or []:
-        if opts.get("raw_transcript") and "raw_text" in line:
-            line["text"] = line.pop("raw_text")
-        elif not opts.get("raw_transcript") and "review_text" in line:
-            line["unreviewed_text"] = line["text"]
-            line["text"] = line.pop("review_text")
+    apply_transcript_reviews(payload.get("lines") or [], opts.get("raw_transcript"))
     payload = state.correct(payload, opts.get("corrections"))
     if opts.get("include_transcript"):
         # 交付本次改名、纠错和声道合并后的内容，不让调用方猜识别缓存文件名。

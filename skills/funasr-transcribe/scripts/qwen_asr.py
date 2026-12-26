@@ -1897,7 +1897,7 @@ def _merge_spans(spans, gap_ms=0):
     return [(a, b) for a, b in out]
 
 
-def extract_segment_embeddings(audio, segments, device, min_ms=300):
+def extract_segment_embeddings(audio, segments, device, min_ms=300, model=None):
     """按段提 cam++ 声纹向量并 L2 归一化，返回 (embeddings, valid_idx)。
 
     pyannote 路径原本完全拿不到声纹，导致 --speaker-db 只能整条跳过。pyannote 的
@@ -1907,7 +1907,7 @@ def extract_segment_embeddings(audio, segments, device, min_ms=300):
     过短段（<min_ms）不送声纹：几百毫秒的碎段嵌入方差极大，混进质心会污染匹配。
     这类段在返回值里没有对应行，由调用方按标签就近归类。"""
     from funasr import AutoModel
-    spk = AutoModel(model="cam++", device=device, disable_update=True)
+    spk = model if model is not None else AutoModel(model="cam++", device=device, disable_update=True)
 
     def to_numpy(x):
         return x.cpu().numpy() if hasattr(x, "cpu") else np.asarray(x)
@@ -1930,6 +1930,32 @@ def extract_segment_embeddings(audio, segments, device, min_ms=300):
     if not embs:
         return np.zeros((0, 512), dtype=np.float32), []
     return np.array(embs), valid
+
+
+def _turn_embeddings(audio, segments, device, stats):
+    """限制为本地模型，完整记录实际设备。丢段会使声纹与原下标错位，必须拒绝。"""
+    import torch
+    from funasr import AutoModel
+    from pyannote.audio import Inference, Model
+
+    cache = Path(os.environ.get("MODELSCOPE_CACHE", Path.home() / ".cache/modelscope"))
+    folder = cache / "models/iic--speech_campplus_sv_zh-cn_16k-common/snapshots/master"
+    wes_dir = PYANNOTE_DIR / "embedding"
+    if not (folder / "campplus_cn_common.bin").is_file() or not wes_dir.is_dir():
+        raise FileNotFoundError("缺少 CAM++ 或 WeSpeaker 本地权重")
+    cam = AutoModel(model=str(folder), device=device, disable_update=True, disable_pbar=True)
+    wes = Model.from_pretrained(str(wes_dir))
+    embed = Inference(wes, window="whole", device=torch.device(device))
+    with torch.cuda.device(device), torch.inference_mode():
+        actual = [next(m.parameters()).device for m in (cam.model, wes)]
+        if any(d.type != "cuda" or d.index != torch.cuda.current_device() for d in actual):
+            raise RuntimeError("短句归属复核设备不匹配")
+        stats["speaker_devices"] = list(map(str, actual))
+        first, valid = extract_segment_embeddings(audio, segments, device, min_ms=500, model=cam)
+        second = _pyannote_embed_segments(embed, audio, 16000, segments)
+        if valid != list(range(len(segments))) or len(second) != len(segments):
+            raise RuntimeError("短句声纹不完整")
+        return first, [second[i] for i in valid]
 
 
 def centroid_by_label(embeddings, row_labels):
@@ -2683,6 +2709,8 @@ def run_single(argv=None):
                     help="配合 --reconcile-overlap 用本地 Conv-TasNet 权重复听中文短插话（Qwen CUDA）")
     ap.add_argument("--short-confirm-aed", action="store_true",
                     help="短插话疑似漏否定或归属互换时，用本地 FireRedASR2-AED 独立核对")
+    ap.add_argument("--review-short-turns", action="store_true",
+                    help="额外复核极短应答、重叠的首字和独立碎句的说话人，需 --short-confirm-aed")
     ap.add_argument("--device", default=None,
                     help="推理设备,默认自动选(cuda 可用则 cuda:0,否则 cpu);无 N 卡或装的是 CPU 版 torch 时自动走 cpu")
     ap.add_argument("--job-config", default=None,
@@ -2756,6 +2784,8 @@ def run_single(argv=None):
                 print("[提示] --engine auto 未指定 --language，保守使用 qwen；"
                       "若素材是中/英/粤，加 --language zh 可自动切到更准的 AED", file=sys.stderr)
 
+    if args.review_short_turns and not args.short_confirm_aed:
+        ap.error("--review-short-turns 需要 --short-confirm-aed")
     if args.short_confirm_aed and not args.short_separator:
         ap.error("--short-confirm-aed 需要 --short-separator")
     if args.short_confirm_aed and (not (AED_MODEL_DIR / "model.pth.tar").is_file()
@@ -3498,9 +3528,12 @@ def run_single(argv=None):
             aed_key = ("aed", str(args.device))
             had_aed = aed_key in _MODEL_CACHE
             try:
+                def listen(batch):
+                    return qwen_transcribe_oom_safe(batch, recognize_short, log)
+
                 edits, alternatives, transfers = recover_short(
-                    lines, overlaps, audio, short_weights, args.device,
-                    lambda batch: qwen_transcribe_oom_safe(batch, recognize_short, log), short_stats)
+                    lines, overlaps, audio, short_weights, args.device, listen, short_stats,
+                    confirm_voice if args.review_short_turns else None)
                 resolve_conflicts(lines, alternatives, edits, short_stats,
                                   confirm_voice if args.short_confirm_aed else None, transfers)
                 if short_stats.get("aed_fallback"):
@@ -3511,6 +3544,19 @@ def run_single(argv=None):
                     lines[i].pop("overlap_pauses", None)
                     lines[i]["review_text"] = text
                 stats["modified"] += len(edits)
+                if args.review_short_turns:
+                    from overlap_review import review_isolated
+                    details = short_stats["isolated"] = {}
+                    words, owners = review_isolated(
+                        lines, overlaps, audio, args.device, listen, confirm_voice,
+                        lambda spans: _turn_embeddings(audio, spans, args.device, details), details)
+                    for i, text in words.items():
+                        lines[i]["review_text"] = text
+                    for i, owner in owners.items():
+                        lines[i]["review_spk"] = owner
+                    extra_edits = len(words.keys() | owners.keys())
+                    short_stats["modified"] += extra_edits
+                    stats["modified"] += extra_edits
             except (ImportError, RuntimeError, OSError, ValueError, TypeError, KeyError, MemoryError,
                     AttributeError, StopIteration, AssertionError) as exc:
                 short_stats["fallback"] = type(exc).__name__
