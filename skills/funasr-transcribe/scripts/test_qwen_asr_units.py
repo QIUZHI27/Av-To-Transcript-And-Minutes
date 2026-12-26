@@ -396,6 +396,137 @@ for answer, body, okay in (("我反对", "今天先核对清单原先准备的�
     check("两路核对均吻合才同时更新归属", changes == ({1: want[0], 0: want[1]} if okay else {}))
     check("核对不一致要保留复核位置", bool(stats.get("unresolved_ms")) != okay)
 
+print("[短句] 词首、极短词与分人碎段的证据边界")
+from overlap_review import (_aed_votes, _empty_candidate, _onset_candidate, _one_syllable,
+                            _syllable_vote, isolated_candidates, speaker_agrees)
+
+
+def heard(text, confidence=.99):
+    return dict(transcription=text, confidence=confidence)
+
+
+def turn(spk, text, start, end):
+    return dict(spk=spk, text=text, language="Chinese" if text else None,
+                confidence=.99, start_ms=start, end_ms=end)
+
+
+def sounds(text):
+    return [{"行": "xing", "性": "xing", "格": "ge", "到": "dao", "道": "dao"}.get(c, c)
+            for c in text]
+
+
+# 真实 API 传回 text，错读为 transcription 会使得所有独立确认静默失效。
+check("FireRed 原生字段", _aed_votes(lambda i, clips: [dict(text="照常")], 2, [1])[0]["transcription"] == "照常")
+for bad in (None, [], [heard("照常")], [dict(text="照常")] * 2):
+    try:
+        _aed_votes(lambda i, clips: bad, 2, [1])
+    except ValueError:
+        check("拒收空结果、错字段与错数量", True)
+    else:
+        check("拒收空结果、错字段与错数量", False)
+
+first = dict(turn(0, "约到啦。", 1000, 1700), confidence=.94)
+other = turn(1, "把资料放回服务台。", 0, 1120)
+match = heard("知道啦。")
+check("首音受盖，可疑的第二字同音", _onset_candidate(first, other, match, match, sounds))
+for sample, alt, ctx, vote in [
+    (dict(first, text="约定啦。"), match, other, match),
+    (dict(first, text="约到啦。"), heard("知道了。"), other, heard("知道了。")),
+    (dict(first, text="不去啦。"), heard("想去啦。"), other, heard("想去啦。")),
+    (dict(first, text="三点啦。"), heard("两点啦。"), other, heard("两点啦。")),
+    (first, match, dict(other, text="知道啦。"), match),
+    (first, match, dict(other, end_ms=999), match),
+    (first, match, other, heard("知道啦。", .97)),
+    (first, match, other, heard("想到了。")),
+]:
+    check("拒绝词尾、表决、数字、串音或复核不一致", not _onset_candidate(sample, ctx, vote, alt, sounds))
+
+empty = turn(0, "", 500, 880)
+check("空片段可进入无提示复听", _empty_candidate(empty, "今天", heard("好。"), heard("好的。", .8)))
+for s, t, u in [(empty, "好", "好的"), (empty, "好", "好吧"), (empty, "不", "不"),
+                (empty, "今", "今"), (dict(empty, text="嗯"), "对", "对"),
+                (dict(empty, end_ms=1000), "对", "对")]:
+    check("不能把已识别内容、上文或否定当单字补入", not _empty_candidate(s, "今天", heard(t), heard(u)))
+
+peak = [.06] * 4 + [1.] * 24 + [.06] * 3 + [0.] * 9
+check("两种有效边界", _one_syllable(peak) == [(0, 31*160), (4*160, 28*160)])
+for rms in ([], [0.] * 40, [1.] * 40, [float("nan")] + peak, [1.] * 12 + [0.] * 5 + peak, peak[:-9]):
+    check("空输入、双峰、非有限值和无尾静音不能裁成单字", not _one_syllable(rms))
+four = [heard("行。")] * 4
+check("四次同字才可纠正误拆", _syllable_vote("性格", four, sounds))
+for old, votes in (("性格", four[:-1]), ("性格", four[:3] + [heard("性格")]),
+                   ("性格", [heard("行", .9)] + four[:3]), ("性格", four[:3] + [heard("行", .1)]),
+                   ("性格", [heard("请")] * 4), ("性格", [heard("不")] * 4),
+                   ("不行", four), ("性别", four), ("知道了", four)):
+    check("真双音、冲突、弱证据和否定不改", not _syllable_vote(old, votes, sounds))
+
+split = [turn(1, "我不。", 1000, 1405), turn(0, "", 1405, 1540),
+         turn(1, "同意。", 1540, 1692), turn(0, "", 1692, 2013)]
+check("同一发言人碎片两侧取样", isolated_candidates(split, [])[1] == [([0, 2], (1000, 2013), (1000, 1692))])
+for rows, spans in [
+    (split, [(1100, 1200)]), (split, [(1692, 1700)]),
+    ([*split, turn(0, "继续。", 2200, 2800)], []),
+    ([*split, turn(2, "稍等。", 2600, 3100)], []),
+    ([dict(split[0], confidence=.8), *split[1:]], []),
+    ([dict(split[0], review_text="已改"), *split[1:]], []),
+    ([split[0], dict(split[1], text="好。", language="Chinese"), *split[2:]], []),
+    ([split[0], dict(split[1], start_ms=1350), *split[2:]], []),
+]:
+    check("真实对话、重叠、第三人、已有校对或低置信不换人", not isolated_candidates(rows, spans)[1])
+
+vec = np.array([[1., 0.]] * 3 + [[0., 1.]] * 5)
+check("两个模型与两个切片支持同一人", speaker_agrees([vec, vec], 3, 3))
+for sample in ([vec], [vec, vec[:-1]], [vec, vec*0], [vec, vec*np.nan]):
+    check("模型缺失、丢行与无效向量不换人", not speaker_agrees(sample, 3, 3))
+for ix, value in [(-1, [1., 0.]), (-2, [2**-.5, 2**-.5]), (0, [0., 1.])]:
+    bad = vec.copy()
+    bad[ix] = value
+    check("任一模型对切片或参考身份存疑时不换人", not speaker_agrees([vec, bad], 3, 3))
+check("独立参考不足不换人", not speaker_agrees([vec[1:], vec[1:]], 2, 3))
+
+from overlap_review import _check_owners, _spoken_during_reply
+pending = [([3], 0, (60, 70), (61, 68)), ([5, 7], 1, (80, 90), (82, 88))]
+references = {1: [(0, 10), (10, 20), (20, 30)], 0: [(30, 40), (40, 50), (50, 60)]}
+features = np.array([[0., 1.]]*3 + [[1., 0.]]*3 + [[0., 1.]]*2 + [[1., 0.]]*2)
+calls = []
+
+
+def embed(spans):
+    calls.append(spans)
+    return features, features
+
+
+check("跨两次候选复用参考声纹且按各自方向复核",
+      _check_owners(pending, references, embed) == {(3,): 1, (5, 7): 0} and len(calls) == 1
+      and calls[0] == references[1] + references[0] + [*pending[0][2:], *pending[1][2:]])
+check("无候选不加载模型", _check_owners([], references, None) == {})
+try:
+    _check_owners(pending, references, lambda spans: [features, features[:-1]])
+except ValueError:
+    check("声纹缺段不允许下标错位", True)
+else:
+    check("声纹缺段不允许下标错位", False)
+
+echo = turn(1, "我不同意。", 1800, 2600)
+long_turn = turn(0, "我们马上执行，我不同意，请大家准备材料。", 0, 4500)
+vote = heard("我不同意。")
+check("默认不删同一句异议", not _transfer_candidate(echo, long_turn, vote, vote))
+check("双路全文复核候选始终保留短句",
+      _transfer_candidate(echo, long_turn, vote, vote, duplicate=True)
+      == ("我不同意。", "我们马上执行，请大家准备材料。"))
+for s, lead in [(dict(echo, confidence=.8), long_turn),
+                (echo, dict(long_turn, text="我们马上执行，我不同意。")),
+                (echo, dict(long_turn, text="我们马上执行，我不同意，请大家准备材料，我不同意。")),
+                (echo, dict(long_turn, text="我们马上执行，我不同意取消，请大家准备材料。")),
+                (echo, dict(long_turn, review_text="其他校对"))]:
+    check("不足以判定重复归属", not _transfer_candidate(s, lead, vote, vote, duplicate=True))
+times = [("继", 1.5, 1.8), ("续", 1.8, 2.1), ("发", 2.1, 2.4), ("言", 2.4, 2.7)]
+check("两人确实同时发音", _spoken_during_reply(dict(text="继续发言", timestamp=times), 1800, 2600))
+for ts in (None, [], times[:-1], times[::-1], [("继", 0, float("nan")), *times[1:]]):
+    check("缺时间证据不能删重复", not _spoken_during_reply(dict(text="继续发言", timestamp=ts), 1800, 2600))
+check("邻近时刻不能冒充同时发音",
+      not _spoken_during_reply(dict(text="继续发言", timestamp=times), 2650, 3450))
+
 print()
 if fails:
     print(f"FAILED: {len(fails)} 项 -> {fails}")

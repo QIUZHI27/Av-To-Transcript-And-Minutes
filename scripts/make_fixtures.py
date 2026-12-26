@@ -252,26 +252,89 @@ SHORT_SCENES = [
 SHORT_VOICES = {"A": "zf_001", "B": "zm_010"}
 
 
-def short_turns():
-    turns = list(SHORT_ANCHORS)
-    for i, (_, lead, reply, _, _) in enumerate(SHORT_SCENES):
+SHORT_PROFILES = ("default", "library", "sports", "library-original", "sports-original")
+
+# 固定声线、台词、重叠位置和音量。原版与发音对照共用同一份文本。
+_DIAGNOSTICS = {
+    "library": (
+        {"A": "zm_029", "B": "zm_050"},
+        [
+            ("A", "大家上午好，今天让我们一起讨论图书馆周末开放的安排。"),
+            ("B", "我主要介绍志愿者的值班情况和考试期间的需求。"),
+        ],
+        [
+            ("抢话", "二楼的自习室已经重新开放，我们先听听读者的反馈。", "插一句话。", 450, 2),
+            ("短回复", "请记得在离开之前把服务台上的文件收起来。", "知道啦。", 320, -1),
+            ("反对意见", "我看周六早上不用再排班了，应该没有多少人来借书。", "恐怕不行。", 380, 0),
+            ("抢话", "上个月收集到的意见还没整理，就放到下次再看吧。", "等等。", 300, 0),
+            ("短回复", "我先把你安排到东门的咨询处，有变动再联系。", "明白。", 280, 1),
+            ("反对意见", "我想把休息区的椅子都挪到会议室去，下午有个活动。", "别挪。", 200, 0),
+            ("抢话", "下学期的借阅规则需要重新修订，尤其是逾期的处理办法。", "我来说。", None, -2),
+            ("短回复", "我们准备把复印机放在楼梯旁边，方便大家随时使用。", "行。", None, 2),
+            ("反对意见", "这张海报的颜色看起来还不错，明天就可以打印了。", "不可以。", None, 1),
+            ("抢话", "下面看一下关于延长夜间开放时间的调查结果。", "等会儿。", None, 0),
+            ("短回复", "我听说暑假期间各个阅览室都需要重新摆放桌椅。", "是这样。", None, -3),
+            ("反对意见", "最近新的管理规定已经发下来了，我想下周就开始实行。", "我不同意。", None, 0),
+        ],
+    ),
+    "sports": (
+        {"A": "zf_038", "B": "zm_053"},
+        [
+            ("A", "今天我们讨论社区运动会的筹备进度，请各位把遇到的困难提出来。"),
+            ("B", "我负责跑道和比赛项目的协调，也会收集大家的建议。"),
+        ],
+        [
+            ("抢话", "比赛场地已经联系好了，下午我会把位置发给大家。", "稍等。", 330, 0),
+            ("短回复", "我们先把报名截止时间改到星期四晚上八点。", "可以。", 300, -3),
+            ("反对意见", "我打算取消小朋友的接力比赛，只保留个人项目。", "我不同意。", 420, 0),
+            ("抢话", "统计完成以后，各小组要把结果交给裁判长签字。", "容我补充。", 300, 2),
+            ("短回复", "请你负责整理最终的项目清单，明天上午发给我。", "没问题。", 300, 0),
+            ("反对意见", "下午室外温度太高，我们干脆把饮水点也撤掉吧。", "不可以。", 280, 0),
+            ("抢话", "接下来看开幕式的流程，然后再安排人员进场的顺序。", "让我讲完。", None, -1),
+            ("短回复", "我们不妨把原来的起跑线向前挪两米，留出休息区。", "我同意。", None, 1),
+            ("反对意见", "下一项是预算讨论，原先准备的奖品我们全部退掉。", "我反对。", None, 0),
+            ("抢话", "报名结束以后我们需要把同一个家庭的成员排到一组。", "请等一等。", None, 1),
+            ("短回复", "本周末的天气比较暖和，大家准备好轻便的运动服。", "收到。", None, -2),
+            ("反对意见", "为了赶在中午之前结束比赛，想把中间的休息时间取消。", "我不同意。", None, 2),
+        ],
+    ),
+}
+
+
+def short_spec(profile):
+    if profile == "default":
+        return SHORT_VOICES, SHORT_ANCHORS, SHORT_SCENES
+    if profile not in SHORT_PROFILES:
+        raise ValueError(f"不支持的短插话组：{profile}")
+    return _DIAGNOSTICS[profile.removesuffix("-original")]
+
+
+def short_dir(root, profile):
+    return root if profile == "default" else root / profile
+
+
+def short_turns(profile="default"):
+    _, anchors, scenes = short_spec(profile)
+    turns = list(anchors)
+    for i, (_, lead, reply, _, _) in enumerate(scenes):
         a, b = ("A", "B") if i % 2 == 0 else ("B", "A")
         turns.extend(((a, lead), (b, reply)))
     return turns
 
 
-def short_plan(lengths, control=False):
+def short_plan(lengths, control=False, profile="default"):
     """时间取自实际合成的有效帧，同一批语音分别排成顺序对照和单声道混音。"""
-    turns = short_turns()
+    _, anchors, scenes = short_spec(profile)
+    turns = short_turns(profile)
     if len(lengths) != len(turns) or any(type(n) is not int or n <= 0 for n in lengths):
         raise ValueError("插话素材数量或长度不对")
     rows = []
     for i, ((spk, text), duration) in enumerate(zip(turns, lengths)):
         start = max(r["end_ms"] for r in rows[-2:]) + 1000 if rows else 600
         row = {"spk": spk, "text": text}
-        if i >= len(SHORT_ANCHORS) and (i - len(SHORT_ANCHORS)) % 2:
-            case = (i - len(SHORT_ANCHORS)) // 2
-            kind, _, _, tail, db = SHORT_SCENES[case]
+        if i >= len(anchors) and (i - len(anchors)) % 2:
+            case = (i - len(anchors)) // 2
+            kind, _, _, tail, db = scenes[case]
             lead = rows[-1]
             if not 0 < duration <= 2500 < lead["end_ms"] - lead["start_ms"]:
                 raise ValueError(f"短插话时长超出设计范围：{text} {duration} ms")
@@ -279,14 +342,61 @@ def short_plan(lengths, control=False):
                 start = (lead["end_ms"] - min(tail, duration // 2) if tail else
                          (lead["start_ms"] + lead["end_ms"] - duration) // 2)
             row.update(case_id=case + 1, scenario=kind, position="句尾" if tail else "句中", gain_db=db)
-        elif i < len(SHORT_ANCHORS):
+        elif i < len(anchors):
             row["anchor"] = True
         row.update(start_ms=start, end_ms=start + duration)
         rows.append(row)
     return rows
 
 
-def build_short(outdir, model_dir):
+def _clean_voice(pipeline, model, text, voice, mode):
+    """修复合成歧义，仅供新对照。用固定读音或载句，绝不按 ASR 返回值选样。"""
+    import torch
+
+    ph = pipeline.g2p(text)[0]
+    carrier = mode == "carrier"
+    if carrier:
+        first = ph.removesuffix(".")
+        tail = pipeline.g2p("这次活动的时间地点还没确定，具体安排我们明天再说。")[0]
+        ph = first + "! " + tail
+    elif mode == "full_tone" and ph.endswith("ㄌㄚ5."):
+        ph = ph[:-2] + "1."
+    else:
+        raise ValueError(f"无法应用短句读音方案：{text}")
+    if not set(ph) <= model.vocab.keys():
+        raise ValueError(f"有音素不在合成词表中：{text}")
+    style = pipeline.load_voice(voice)[len(ph) - 1]
+    with torch.random.fork_rng(devices=[model.device]):
+        with torch.cuda.device(model.device):
+            torch.cuda.manual_seed(271828)
+        result = model(ph, style, return_output=True)
+    if not carrier:
+        return result.audio, None
+    frames = result.pred_dur.tolist()
+    if len(frames) != len(ph) + 2:
+        raise ValueError("合成音素与时长不匹配")
+    start = round(sum(frames[:len(first)+1]) * 2.5)
+    end = round(sum(frames[:-len(tail)-1]) * 2.5)
+    return result.audio, (start, end)
+
+
+def _clean_bounds(active, rms, pause):
+    """10 ms 一帧。载句只能在声学静音中分开，末尾孤立弱脉冲不算发言。"""
+    if pause:
+        gaps = [(a, b) for a, b in zip(active, active[1:])
+                if b - a > 15 and a >= pause[0] - 20 and b <= pause[1] + 12]
+        if len(gaps) != 1:
+            raise ValueError("载句没有唯一可靠的静音分界，拒绝切句")
+        active = [i for i in active if i <= gaps[0][0]]
+    for n in (1, 2):
+        if (len(active) > n and active[-n] - active[-n-1] - 1 > 20
+                and active[-1] - active[-n] < 2 and max(rms[i] for i in active[-n:]) < max(rms) * .15):
+            active = active[:-n]
+            break
+    return active
+
+
+def build_short(outdir, model_dir, profile="default"):
     """仅显式请求时加载本地 Kokoro。CUDA 合成、重采样、裁静音和混音，标注按采样点生成。"""
     import hashlib
     import torch
@@ -302,25 +412,35 @@ def build_short(outdir, model_dir):
     pipeline = KPipeline(lang_code="z", repo_id=repo, model=model)
     print(f"[短插话] {repo} 设备={model.device} {torch.cuda.get_device_name(0)}")
     clips = []
+    voices, _, _ = short_spec(profile)
+    clean = profile in ("library", "sports")
     with torch.inference_mode():
-        for spk, text in short_turns():
-            voice = str(model_dir / "voices" / (SHORT_VOICES[spk] + ".pt"))
+        for spk, text in short_turns(profile):
+            voice = str(model_dir / "voices" / (voices[spk] + ".pt"))
+            # 始终推进原版随机序列，另行合成的片段不影响后续台词。
             result, = pipeline(text, voice=voice)
-            audio = torchaudio.functional.resample(result.audio.to(model.device), 24000, SR)
+            raw, pause = result.audio, None
+            if profile == "sports" and voices[spk] == "zm_053" and len(text.removesuffix("。")) == 2:
+                raw, pause = _clean_voice(pipeline, model, text, voice, "carrier")
+            elif profile == "library" and text.endswith("啦。"):
+                raw, pause = _clean_voice(pipeline, model, text, voice, "full_tone")
+            audio = torchaudio.functional.resample(raw.to(model.device), 24000, SR)
             # 10 ms 帧能量去掉合成器的首尾静音，避免两段只有静音相交。
             frames = audio[:audio.numel() // 160 * 160].view(-1, 160)
             rms = frames.square().mean(1).sqrt()
             if not audio.is_cuda or not rms.numel() or not audio.isfinite().all():
                 raise ValueError(f"合成语音为空、非有限值或不在 CUDA 上：{text}")
-            active = (rms > rms.max() * .04).nonzero().flatten()
-            if active.numel() < 8:
+            active = (rms > rms.max() * .04).nonzero().flatten().tolist()
+            if clean:
+                active = _clean_bounds(active, rms.tolist(), pause)
+            if len(active) < 8:
                 raise ValueError(f"无有效 CUDA 语音：{text}")
             clip = frames[active[0]:active[-1] + 1].flatten()
             clips.append(clip / clip.square().mean().sqrt())
     paths = []
     with tempfile.TemporaryDirectory(dir=outdir) as tmp:
         for control, name in ((True, "short_control"), (False, "short")):
-            rows = short_plan([len(c) // 16 for c in clips], control)
+            rows = short_plan([len(c) // 16 for c in clips], control, profile)
             mix = torch.zeros((max(r["end_ms"] for r in rows) + 600) * 16, device=model.device)
             for i, (row, clip) in enumerate(zip(rows, clips)):
                 start, end = row["start_ms"] * 16, row["end_ms"] * 16
@@ -337,8 +457,10 @@ def build_short(outdir, model_dir):
             wav = Path(tmp) / f"{name}.wav"
             sf.write(wav, (.95 * mix / mix.abs().max()).cpu().numpy(), SR, subtype="PCM_16")
             ref = wav.with_suffix(".wav.ref.json")
-            data = {"speakers": rows, "voices": SHORT_VOICES, "control": control,
+            data = {"speakers": rows, "voices": voices, "control": control,
                     "audio_sha256": hashlib.sha256(wav.read_bytes()).hexdigest()}
+            if clean:
+                data["short_profile"] = profile
             ref.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
             paths.extend((wav, ref))
         for path in paths:
@@ -362,14 +484,19 @@ def main():
     ap.add_argument("--only", choices=sorted([*BUILDERS, "short"]), help="只生成某一类")
     ap.add_argument("--kokoro-dir", default=os.environ.get("AV2M_KOKORO_DIR"),
                     help="本地 Kokoro-82M-v1.1-zh 目录，仅 --only short 需要")
+    ap.add_argument("--short-profile", choices=SHORT_PROFILES, default="default",
+                    help="双男声 library、运动会 sports，加 -original 复现原音频，各写入同名子目录")
     ap.add_argument("--check", action="store_true", help="只检查环境，不生成")
     args = ap.parse_args()
+    if args.short_profile != "default" and args.only != "short":
+        ap.error("--short-profile 需要 --only short")
 
     if args.only == "short":
         if not args.kokoro_dir:
             ap.error("--only short 需要 --kokoro-dir 或 AV2M_KOKORO_DIR")
         model_dir = Path(args.kokoro_dir)
-        for file in ("config.json", "kokoro-v1_1-zh.pth", *(f"voices/{v}.pt" for v in SHORT_VOICES.values())):
+        voices, _, _ = short_spec(args.short_profile)
+        for file in ("config.json", "kokoro-v1_1-zh.pth", *(f"voices/{v}.pt" for v in voices.values())):
             need((model_dir / file).is_file() and (model_dir / file).stat().st_size, f"缺少或为空：{file}")
         if args.check:
             import torch
@@ -380,10 +507,10 @@ def main():
             need(torch.cuda.is_available(), "合成短插话需要 CUDA")
             print(f"[环境] 短插话依赖可导入，权重文件齐备，CUDA={torch.cuda.get_device_name(0)}")
             return 0
-        outdir = Path(args.out)
+        outdir = short_dir(Path(args.out), args.short_profile)
         outdir.mkdir(parents=True, exist_ok=True)
-        for p in build_short(outdir, model_dir):
-            print(f"[生成] {p.name}  {p.stat().st_size} bytes")
+        for p in build_short(outdir, model_dir, args.short_profile):
+            print(f"[生成] {p}  {p.stat().st_size} bytes")
         return 0
 
     ok, why = check_env()

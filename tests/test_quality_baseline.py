@@ -45,7 +45,7 @@ def check(name, cond, detail=""):
         fails.append(name)
 
 
-def ensure_fixtures(auto=True, only=None, compare=False, short=False):
+def ensure_fixtures(auto=True, only=None, compare=False, short=False, profile="default"):
     """只检查所选任务需要的素材。环境不支持可以跳过，生成失败必须报错。"""
     groups = {"dialog": ["dialog.wav", "dialog.wav.ref.json"],
               "overlap": ["overlap.wav"], "single": ["single.wav"]}
@@ -55,7 +55,9 @@ def ensure_fixtures(auto=True, only=None, compare=False, short=False):
     if compare and only == "overlap":
         need["dialog"] = ["dialog.wav"]
     for group, names in need.items():
-        files = [FIXTURES / name for name in names]
+        from scripts.make_fixtures import short_dir
+        root = short_dir(FIXTURES, profile) if group == "short" else FIXTURES
+        files = [root / name for name in names]
         if any(p.exists() and (not p.is_file() or not p.stat().st_size) for p in files):
             raise ValueError(f"{group} 素材为空或类型不符")
         if all(p.is_file() for p in files):
@@ -73,7 +75,10 @@ def ensure_fixtures(auto=True, only=None, compare=False, short=False):
                 print(f"[跳过] {reason}")
                 return False
         print(f"[准备] 生成 {group} 素材…")
-        r = subprocess.run([sys.executable, str(MAKE_FIXTURES), "--out", str(FIXTURES), "--only", group],
+        cmd = [sys.executable, str(MAKE_FIXTURES), "--out", str(FIXTURES), "--only", group]
+        if group == "short":
+            cmd.extend(("--short-profile", profile))
+        r = subprocess.run(cmd,
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
         if r.returncode or not all(p.is_file() and p.stat().st_size for p in files):
             raise ValueError(f"{group} 生成失败或产物不全（exit={r.returncode}）{r.stderr[-500:]}")
@@ -224,11 +229,68 @@ def test_overlap(compare=False, script_dir=None):
         print("  两条均为长句交叠。短插话另用 --only short 的带标注音频评测。")
 
 
+def _unreviewed(lines):
+    return [dict(s, text=s.get("unreviewed_text", s["text"]), spk=s.get("unreviewed_spk", s["spk"]))
+            for s in lines]
+
+
+def _changed(payload):
+    return [r for r in payload["lines"] if "unreviewed_text" in r or "unreviewed_spk" in r]
+
+
+def check_turn_review(payload, enabled):
+    runtime = payload["_runtime"]
+    stats = runtime.get("overlap_review", {})
+    recovery = stats.get("short_recovery", {})
+    isolated = recovery.get("isolated", {})
+    changed = _changed(payload)
+    moved = sum("unreviewed_spk" in s for s in changed)
+    device = runtime["device"]
+    independent = moved or isolated.get("text_edits") or recovery.get("onsets") or recovery.get("duplicates")
+    check("复核改动逐行可追溯且无降级",
+          stats.get("modified") == len(changed) and not stats.get("fallback")
+          and not recovery.get("fallback") and not recovery.get("aed_fallback")
+          and not recovery.get("unresolved_ms")
+          and all(s.get("unreviewed_text", s["text"]) != s["text"]
+                  or s.get("unreviewed_spk", s["spk"]) != s["spk"] for s in changed))
+    check("独立复核使用指定 GPU，未启用时不得换人",
+          bool(isolated) == enabled and isolated.get("speaker_edits", 0) == moved
+          and (not enabled or ({"speaker_edits", "text_edits"} <= isolated.keys()
+                               and 0 <= recovery.get("modified", -1) <= len(changed)))
+          and (not moved or isolated.get("speaker_devices") == [device] * 2)
+          and (not independent or recovery.get("aed_device") == device))
+
+
+def control_changes_ok(payload, before, after, enabled):
+    """只有原本漏掉的目标被准确恢复才允许校对。不能用净增分抵销误改。"""
+    changes = _changed(payload)
+    if (payload.get("overlaps") or before["mapping"] != after["mapping"]
+            or after["cpwer"] > before["cpwer"] or after["duplicate_units"] > before["duplicate_units"]
+            or any(a["hit"] and not b["hit"] for a, b in zip(before["cases"], after["cases"]))):
+        return False
+    recovered = [b for a, b in zip(before["cases"], after["cases"]) if not a["hit"] and b["hit"]]
+    if not enabled or not changes:
+        return not changes and not recovered
+
+    # 每次改动恰好归属一处恢复的目标，并且同一时段内该人的全部文字刚好组成该句。
+    covered = 0
+    for target in recovered:
+        matches = [r for r in payload["lines"] if r["spk"] == after["mapping"][target["spk"]]
+                   and r["start_ms"] < target["end_ms"] and r["end_ms"] > target["start_ms"]]
+        edits = _changed({"lines": matches})
+        if (not edits or any(r["start_ms"] < target["start_ms"] - 200 or r["end_ms"] > target["end_ms"] + 200
+                             or not norm_text(r["text"]) for r in edits)
+                or norm_text("".join(r["text"] for r in matches)) != norm_text(target["text"])):
+            return False
+        covered += len(edits)
+    return covered == len(changes)
+
+
 def compare_review(payload, reference):
     from benchmark_quality import cpwer, overlap_metrics
     # 两版共用同一份分离与识别，避免 Demucs 的随机平移干扰比较。
     lines = payload["lines"]
-    original = [dict(s, text=s.get("unreviewed_text", s["text"])) for s in lines]
+    original = _unreviewed(lines)
     ref = [{"spk": who, "text": text} for who, text in reference]
     stats = payload["_runtime"].get("overlap_review", {})
     print(f"  抢话校对 {stats}")
@@ -243,18 +305,21 @@ def compare_review(payload, reference):
     check("抢话归属和重复均未退化", after <= before and dupe[1] <= dupe[0])
 
 
-def read_short_fixture(control):
+def read_short_fixture(control, profile="default"):
     """按逐句时长重建标注，检查场景、身份、时序和文件指纹，再读实际 PCM。"""
     import hashlib
-    from scripts.make_fixtures import SHORT_VOICES, short_plan
+    from scripts.make_fixtures import short_dir, short_spec, short_plan
 
-    path = FIXTURES / ("short_control.wav" if control else "short.wav")
+    voices, _, _ = short_spec(profile)
+    path = short_dir(FIXTURES, profile) / ("short_control.wav" if control else "short.wav")
     data = json.loads(path.with_suffix(".wav.ref.json").read_text(encoding="utf-8"))
     rows = data["speakers"]
-    if (data["control"] is not control or data["voices"] != SHORT_VOICES
+    expected_profile = profile if profile in ("library", "sports") else None
+    if (data["control"] is not control or data["voices"] != voices
+            or data.get("short_profile") != expected_profile
             or data["audio_sha256"] != hashlib.sha256(path.read_bytes()).hexdigest()):
         raise ValueError(f"{path.name} 和标注不匹配")
-    expected = short_plan([s["end_ms"] - s["start_ms"] for s in rows], control)
+    expected = short_plan([s["end_ms"] - s["start_ms"] for s in rows], control, profile)
     for i, (s, plan) in enumerate(zip(rows, expected)):
         if not control and "case_id" in plan:
             duration = min(plan["end_ms"], rows[i-1]["end_ms"]) - plan["start_ms"]
@@ -313,7 +378,7 @@ def score_short(data, payload, raw=False):
     targets = [s for s in rows if "case_id" in s]
     lines = payload["lines"]
     if raw:
-        lines = [dict(s, text=s.get("unreviewed_text", s["text"])) for s in lines]
+        lines = _unreviewed(lines)
     mapping = anchor_mapping(rows, lines)
     if (len(mapping) != 2 or set(mapping.values()) != {s["spk"] for s in lines}
             or len(targets) != 12 or not all(0 <= s["start_ms"] < s["end_ms"] < math.inf for s in lines)):
@@ -386,9 +451,9 @@ def detected_short_overlaps(rows, spans):
     return detected
 
 
-def test_short(separator, report, script_dir=None, confirm_aed=False):
-    print("[4] 带标注的短插话与顺序对照")
-    control, mixed = read_short_fixture(True), read_short_fixture(False)
+def test_short(separator, report, script_dir=None, confirm_aed=False, profile="default", review_turns=False):
+    print(f"[4] 带标注的短插话与顺序对照 {profile}")
+    control, mixed = [read_short_fixture(flag, profile) for flag in (True, False)]
     verify_short_mix(control, mixed)
     # 两版均为纯人声。固定前处理并禁用机器上的热词与纠错词典。
     flags = ["--meeting", "--diarize-engine", "pyannote", "--num-speakers", "2",
@@ -396,23 +461,28 @@ def test_short(separator, report, script_dir=None, confirm_aed=False):
     extra = ["--reconcile-overlap"]
     if separator:
         option = f'--asr-extra=--short-separator "{Path(separator).resolve()}"'
-        extra.append(option + (" --short-confirm-aed" if confirm_aed else ""))
+        if confirm_aed:
+            option += " --short-confirm-aed"
+        extra.append(option + (" --review-short-turns" if review_turns else ""))
     clean = run_pipeline(control[0], flags + extra, script_dir)
     payload = run_pipeline(mixed[0], flags + extra, script_dir)
     if not clean or not payload:
         check("顺序对照和混音均成功转写", False)
         return
     clean_stats = clean["_runtime"].get("overlap_review", {})
-    check("顺序对照无伪重叠和误改", not clean.get("overlaps") and clean_stats.get("modified") == 0
-          and not any("unreviewed_text" in r for r in clean["lines"]) and not clean_stats.get("fallback")
-          and not clean_stats.get("short_recovery", {}).get("fallback"))
+    for result in (clean, payload):
+        check_turn_review(result, review_turns)
+    clean_raw = score_short(control[1], clean, raw=True)
+    clean_score = score_short(control[1], clean)
+    print(f"  顺序对照 {clean_raw['hits']}/12 → {clean_score['hits']}/12，{clean_stats}")
+    check("顺序对照无伪重叠，改动只恢复原先漏掉的句子",
+          control_changes_ok(clean, clean_raw, clean_score, review_turns))
     stats = payload["_runtime"].get("overlap_review", {})
     print(f"  抢话校对 {stats}")
     detected = detected_short_overlaps(mixed[1]["speakers"], payload.get("overlaps", []))
     print(f"  重叠检出 {len(detected)}/12")
     check("至少 10 处重叠命中标注时间且有 CUDA 对齐", len(detected) >= 10 and not stats.get("fallback")
           and stats.get("device") == payload["_runtime"]["device"] and stats.get("aligned", 0) > 0)
-    check("变更行均可回看原文", stats.get("modified") == sum("unreviewed_text" in r for r in payload["lines"]))
     if separator:
         recovery = stats.get("short_recovery", {})
         check("短插话实际在 CUDA 分离复听", recovery.get("device") == payload["_runtime"]["device"]
@@ -422,13 +492,16 @@ def test_short(separator, report, script_dir=None, confirm_aed=False):
               not recovery.get("unresolved_ms") and not recovery.get("aed_fallback")
               and (not (recovery.get("confirmed") or recovery.get("reassigned")) or
                    (confirm_aed and recovery.get("aed_device") == payload["_runtime"]["device"])))
-    clean_score = score_short(control[1], clean)
     before = score_short(mixed[1], payload, raw=True)
     after = score_short(mixed[1], payload)
     check_short_scores(clean_score, before, after, bool(separator))
+    if review_turns and profile in ("library", "sports"):
+        check("发音对照的两版均完整命中", clean_score["hits"] == after["hits"] == 12)
+        check("发音对照无跨人重复", clean_score["duplicate_units"] == after["duplicate_units"] == 0)
     if report:
         with Path(report).open("x", encoding="utf-8") as file:
-            json.dump(dict(control=clean_score, before=before, after=after, review=stats,
+            json.dump(dict(profile=profile, control_before=clean_raw, control=clean_score,
+                           before=before, after=after, review=stats,
                            detected=detected, control_review=clean_stats, failures=fails),
                       file, ensure_ascii=False, indent=2)
         print(f"  逐句报告已写入 {report}")
@@ -464,6 +537,9 @@ def main():
     ap.add_argument("--cer-max", type=float, default=0.30, help="CER 上限（默认 0.30）")
     ap.add_argument("--only", choices=["dialog", "overlap", "single", "short"], help="只跑某一组")
     ap.add_argument("--short-separator", metavar="WEIGHTS", help="增加短插话组，使用本地 Conv-TasNet 复听")
+    from scripts.make_fixtures import SHORT_PROFILES
+    ap.add_argument("--short-profile", choices=SHORT_PROFILES, default="default")
+    ap.add_argument("--review-short-turns", action="store_true", help="额外复核短句边界与归属")
     ap.add_argument("--short-confirm-aed", action="store_true", help="用本地 FireRed 复核漏否定及归属冲突")
     ap.add_argument("--short-report", metavar="JSON", help="增加短插话组，逐句结果写入新文件")
     ap.add_argument("--skill-dir", type=Path, help="实测包含独立管线入口的用户级 funasr-transcribe 安装")
@@ -485,6 +561,10 @@ def main():
         ap.error("短插话权重和报告路径不能为空")
     if (args.short_separator or args.short_report) and args.only not in (None, "short"):
         ap.error("短插话选项需要运行 short 组")
+    if args.short_profile != "default" and args.only != "short":
+        ap.error("--short-profile 需要 --only short")
+    if args.review_short_turns and not args.short_confirm_aed:
+        ap.error("--review-short-turns 需要 --short-confirm-aed")
     if args.short_confirm_aed and not args.short_separator:
         ap.error("--short-confirm-aed 需要 --short-separator")
     if args.short_report and (Path(args.short_report).exists() or not args.short_report.endswith(".json")):
@@ -493,7 +573,7 @@ def main():
                  or (args.compare_overlap and not args.only))
     try:
         ready = ensure_fixtures(auto=not args.no_generate, only=args.only, compare=args.compare_overlap,
-                                short=short)
+                                short=short, profile=args.short_profile)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         print(f"FAIL：{exc}")
         return 1
@@ -509,7 +589,7 @@ def main():
              "single": lambda: test_single_cer(args.cer_max, script_dir)}
     if short:
         tasks["short"] = lambda: test_short(args.short_separator, args.short_report, script_dir,
-                                             args.short_confirm_aed)
+                                             args.short_confirm_aed, args.short_profile, args.review_short_turns)
     for name, fn in tasks.items():
         if args.only and args.only != name:
             continue
