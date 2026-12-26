@@ -27,9 +27,11 @@
 """
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 # 说话人音色配方：音色名 + 语速 + 变调系数。
@@ -82,23 +84,29 @@ def ps_exe():
 
 
 def tts(text, voice, rate, out_wav: Path):
-    """调 Windows TTS 合成单段语音。脚本用 utf-8-sig（PowerShell 5.1 读中文必需 BOM）。"""
-    ps = out_wav.with_suffix(".ps1")
-    ps.write_text(
-        "Add-Type -AssemblyName System.Speech\n"
-        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer\n"
-        f"$s.SelectVoice('{voice}')\n"
-        f"$s.Rate = {rate}\n"
-        f"$s.SetOutputToWaveFile('{out_wav}')\n"
-        f"$s.Speak('{text}')\n"
-        "$s.Dispose()\n", encoding="utf-8-sig")
-    subprocess.run([ps_exe(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps)],
-                   check=True, capture_output=True)
-    ps.unlink(missing_ok=True)
-    need(out_wav.exists() and out_wav.stat().st_size > 0, f"TTS 未产出 {out_wav.name}")
-    # 空音频也要拦：音量或音色不支持时 PowerShell 不报错但写出 0 帧 wav，
-    # 静默放过会让后续标注全变成零长度段（实测 Zira 念中文即如此）
-    need(dur(out_wav) > 0.05, f"TTS 产出为空（{out_wav.name}，音色可能不支持该语言）")
+    """只接受本次生成且有音频帧的 WAV。文本、音色和路径不拼进 PowerShell 代码。"""
+    script = """
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Speech
+$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+try {
+    $s.SelectVoice($env:AV2M_TTS_VOICE)
+    $s.Rate = [int]$env:AV2M_TTS_RATE
+    $s.SetOutputToWaveFile($env:AV2M_TTS_WAV)
+    $s.Speak($env:AV2M_TTS_TEXT)
+} finally {
+    $s.Dispose()
+}
+"""
+    with tempfile.TemporaryDirectory(dir=out_wav.parent) as tmp:
+        fresh = Path(tmp).resolve() / "voice.wav"
+        env = dict(os.environ, AV2M_TTS_TEXT=text, AV2M_TTS_VOICE=voice,
+                   AV2M_TTS_RATE=str(rate), AV2M_TTS_WAV=str(fresh))
+        subprocess.run([ps_exe(), "-NoProfile", "-NonInteractive", "-Command", script],
+                       env=env, check=True, capture_output=True, timeout=120)
+        need(fresh.is_file() and fresh.stat().st_size, f"TTS 未产出 {out_wav.name}")
+        need(dur(fresh) > 0.05, f"TTS 产出为空（{out_wav.name}，音色可能不支持该语言）")
+        fresh.replace(out_wav)
 
 
 def pitch_shift(src: Path, dst: Path, factor: float):
@@ -239,7 +247,7 @@ def main():
     ok, why = check_env()
     if args.check or not ok:
         print(f"[环境] {'可用' if ok else '不可用：' + why}")
-        return 0 if ok else 0   # 环境不够不算失败：非 Windows / 无 ffmpeg 时跳过即可
+        return 0   # 非 Windows / 无 ffmpeg 时按约定跳过
 
     outdir = Path(args.out)
     outdir.mkdir(parents=True, exist_ok=True)

@@ -13,9 +13,10 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "skills/funasr-transcribe/scripts"))
+import test_quality_baseline as baseline
 import av_to_transcript_and_minutes as pipe
 import benchmark_quality as bench
-from scripts import meeting_launcher
+from scripts import make_fixtures, meeting_launcher
 import minutes_eval as ev
 import minutes_quality as quality
 from overlap_review import _coincident, candidates, exclusive_chunk, review
@@ -77,7 +78,7 @@ class Minutes(LocalCases):
     def report(self, body, src=None):
         self.note.write_text("# 会议纪要\n\n## 会议结论\n\n同意采购。\n\n## 会议内容\n\n" + body,
                              encoding="utf8")
-        return ev.evaluate(self.note, src or self.sample)
+        return ev.evaluate(self.note, self.sample if src is None else src)
 
     def test_read_word_and_markdown(self):
         import word_layout
@@ -185,7 +186,13 @@ class Benchmark(LocalCases):
         ref = [row(0, "明天发货"), row(1, "月底结算", 3000, 6000)]
         val, info = bench.der_from_segments(ref, ref[:1], 0)
         if val is None:
-            self.skipTest(info["reason"])
+            try:
+                import pyannote.metrics.diarization  # noqa: F401
+            except ModuleNotFoundError as exc:
+                if exc.name not in {"pyannote", "pyannote.core", "pyannote.metrics"}:
+                    raise
+                self.skipTest(info["reason"])
+            self.fail(f"已安装指标依赖但 DER 未计算：{info}")
         self.assertEqual((val, info["miss_s"]), (.5, 3))
         self.assertEqual(bench.der_from_segments(ref, [], 0)[0], 1)
 
@@ -236,11 +243,105 @@ class Benchmark(LocalCases):
         with self.assertRaises(ValueError):
             bench.check_prediction({"_engine":"qwen", "engine":"qwen-audio-model",
                                     "_runtime":{"asr":"inference","device":"cuda:0"}}, "qwen")
-        payload = {"success":True, "items":[{"source":"wrong.wav","runtime":{"asr":"inference","device":"cuda:0"}}],
-                   "gpu_check":{"device":"cuda:0"}, "options":{"engine":"qwen"}, "transcript":{"text":"old"}}
-        with patch.object(bench.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(payload))):
+        media = self.root / "test.wav"
+        item = {"source": str(media), "status": "done", "runtime": {"asr": "inference", "device": "cuda:0"}}
+        payload = {"success": True, "exit_code": 0, "items": [item], "gpu_check": {"device": "cuda:0"},
+                   "options": {"engine": "qwen"}, "transcript": {"text": "文本", "engine": "Qwen3-ASR-1.7B"}}
+        response = SimpleNamespace(returncode=0, stdout=json.dumps(payload))
+        with patch.object(bench.subprocess, "run", return_value=response):
+            self.assertEqual(bench.run_pipeline(media, [])["text"], "文本")
+            for changes in ({"source": str(self.root / "wrong.wav")}, {"status": "failed"},
+                            {"runtime": {"asr": "cache", "device": "cuda:0"}},
+                            {"runtime": {"asr": "inference", "device": "cuda-disabled"}}):
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    response.stdout = json.dumps(dict(payload, items=[dict(item, **changes)]))
+                    bench.run_pipeline(media, [])
+
+    def test_baseline_selection_and_generation(self):
+        with patch.object(baseline, "FIXTURES", self.root):
+            (self.root / "single.wav").write_bytes(b"fixture")
+            self.assertTrue(baseline.ensure_fixtures(False, "single"))
+            self.assertFalse(baseline.ensure_fixtures(False, "dialog"))
+            (self.root / "overlap.wav").write_bytes(b"fixture")
+            self.assertTrue(baseline.ensure_fixtures(False, "overlap"))
+            self.assertFalse(baseline.ensure_fixtures(False, "overlap", compare=True))
+            with patch("scripts.make_fixtures.check_env", return_value=(True, "")):
+                for code in (0, 1):
+                    proc = SimpleNamespace(returncode=code, stderr="")
+                    with patch.object(baseline.subprocess, "run", return_value=proc), self.assertRaises(ValueError):
+                        baseline.ensure_fixtures(True, "dialog")
+            (self.root / "single.wav").write_bytes(b"")
             with self.assertRaises(ValueError):
-                bench.run_pipeline(self.root / "test.wav", [])
+                baseline.ensure_fixtures(False, "single")
+
+    def test_missing_fixtures_cli(self):
+        with patch.object(baseline, "FIXTURES", self.root), patch.object(baseline, "run_pipeline") as run:
+            for flags, code, message in (([], 0, "SKIP"), (["--strict"], 1, "FAIL")):
+                out = io.StringIO()
+                with patch.object(sys, "argv", ["qa", "--no-generate", *flags]), contextlib.redirect_stdout(out):
+                    self.assertEqual(baseline.main(), code)
+                self.assertIn(message, out.getvalue())
+                self.assertNotIn("ALL PASS", out.getvalue())
+            run.assert_not_called()
+
+    def test_tts_requires_fresh_audio(self):
+        import wave
+        folder = self.root / "old_d_带空格' 目录"
+        folder.mkdir()
+        dst = folder / "single.wav"
+        dst.write_bytes(b"previous")
+        text, voice = "测试'文本", "voice'1"
+
+        def synth(cmd, *, env, **kwargs):
+            self.assertNotIn(str(folder), cmd[-1])
+            self.assertNotIn(text, cmd[-1])
+            self.assertEqual((env["AV2M_TTS_TEXT"], env["AV2M_TTS_VOICE"], env["AV2M_TTS_RATE"]),
+                             (text, voice, "-1"))
+            out = Path(env["AV2M_TTS_WAV"])
+            self.assertFalse(out.exists())
+            if frames is not None:
+                with wave.open(str(out), "wb") as wav:
+                    wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                    wav.writeframes(bytes(frames * 2))
+
+        with patch.object(make_fixtures.subprocess, "run", side_effect=synth):
+            for frames in (None, 0):
+                with self.assertRaises(SystemExit):
+                    make_fixtures.tts(text, voice, -1, dst)
+                self.assertEqual(dst.read_bytes(), b"previous")
+            frames = 1600
+            make_fixtures.tts(text, voice, -1, dst)
+            self.assertEqual(make_fixtures.dur(dst), .1)
+            self.assertEqual(list(folder.iterdir()), [dst])
+
+    def test_overlap_duration(self):
+        spans = [row(0, "", 2000, 2600), row(0, "", 1000, 1700)]
+        self.assertEqual(baseline.overlap_duration(spans + spans, 3000), 800)
+        self.assertEqual(baseline.overlap_duration(spans + [row(0, "", 1700, 2200)], 3000), 1100)
+        for start, end in ((-1, 2000), (20, 20), (2000, 1500), (2000, 3100)):
+            with self.assertRaises(ValueError):
+                baseline.overlap_duration([row(0, "", start, end)], 3000)
+
+    def test_strict_compare_requires_common_finite_metrics(self):
+        old = self.root / "old.json"
+        ref = self.root / "x.wav.ref.json"
+        ref.write_text('{"text":"参考"}', encoding="utf-8")
+        sample = dict(verified=True, sha256="a", reference_sha256="b")
+        args = ["bench", str(ref), "--strict", "--compare", str(old)]
+        with patch.object(bench, "evaluate_one", return_value=dict(sample, cer=0.1)), \
+                patch.object(sys, "argv", args), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            for metric, value, code in (("cer", .1, 0), ("der", .1, 1), ("cer", float("nan"), 1)):
+                report = {"summary": {metric + "_mean": value}, "results": [{**sample, metric: value}]}
+                old.write_text(json.dumps(report), encoding="utf-8")
+                self.assertEqual(bench.main(), code)
+            for changes in ({"cer": float("nan")}, {"cer": .8}, {"verified": "false"},
+                            {"der_detail": {}, "der": None}, {"reference_sha256": ""}):
+                row = dict(sample, cer=.1)
+                row.update(changes)
+                old.write_text(json.dumps({"summary": {"cer_mean": .1}, "results": [row]}), encoding="utf-8")
+                with self.subTest(changes=changes):
+                    self.assertEqual(bench.main(), 1)
 
     def test_comparable_reports(self):
         def report(audio, ref):

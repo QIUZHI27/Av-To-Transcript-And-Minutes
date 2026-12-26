@@ -109,8 +109,29 @@ def selftest():
     check("锚点缺失时插入返回 None",
           replace_shared("# 没有锚点\n", body) is None)
 
-    # 零命中断言：共享段必须非空，否则比对恒真等于没检
-    check("空共享段判为无效", normalize("") == "\n\n" or not normalize("").strip())
+    # 直接走命令入口，验证空源不能覆盖现有规则，修复后必须重新读回比对。
+    from contextlib import redirect_stderr, redirect_stdout
+    from io import StringIO
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        src, dst = root / "upstream" / "AGENTS.md", root / "repo" / "AGENTS.md"
+        src.parent.mkdir()
+        dst.parent.mkdir()
+        dst.write_text(filled, encoding="utf-8")
+        argv = ["--repo-root", str(dst.parent), "--upstream-root", str(src.parent)]
+
+        def run(*extra):
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                return main(argv + list(extra))
+
+        for name, text in (("缺标记", doc), ("共享段为空", BEGIN + " \n " + END)):
+            src.write_text(text, encoding="utf-8")
+            check(f"源{name}时拒绝比对和覆盖", run() == run("--fix") == 2 and
+                  dst.read_text(encoding="utf-8") == filled)
+        src.write_text(replaced, encoding="utf-8")
+        check("发现真实差异", run() == 1)
+        check("修复后读回一致", run("--fix") == 0 and dst.read_text(encoding="utf-8") == replaced
+              and run() == 0)
 
     print(f"\n合计：PASS {ok} / FAIL {fail}")
     return 0 if fail == 0 else 1

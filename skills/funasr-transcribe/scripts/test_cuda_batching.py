@@ -10,7 +10,9 @@ import qwen_asr as q
 
 try:
     import torch
-except ImportError:
+except ModuleNotFoundError as exc:
+    if exc.name != "torch":
+        raise
     torch = None
 
 
@@ -33,7 +35,7 @@ class BatchTests(unittest.TestCase):
         self.assertEqual([r["transcription"] for r in result], ["a", "b"])
 
     def test_prefetch_failure_and_oom(self):
-        messages = []
+        messages, attempts = [], []
 
         def prepare(paths):
             if paths == ["c"]:
@@ -41,6 +43,7 @@ class BatchTests(unittest.TestCase):
             return tuple(paths)
 
         def generate(paths, ready=None):
+            attempts.append(list(paths))
             if len(paths) > 1:
                 self.assertEqual(ready, ("b", "a"))
                 raise RuntimeError("CUDA out of memory")
@@ -50,7 +53,8 @@ class BatchTests(unittest.TestCase):
         result = q.run_qwen_batches(list("abc"), [[1, 0], [2]], generate, messages.append,
                                     prepare=prepare)
         self.assertEqual([r["transcription"] for r in result], list("abc"))
-        self.assertTrue(any("ValueError" in m for m in messages))
+        self.assertEqual(attempts, [["b", "a"], ["b"], ["a"], ["c"]])
+        self.assertEqual(sum("预取失败" in m and "ValueError" in m for m in messages), 1)
 
     def test_limits(self):
         gib = 2**30
@@ -82,7 +86,8 @@ class BatchTests(unittest.TestCase):
             self.assertIsNone(q.PartialBatches(src, plan[::-1]).load_done(0))
             result = q.run_qwen_batches(paths, plan, single, lambda _: None, q.PartialBatches(src, plan))
             self.assertEqual([r["transcription"] for r in result], paths[:64] + ["b", "a"])
-            self.assertEqual(len(q.PartialBatches(src, plan).load_done(1)), 64)
+            self.assertEqual(q.PartialBatches(src, plan).load_done(1),
+                             [{"transcription": paths[i]} for i in plan[1]])
 
     def test_incomplete(self):
         with self.assertRaisesRegex(RuntimeError, "错配"):
@@ -116,7 +121,9 @@ class CudaTests(unittest.TestCase):
     def test_independent_masks(self):
         try:
             from pyannote.audio.core.inference import BaseInference
-        except ImportError:
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"pyannote", "pyannote.audio"}:
+                raise
             self.skipTest("需要 pyannote.audio")
 
         class WeSpeakerResNet34:

@@ -44,8 +44,9 @@ def paging(root):
 
         def page():
             result = query(job_id="bench", offset=18713, limit=100)
-            assert result.total == len(lines) and result.segments == lines[18713:18813]
-            assert result.has_more and result.next_offset == 18813
+            if (result.total != len(lines) or result.segments != lines[18713:18813]
+                    or not result.has_more or result.next_offset != 18813):
+                raise AssertionError("分页内容、计数或下一页偏移不符")
 
         read_ms = measure(page, 15)
         tracemalloc.start()
@@ -68,10 +69,13 @@ def updates(root):
                            ((i // 1000 + 2, f"样例记录 {i}") for i in range(100000)))
 
         def update():
-            assert index._index_file(db, target, True) == "added"
+            # -O 会移除 assert 及其参数，计时操作必须无条件执行。
+            if index._index_file(db, target, True) != "added":
+                raise AssertionError("未执行索引更新")
 
         elapsed = measure(update, 9)
-        assert db.execute("SELECT COUNT(*) FROM segments").fetchone()[0] == 100050
+        if db.execute("SELECT COUNT(*) FROM segments").fetchone()[0] != 100050:
+            raise AssertionError("索引更新后记录数不符")
         return {"update_ms": elapsed}
 
 

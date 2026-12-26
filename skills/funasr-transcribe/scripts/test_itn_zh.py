@@ -22,6 +22,7 @@ def check(name, got, want):
 
 
 def main():
+    fails.clear()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 

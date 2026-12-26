@@ -1,4 +1,5 @@
 """离线检查窗口与掩码，CUDA 环境对照模型的逐段结果。"""
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -11,7 +12,9 @@ import qwen_asr as q
 
 try:
     import torch
-except ImportError:
+except ModuleNotFoundError as exc:
+    if exc.name != "torch":
+        raise
     torch = None
 
 
@@ -70,15 +73,24 @@ class CudaParity(unittest.TestCase):
         from pyannote.audio import Inference, Model
         from torchaudio.transforms import Resample
 
-        path = Path(__file__).resolve().parents[3] / ".tmp/fixtures/dialog.wav"
-        if not path.exists():
-            self.skipTest("缺少本地合成素材")
+        fixtures = os.environ.get("AV2M_TEST_FIXTURES")
+        if fixtures:
+            path = Path(fixtures) / "dialog.wav"
+            self.assertTrue(path.is_file(), f"指定的合成素材不存在：{path}")
+        else:
+            here = Path(__file__).resolve().parent
+            path = here.parent.parent.parent / ".tmp/fixtures/dialog.wav"
+            if (here / "av_to_transcript_and_minutes.py").is_file() or not path.is_file():
+                self.skipTest("用 AV2M_TEST_FIXTURES 指定含 dialog.wav 的合成素材目录")
         wave, rate = sf.read(path, dtype="float32")
+        self.assertEqual(wave.ndim, 1)
+        self.assertGreaterEqual(len(wave) * 1000, 23277 * rate)
+        beyond = len(wave) * 1000 // rate + 1000
         model = Model.from_pretrained(str(q.PYANNOTE_DIR / "embedding"))
         device = torch.device("cuda:0")
         infer = Inference(model, window="whole", device=device)
         turns = [(0, 499), (0, 500), (510, 1501), (1600, 4009), (10, 6874),
-                 (320, 18001), (1099, 2503), (21002, 23277), (39000, 40000)]
+                 (320, 18001), (1099, 2503), (21002, 23277), (beyond, beyond + 1000)]
         for sr in (16000, 44100, 48000):
             with self.subTest(sr=sr):
                 audio = Resample(rate, sr).to(device)(torch.from_numpy(wave).to(device)).cpu().numpy()
@@ -87,8 +99,10 @@ class CudaParity(unittest.TestCase):
                 actual = fast.turn_embeddings(infer, audio, sr, turns, stats)
                 self.assertEqual(set(actual), set(range(1, 8)))
                 self.assertEqual(set(actual), set(expected))
-                self.assertLess(stats["turn_batches"], len(actual))
+                self.assertEqual(stats["embedded_turns"], len(actual))
+                self.assertTrue(0 < stats["turn_batches"] < len(actual))
                 sims = [float(np.dot(expected[i], actual[i])) for i in actual]
+                self.assertTrue(np.isfinite(sims).all(), sims)
                 print(f"{sr} Hz 最小声纹余弦相似度 {min(sims):.8f}")
                 self.assertGreater(min(sims), 0.99999)
                 self.assertTrue(all(not m._forward_hooks for m in model.resnet.modules()))

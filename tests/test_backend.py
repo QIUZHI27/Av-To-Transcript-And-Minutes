@@ -29,7 +29,7 @@ class Sandbox(unittest.TestCase):
         self.src.write_bytes(b"fixture")
         self.db = self.root / "index.db"
         for name, value in (("ROOT", self.root), ("JOBS_DIR", self.root / "jobs"),
-                            ("PIPELINE", self.root / "stub.py")):
+                            ("PIPELINE", self.root / "stub.py"), ("JOB_TIMEOUT", 120)):
             ctx = patch.object(m, name, value)
             ctx.start()
             self.addCleanup(ctx.stop)
@@ -115,6 +115,7 @@ class Storage(Sandbox):
             job = self.snapshot({"segments": rows})
             self.assertEqual(bool(job["pages_hash"]), count > 128)
             full, _ = m.read_transcript(job)
+            self.assertEqual([r["text"] for r in full["lines"]], [r["text"] for r in rows])
             self.assertEqual(m.read_page(job, 0, 130)[0], full["lines"][:130])
         index_file = m.job_dir("test") / transcript_pages.INDEX_NAME
         index_file.write_bytes(b"damaged")
@@ -172,7 +173,7 @@ class Storage(Sandbox):
         stamp = f.stat().st_mtime_ns
         def run(cmd, *args):
             return index.main(["--db", str(self.db), cmd, *args])
-        run("add", str(f))
+        self.assertEqual(run("add", str(f)), 0)
         self.assertEqual(run("search", "延续段", "--speaker", "甲"), 0)
         self.assertEqual(run("search", "%"), 1)
         self.assertEqual(run("search", "_"), 1)
@@ -181,7 +182,7 @@ class Storage(Sandbox):
             db.commit()
         f.write_text("[1:02:05] 乙：新版占比20%", encoding="utf8")
         os.utime(f, ns=(stamp, stamp + 100000000))
-        run("add", str(f))
+        self.assertEqual(run("add", str(f)), 0)
         self.assertEqual(run("search", "旧版"), 1)
         self.assertEqual(run("search", "%"), 0)
         self.assertEqual(run("search", "新版占比", "--speaker", "乙"), 0)
@@ -198,7 +199,8 @@ class Storage(Sandbox):
             jobs = [pool.submit(index.main, ["add", str(self.root), "--db", str(self.db)]) for _ in range(4)]
             self.assertEqual([j.result(timeout=15) for j in jobs], [0] * 4)
         with closing(sqlite3.connect(self.db)) as db:
-            self.assertEqual(db.execute("select count(*) from segments").fetchone()[0], 2)
+            self.assertEqual(db.execute("select text from segments order by text").fetchall(),
+                             [("abc",), ("单人全文",)])
             self.assertEqual(db.execute("select ts from segments where text='abc'").fetchone()[0], "1:02:05")
 
 
@@ -224,7 +226,7 @@ print(json.dumps({'items':[{'source':str(src), 'artifacts':[str(md)], 'work_dir'
 """
 
 
-@unittest.skipUnless(m._PYDANTIC_OK and importlib.util.find_spec("filelock"),
+@unittest.skipUnless(importlib.util.find_spec("pydantic") and importlib.util.find_spec("filelock"),
                      "requires mcp extra")
 class Jobs(Sandbox):
     def setUp(self):
@@ -250,10 +252,11 @@ class Jobs(Sandbox):
             results = list(pool.map(lambda _: m.start_job(self.src, {}), range(8)))
         self.assertEqual(sum(not d.get("reused") for _, d in results), 1)
         jid = results[0][0]
+        self.assertEqual({key for key, _ in results}, {jid})
         self.wait(lambda: (self.root / "starts").exists())
         # 模拟另一个客户端进程同时投递。
         snippet = ("import sys;sys.path.insert(0,sys.argv[1]);import mcp_server as m;"
-                   "m.ROOT=m.Path.cwd();print(m.start_job(sys.argv[2],{})[1]['reused'])")
+                   "m.ROOT=m.Path.cwd();m.PIPELINE=m.ROOT/'stub.py';print(m.start_job(sys.argv[2],{})[1]['reused'])")
         result = subprocess.check_output([sys.executable, "-c", snippet, str(TOOLS), str(self.src)],
                                          cwd=self.root, env=os.environ | {"AV2M_JOBS": str(m.JOBS_DIR)},
                                          timeout=10)

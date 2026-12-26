@@ -184,18 +184,22 @@ def selftest() -> int:
         (user_root / "meeting-notes-expert" / "SKILL.md").write_text(
             '---\nname: t\nmetadata:\n  version: "1.0.0"\n---\n# 改过\n', encoding="utf-8")
         check("内容不同应 exit 1", main(argv) == 1)
-        check("--fix 后应 exit 0", main(argv + ["--fix"]) == 0)
+        check("--fix 后读回内容一致", main(argv + ["--fix"]) == 0 and main(argv) == 0 and
+              (user_root / name / "SKILL.md").read_bytes() == (repo_root / "skills" / name / "SKILL.md").read_bytes())
 
         # 5. 用户级缺文件 → 1
-        (user_root / "meeting-notes-expert" / "references" / "templates.md").unlink()
+        missing = user_root / name / "references" / "templates.md"
+        missing.unlink()
         check("缺文件应 exit 1", main(argv) == 1)
+        check("--fix 能补齐缺文件", main(argv + ["--fix"]) == 0 and missing.is_file() and
+              missing.read_bytes() == (repo_root / "skills" / name / "references" / missing.name).read_bytes())
 
         # 6. backups/ 与 *.bak 不算差异
         bd = user_root / "meeting-notes-expert" / "backups"
         bd.mkdir(exist_ok=True)
         (bd / "SKILL.v1.1.0.bak.md").write_text("old\n", encoding="utf-8")
         (user_root / "meeting-notes-expert" / "SKILL.md.bak-20261028").write_text("old\n", encoding="utf-8")
-        check("仅多出备份文件不算漂移", main(argv + ["--fix"]) == 0)
+        check("仅多出备份文件不算漂移", main(argv) == 0)
 
         # 7. 路径不存在 → 2
         check("用户级目录不存在应 exit 2",
@@ -239,7 +243,7 @@ def selftest() -> int:
         (user_skill / "agents").mkdir()
         ui = user_skill / "agents/openai.yaml"
         ui.write_text("local", encoding="utf-8")
-        check("安装独有的界面元数据不能被忽略", main(up_argv) == 1)
+        check("安装独有的界面元数据不能被忽略", main(clean_argv) == 1)
         (up / "agents").mkdir()
         (up / "agents/openai.yaml").write_text("merged", encoding="utf-8")
         check("元数据按源同步且再次校验", main(clean_argv + ["--fix"]) == 0 and
@@ -251,7 +255,7 @@ def selftest() -> int:
         (user_skill / "SKILL.md").write_text(
             '---\nname: t\nmetadata:\n  version: "2.0.0"\n---\n# 用户级已更新\n', encoding="utf-8")
         user_before = (user_skill / "SKILL.md").read_text(encoding="utf-8")
-        check("用户级领先时 --fix 应拒绝并 exit 1", main(up_argv + ["--fix"]) == 1)
+        check("用户级领先时 --fix 应拒绝并 exit 1", main(clean_argv + ["--fix"]) == 1)
         check("拒绝后用户级文件未被改写",
               (user_skill / "SKILL.md").read_text(encoding="utf-8") == user_before)
         (user_skill / "SKILL.md").write_text(

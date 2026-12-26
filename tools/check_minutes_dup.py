@@ -187,7 +187,7 @@ def selftest():
         "会议决定成立绩效考核组，落在综合办公室，由负责人担任组长。\n"
     )
     dups = find_dups(text_dup)
-    check("跨节重复被抓", len(dups) >= 1, f"dups={len(dups)}")
+    check("精确定位跨节重复", [(d["a_sec"], d["b_sec"]) for d in dups] == [("关键决策", "会议内容")], dups)
 
     # 各写一件事不应误报
     text_ok = (
@@ -209,6 +209,11 @@ def selftest():
     # docx 路径：标题层级必须还原成 ## 标记，否则切不出节、永远零报
     try:
         from docx import Document
+    except ModuleNotFoundError as exc:
+        if exc.name != "docx":
+            raise
+        print("  SKIP python-docx 未安装")
+    else:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "m.docx"
             doc = Document()
@@ -219,9 +224,9 @@ def selftest():
             got = read_any(p)
             check("docx 还原 ## 标记", "## 会议结论" in got, got[:80])
             check("docx 能切出节", len(split_sections(got)) == 3, str(len(split_sections(got))))
-            check("docx 跨节重复被抓", len(find_dups(got)) >= 1)
-    except ImportError:
-        print("  SKIP python-docx 未安装")
+            pairs = [(d["a_sec"], d["b_sec"]) for d in find_dups(got)]
+            check("docx 三节两两重复", sorted(pairs) == sorted([
+                ("会议结论", "关键决策"), ("会议结论", "会议内容"), ("关键决策", "会议内容")]), pairs)
 
     print(f"\n合计：PASS {ok} / FAIL {fail}")
     return 0 if fail == 0 else 1

@@ -13,17 +13,17 @@ import json
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 
 
 def _find_main() -> Path:
     """主脚本位置随部署形态不同：仓库里在上溯 3 层的根目录，技能副本里与本文件同目录"""
-    for cand in (HERE.parents[2] / "av_to_transcript_and_minutes.py",   # 仓库布局
-                 HERE / "av_to_transcript_and_minutes.py"):             # 技能副本布局
-        if cand.is_file():
-            return cand
-    return HERE.parents[2] / "av_to_transcript_and_minutes.py"
+    local = HERE / "av_to_transcript_and_minutes.py"
+    if local.is_file() or HERE.parent.parent.name != "skills":
+        return local
+    return HERE.parent.parent.parent / local.name
 
 
 MAIN = _find_main()
@@ -45,11 +45,12 @@ def load_main():
 
 
 def main() -> int:
+    fails.clear()
     if not MAIN.is_file():
         print(f"找不到主脚本：{MAIN}")
         return 2
     mod = load_main()
-    check("主脚本可导入", True)
+    check("导入当前副本所在管线", mod.SCRIPT_DIR == MAIN.parent, mod.SCRIPT_DIR)
 
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
@@ -70,22 +71,28 @@ def main() -> int:
         vocals.write_bytes(b"B" * 2_999_999 + b"C")
         check("尾部变化也改变指纹", mod.audio_fingerprint(vocals) != fp2)
 
-        # ---- 缓存命中路径 ----
+        # 只替换识别进程，实际执行缓存读取、旧版补写、源变更重转和再次命中。
         cache = work / "转写结果.json"
-        cache.write_text(json.dumps({"lines": [{"text": "旧"}]}, ensure_ascii=False),
-                         encoding="utf-8")
-        # 旧缓存无 _source_fp：应补写并返回，不报错
-        got = mod.call_asr.__wrapped__ if hasattr(mod.call_asr, "__wrapped__") else None
-        check("call_asr 未用装饰器包装", got is None)
+        old = {"lines": [{"text": "旧"}]}
+        new = {"lines": [{"text": "新"}]}
+        cache.write_text(json.dumps(old), encoding="utf-8")
+        before = mod.audio_fingerprint(vocals)
 
-        # 直接验证判定逻辑：模拟两条分支
-        payload = json.loads(cache.read_text(encoding="utf-8"))
-        check("旧缓存无 _source_fp", "_source_fp" not in payload)
+        def infer(cmd, **kwargs):
+            Path(cmd[2]).with_suffix(".json").write_text(json.dumps(new), encoding="utf-8")
 
-        cache.write_text(json.dumps({"lines": [{"text": "旧"}], "_source_fp": "mismatch"},
-                                    ensure_ascii=False), encoding="utf-8")
-        check("指纹不符可被识别",
-              json.loads(cache.read_text(encoding="utf-8")).get("_source_fp") != fp2)
+        with patch.object(mod, "run_child", side_effect=infer) as child, \
+                patch.object(mod, "asr_worker", side_effect=AssertionError("不应启动常驻识别")):
+            opts = {"verbose": True}
+            hit = mod.call_asr(vocals, opts)
+            check("旧缓存免重转并补写指纹", child.call_count == 0
+                  and hit == mod._read_json(cache) == dict(old, _source_fp=before), hit)
+            vocals.write_bytes(b"B" * 3_000_000)
+            fresh = mod.call_asr(vocals, opts)
+            check("指纹不符只重转一次并更新缓存", child.call_count == 1
+                  and fresh == mod._read_json(cache) == dict(new, _source_fp=fp2), fresh)
+            again = mod.call_asr(vocals, opts)
+            check("相同素材复用新缓存", again == fresh and child.call_count == 1, again)
 
     # ---- 平铺清理不得毁掉唯一成果 ----
     # 曾实测：未装 article-format 时 render_docx 返回 False，调用方仍走 flatten_outputs，
@@ -128,6 +135,7 @@ def main() -> int:
         out_root = (root / "separated_out").resolve()
         check("输出目录内文件判为输出", mod._is_under(nested, out_root))
         check("源素材不判为输出", not mod._is_under(src_media, out_root))
+        check("同前缀的相邻目录不判为输出", not mod._is_under(root / "separated_out_old" / "录音.mp3", out_root))
 
     # ---- 缓存读写健壮性 ----
     # 写缓存中途被杀会留半截 json；旧实现 json.loads 直接抛，这份素材此后只能 --force。
@@ -136,7 +144,16 @@ def main() -> int:
         good = work / "转写结果.json"
         mod._write_json(good, {"lines": [{"text": "新"}]})
         check("原子写可读回", mod._read_json(good) == {"lines": [{"text": "新"}]})
-        check("原子写不留 .tmp", not (work / "转写结果.json.tmp").exists(), "临时文件残留")
+        check("原子写不留随机临时文件", set(work.iterdir()) == {good})
+        with patch.object(mod.state.os, "replace", side_effect=OSError("模拟替换失败")):
+            try:
+                mod._write_json(good, {"lines": []})
+            except OSError as exc:
+                check("替换失败保留旧文件且清理临时文件", str(exc) == "模拟替换失败"
+                      and mod._read_json(good) == {"lines": [{"text": "新"}]}
+                      and set(work.iterdir()) == {good}, exc)
+            else:
+                check("替换失败必须上报", False)
 
         broken = work / "坏缓存.json"
         broken.write_text('{"lines": [', encoding="utf-8")
@@ -200,7 +217,7 @@ def main() -> int:
     payload3 = {"lines": [{"spk": 0, "spk_name": "张三", "text": "甲"}]}
     try:
         mod.apply_name_overrides(payload3, None)
-        check("旧缓存缺 spk_db_name 不报错", True)
+        check("旧缓存缺 spk_db_name 保留已有姓名", payload3["lines"][0]["spk_name"] == "张三")
     except Exception as e:
         check("旧缓存缺 spk_db_name 不报错", False, repr(e))
 

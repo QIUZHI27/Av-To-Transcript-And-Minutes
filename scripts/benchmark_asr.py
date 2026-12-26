@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -86,11 +87,18 @@ def run(folder, root, cycles, extra):
             monitor.terminate()
             monitor.wait(timeout=10)
     manifest = json.loads((output / "manifest.json").read_text(encoding="utf8"))
-    item = manifest["items"][0]
+    item, = manifest["items"]
     runtime = item["runtime"]
-    if (runtime["device"] != "cuda:0" or runtime["asr"] != "inference"
-            or not any(Path(p).is_file() and p.endswith(".docx") for p in item["artifacts"])):
+    document = output / path.stem / f"会议原文-{path.stem}.docx"
+    if (Path(item["source"]).resolve() != path.resolve() or item["status"] != "done"
+            or Path(item["work_dir"]).resolve() != document.parent.resolve()
+            or manifest["options"]["engine"] != "qwen" or manifest["gpu_check"]["device"] != "cuda:0"
+            or runtime["device"] != "cuda:0" or runtime["asr"] != "inference"
+            or document not in map(Path, item["artifacts"]) or not document.is_file()):
         raise RuntimeError("未取得完整 GPU 推理与出稿结果")
+    from docx import Document
+    if not any(p.text.startswith("[") and "：" in p.text for p in Document(document).paragraphs):
+        raise RuntimeError("出稿缺少转写正文")
     result, = Path(item["work_dir"]).glob("转写结果*.json")
     payload = json.loads(result.read_text(encoding="utf8"))
     lines = payload["lines"]
@@ -107,15 +115,31 @@ def run(folder, root, cycles, extra):
                   lines=len(lines), speakers=len({s["spk"] for s in lines}), digest=digest,
                   cer=cer("".join(r["text"] for r in refs), "".join(s["text"] for s in lines)),
                   der=der(refs, lines))
-    report_json = json.dumps(report, ensure_ascii=False, indent=2)
+    validate_report(report)
+    report_json = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)
     (folder / "report.json").write_text(report_json, encoding="utf8")
     print(report_json)
+
+
+def validate_report(report):
+    if (report["lines"] <= 0 or not report["digest"] or not report["audio_sha256"]
+            or report["runtime"].get("asr") != "inference" or report["runtime"].get("device") != "cuda:0"
+            or report["gpu"].get("device") != "cuda:0"):
+        raise ValueError("报告缺有效推理、输入或转写结果")
+    for key in ("cer", "der", "wall_s", "transcription_s"):
+        value = report[key]
+        if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"报告缺少有效指标 {key}")
+    if not 0 < report["transcription_s"] <= report["wall_s"]:
+        raise ValueError("识别计时不在总用时内")
 
 
 def compare(before, after):
     """通过原始报告复核，无需重跑推理。质量或逐段结果发生变化时返回非零。"""
     old, new = [json.loads((path / "report.json").read_text(encoding="utf8"))
                 for path in (before, after)]
+    validate_report(old)
+    validate_report(new)
     if old["audio_sha256"] != new["audio_sha256"] or old["gpu"] != new["gpu"]:
         raise ValueError("输入或 GPU 环境不一致")
     for key in ("wall_s", "transcription_s"):
@@ -127,7 +151,8 @@ def compare(before, after):
         print(f"{key}  {old[key]} → {new[key]}")
     print(f"peak_allocated_mib  {old['runtime']['peak_allocated_mib']} → "
           f"{new['runtime']['peak_allocated_mib']}")
-    if (new["speakers"] != 2 or new["cer"] > min(0.30, old["cer"])
+    if (old["speakers"] != new["speakers"] or new["speakers"] != 2 or old["lines"] != new["lines"]
+            or new["cer"] > min(0.30, old["cer"])
             or new["der"] > min(0.25, old["der"]) or new["digest"] != old["digest"]):
         raise SystemExit("质量未达标或逐段结果有变化，需检查转写结果")
     print("PASS  两版文字、说话人和起止时间一致，CER / DER 未退化")

@@ -22,10 +22,12 @@
 """
 import argparse
 import json
+import math
 import re
 import subprocess
 import sys
 import unicodedata
+import wave
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -42,24 +44,33 @@ def check(name, cond, detail=""):
         fails.append(name)
 
 
-def ensure_fixtures(auto=True):
-    """素材缺失时调生成脚本。返回 True 表示可用。"""
-    need = ["dialog.wav", "dialog.wav.ref.json", "overlap.wav", "single.wav"]
-    if all((FIXTURES / n).exists() for n in need):
-        return True
-    if not auto:
-        print(f"[跳过] 缺少素材（{FIXTURES}），且指定了 --no-generate")
-        return False
-    if not MAKE_FIXTURES.exists():
-        print(f"[跳过] 找不到 {MAKE_FIXTURES}")
-        return False
-    print(f"[准备] 素材缺失，调用 {MAKE_FIXTURES.name} 生成…")
-    r = subprocess.run([sys.executable, str(MAKE_FIXTURES), "--out", str(FIXTURES)],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if r.returncode != 0:
-        print(f"[跳过] 素材生成失败（环境不支持则正常）：\n{(r.stdout or r.stderr or '')[-500:]}")
-        return False
-    return all((FIXTURES / n).exists() for n in need)
+def ensure_fixtures(auto=True, only=None, compare=False):
+    """只检查所选任务需要的素材。环境不支持可以跳过，生成失败必须报错。"""
+    groups = {"dialog": ["dialog.wav", "dialog.wav.ref.json"],
+              "overlap": ["overlap.wav"], "single": ["single.wav"]}
+    need = {key: names for key, names in groups.items() if only in (None, key)}
+    if compare and only == "overlap":
+        need["dialog"] = ["dialog.wav"]
+    for group, names in need.items():
+        files = [FIXTURES / name for name in names]
+        if any(p.exists() and (not p.is_file() or not p.stat().st_size) for p in files):
+            raise ValueError(f"{group} 素材为空或类型不符")
+        if all(p.is_file() for p in files):
+            continue
+        if not auto:
+            print(f"[跳过] 缺少 {group} 素材，且指定了 --no-generate")
+            return False
+        from scripts.make_fixtures import check_env
+        ok, reason = check_env()
+        if not ok:
+            print(f"[跳过] {reason}")
+            return False
+        print(f"[准备] 生成 {group} 素材…")
+        r = subprocess.run([sys.executable, str(MAKE_FIXTURES), "--out", str(FIXTURES), "--only", group],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+        if r.returncode or not all(p.is_file() and p.stat().st_size for p in files):
+            raise ValueError(f"{group} 生成失败或产物不全（exit={r.returncode}）{r.stderr[-500:]}")
+    return True
 
 
 def norm_text(s):
@@ -116,36 +127,48 @@ def test_dialog_der(der_max):
     media = FIXTURES / "dialog.wav"
     ref_path = FIXTURES / "dialog.wav.ref.json"
     payload = run_pipeline(media, ["--meeting", "--diarize-engine", "pyannote", "--num-speakers", "2"])
-    if not payload:
-        check("管线产出结构化结果", False, "找不到转写结果 json")
+    check("管线产出结构化结果", isinstance(payload, dict) and bool(payload))
+    if not isinstance(payload, dict) or not payload:
         return
-    check("管线产出结构化结果", True)
 
-    check("结果带 schema_version", "schema_version" in payload, list(payload)[:5])
+    check("结果结构版本受支持", payload.get("schema_version") == 1, payload.get("schema_version"))
     lines = payload.get("lines") or []
     check("lines 非空", bool(lines), f"line 数={len(lines)}")
 
-    hyp_segs = [{"start_ms": l.get("start_ms", 0), "end_ms": l.get("end_ms", 0),
-                 "spk": l.get("spk")} for l in lines]
+    hyp_segs = [{"start_ms": line["start_ms"], "end_ms": line["end_ms"], "spk": line["spk"]}
+                for line in lines]
     ref_segs = json.loads(ref_path.read_text(encoding="utf-8"))["speakers"]
+    check("参考和输出均有有效的说话人与时间区间", bool(ref_segs) and all(
+        s.get("spk") is not None and 0 <= s["start_ms"] < s["end_ms"] < math.inf for s in ref_segs + hyp_segs))
     got_spk = len({s["spk"] for s in hyp_segs if s["spk"] is not None})
-    check("分出 2 个说话人", got_spk == 2, f"实得 {got_spk}")
+    check("参考和识别结果均为 2 个说话人", len({s["spk"] for s in ref_segs}) == got_spk == 2, f"实得 {got_spk}")
 
     d = der(ref_segs, hyp_segs)
     print(f"  DER={d}")
-    check(f"DER ≤ {der_max}", d is not None and d <= der_max, f"DER={d}")
+    check(f"DER ≤ {der_max}", d is not None and 0 <= d <= der_max, f"DER={d}")
 
     # 文本正确性：TTS 原文里的关键数字必须出现（转写质量的最低底线）。
     # 中文数字与阿拉伯数字的写法差异不算识别错误：云端引擎会把"百分之十五"
     # 规范成"15%"这类写法，
     # 因此断言按数值语义比对，而不是只认字面读法。
     text = "".join(l.get("text", "") for l in lines)
-    for kw, numeric in (("百分之十五", ("15%", "15％")),
-                        ("百分之二十三", ("23%", "23％")),
-                        ("库存周转率", ())):
-        ok = (kw in text or norm_text(kw) in norm_text(text)
-              or any(n in text for n in numeric))
+    for kw, numeric in (("百分之十五", "15"), ("百分之二十三", "23"), ("库存周转率", None)):
+        ok = norm_text(kw) in norm_text(text)
+        if numeric:
+            ok = ok or re.search(rf"(?<![\d.]){numeric}\s*%", unicodedata.normalize("NFKC", text))
         check(f"含关键词「{kw}」", ok, text[:60])
+
+
+def overlap_duration(intervals, duration_ms):
+    """只累计合成素材可能重叠的部分（第二人从 1.5 秒开始），避免重复计时。"""
+    total, covered = 0, 1500
+    for span in sorted(intervals, key=lambda s: s["start_ms"]):
+        start, end = span["start_ms"], span["end_ms"]
+        if not 0 <= start < end <= duration_ms:
+            raise ValueError(f"无效重叠区间 {span}")
+        total += max(0, end - max(start, covered))
+        covered = max(covered, end)
+    return total
 
 
 def test_overlap(compare=False):
@@ -158,16 +181,17 @@ def test_overlap(compare=False):
     if not payload:
         check("管线产出结构化结果", False, "找不到转写结果 json")
         return
+    lines = payload.get("lines") or []
+    check("抢话素材有实际转写", any(norm_text(line.get("text")) for line in lines))
     ov = payload.get("overlaps") or []
-    # 重叠区是"检测到几处"的信号：合成素材两句交叠约 5s，至少要抓到一处
-    check("检测到重叠区间", len(ov) >= 1, f"overlaps={len(ov)}")
-    if ov:
-        total = sum((o["end_ms"] - o["start_ms"]) for o in ov) / 1000
-        check("重叠总时长 > 1s", total > 1.0, f"{total:.1f}s")
+    check("检测到重叠区间", bool(ov), f"overlaps={len(ov)}")
+    with wave.open(str(media), "rb") as wav:
+        duration_ms = math.ceil(wav.getnframes() * 1000 / wav.getframerate())
+    total = overlap_duration(ov, duration_ms)
+    check("去重后的重叠总时长 > 1s", total > 1000, f"{total}ms")
     if compare:
         from scripts.make_fixtures import DIALOG, OVERLAP_LINES
         import tempfile
-        import wave
 
         compare_review(payload, OVERLAP_LINES)
         # 在同一段抢话前加四轮分人对话，检查有独立声纹证据时能否去重。
@@ -201,10 +225,13 @@ def compare_review(payload, reference):
     ref = [{"spk": who, "text": text} for who, text in reference]
     stats = payload["_runtime"].get("overlap_review", {})
     print(f"  抢话校对 {stats}")
-    check("对齐使用 CUDA 且有时间戳", stats.get("device", "").startswith("cuda")
+    check("对齐使用 CUDA 且有时间戳", stats.get("device") in ("cuda", "cuda:0")
           and stats.get("aligned", 0) > 0 and not stats.get("fallback"))
     before, after = cpwer(ref, original), cpwer(ref, lines)
     dupe = [overlap_metrics([], rows)["duplicate_units"] for rows in (original, lines)]
+    if None in (before, after, *dupe) or not any(norm_text(s.get("text")) for s in lines):
+        check("抢话对照有可比较的转写和指标", False)
+        return
     print(f"  抢话 cpWER={before:.4f} → {after:.4f}，重复字数={dupe[0]} → {dupe[1]}")
     check("抢话归属和重复均未退化", after <= before and dupe[1] <= dupe[0])
 
@@ -220,14 +247,15 @@ def test_single_cer(cer_max):
     # 两条路都要能取到文本，否则回归会因为布局差异误判转写为空。
     lines = payload.get("lines") or []
     hyp = "".join(l.get("text", "") for l in lines) if lines else (payload.get("text") or "")
-    ref = "今天讨论三件事，第一是季度目标，第二是人员安排，第三是预算调整。"
-    c = cer(ref, hyp)
+    from scripts.make_fixtures import SINGLE_TEXT
+    c = cer(SINGLE_TEXT, hyp)
     print(f"  CER={c}")
     check(f"CER ≤ {cer_max}", c is not None and c <= cer_max, f"CER={c}  hyp={hyp[:50]}")
     check("转写非空", bool(norm_text(hyp)), repr(hyp[:30]))
 
 
 def main():
+    fails.clear()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description="合成素材质量回归基线")
@@ -239,7 +267,16 @@ def main():
     ap.add_argument("--only", choices=["dialog", "overlap", "single"], help="只跑某一组")
     args = ap.parse_args()
 
-    if not ensure_fixtures(auto=not args.no_generate):
+    if any(not math.isfinite(value) or value < 0 for value in (args.der_max, args.cer_max)):
+        ap.error("DER / CER 上限必须是非负有限数")
+    if args.compare_overlap and args.only not in (None, "overlap"):
+        ap.error("--compare-overlap 需要运行 overlap 组")
+    try:
+        ready = ensure_fixtures(auto=not args.no_generate, only=args.only, compare=args.compare_overlap)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        print(f"FAIL：{exc}")
+        return 1
+    if not ready:
         if args.strict:
             print("FAIL：严格模式需要完整合成素材")
             return 1
@@ -252,7 +289,10 @@ def main():
     for name, fn in tasks.items():
         if args.only and args.only != name:
             continue
-        fn()
+        try:
+            fn()
+        except (OSError, ValueError, KeyError, TypeError, wave.Error, EOFError) as exc:
+            check(f"{name} 数据可评估", False, f"{type(exc).__name__}: {exc}")
 
     print()
     if fails:
