@@ -2679,6 +2679,10 @@ def run_single(argv=None):
                     help="声纹库命中阈值(余弦相似度,默认 0.75;同人被认成新人的话调低)")
     ap.add_argument("--reconcile-overlap", action="store_true",
                     help="实验性抢话去重，仅 CUDA 本地会议与 pyannote；不改原始时间轴")
+    ap.add_argument("--short-separator", metavar="WEIGHTS",
+                    help="配合 --reconcile-overlap 用本地 Conv-TasNet 权重复听中文短插话（Qwen CUDA）")
+    ap.add_argument("--short-confirm-aed", action="store_true",
+                    help="短插话疑似漏否定或归属互换时，用本地 FireRedASR2-AED 独立核对")
     ap.add_argument("--device", default=None,
                     help="推理设备,默认自动选(cuda 可用则 cuda:0,否则 cpu);无 N 卡或装的是 CPU 版 torch 时自动走 cpu")
     ap.add_argument("--job-config", default=None,
@@ -2751,6 +2755,22 @@ def run_single(argv=None):
             if not lang:
                 print("[提示] --engine auto 未指定 --language，保守使用 qwen；"
                       "若素材是中/英/粤，加 --language zh 可自动切到更准的 AED", file=sys.stderr)
+
+    if args.short_confirm_aed and not args.short_separator:
+        ap.error("--short-confirm-aed 需要 --short-separator")
+    if args.short_confirm_aed and (not (AED_MODEL_DIR / "model.pth.tar").is_file()
+                                   or not (AED_CODE_DIR / "fireredasr2s").is_dir()):
+        ap.error("--short-confirm-aed 需要已安装的 FireRedASR2-AED 代码和模型")
+    short_weights = None
+    if args.short_separator is not None:
+        if (not args.reconcile_overlap or args.engine != "qwen" or args.dialect
+                or (args.language or "").lower() not in ("", "zh", "chinese")):
+            ap.error("--short-separator 需要中文 Qwen 和 --reconcile-overlap")
+        from overlap_review import separator_weights
+        try:
+            short_weights = separator_weights(args.short_separator)
+        except (OSError, ValueError) as exc:
+            ap.error(str(exc))
 
     # --cloud-model auto：有公网 URL 走 filetrans（最快，云端一并做说话人分离与字级时间戳），
     # 没有就回落 message（本地文件直传，实测 90 分钟素材 170 秒，比本地 AED 快约 10 倍）。
@@ -3405,7 +3425,7 @@ def run_single(argv=None):
                       **({"speech_confirmed": True} if u.get("speech_confirmed") else {})})
 
     if args.reconcile_overlap:
-        from overlap_review import candidates, review
+        from overlap_review import aligned_pauses, candidates, review
         indexes = candidates(lines, overlaps)
         stats = {"candidates": len(indexes), "modified": 0, "exclusive_spans": len(exclusive)}
         runtime["overlap_review"] = stats
@@ -3420,7 +3440,13 @@ def run_single(argv=None):
                 stamp_rows = align_batch(aligner, [unit_files[i] for i in indexes],
                                          [lines[i]["text"] for i in indexes])
                 mapped = [(a, b, spk_ids[g]) for a, b, g in exclusive if g in spk_ids]
-                edits = review(lines, overlaps, mapped, dict(zip(indexes, stamp_rows)))
+                aligned = dict(zip(indexes, stamp_rows))
+                edits = review(lines, overlaps, mapped, aligned)
+                if short_weights is not None:
+                    for i, alignment in aligned.items():
+                        pauses = aligned_pauses(lines[i], alignment)
+                        if pauses and i not in edits:
+                            lines[i]["overlap_pauses"] = pauses
                 stats["aligned"] = sum(bool(row["ts"]) for row in stamp_rows)
                 stats["modified"] = len(edits)
                 for i, text in edits.items():
@@ -3431,6 +3457,67 @@ def run_single(argv=None):
                 log(f"[降级] 抢话校对失败（{type(exc).__name__}），保留原文")
             finally:
                 aligner = None
+                gc_cuda()
+        if short_weights is not None:
+            from overlap_review import recover_short, resolve_conflicts
+
+            def recognize_short(batch):
+                clips, prompts = zip(*batch)
+                inputs = processor.apply_transcription_request(
+                    audio=list(clips), language="Chinese",
+                    prompt=["、".join(filter(None, (hotwords, p))) for p in prompts],
+                    return_tensors="pt")
+                return transcribe_batch(model, processor, None, prepared=inputs, max_new_tokens=64,
+                                        t2s=t2s, matcher=matcher, itn=itn_fn)
+
+            def confirm_voice(i, clips=None):
+                # AED 只接收原始片段或分离后的两路声音，不给文字提示。
+                import soundfile as sf
+                with torch.cuda.device(args.device):
+                    aed, _, _ = load_aed_model(args.device)
+                    actual = next(aed.model.parameters()).device
+                    if actual.type != "cuda" or actual.index != torch.cuda.current_device():
+                        raise RuntimeError("FireRed 复核设备不匹配")
+                    short_stats["aed_device"] = str(actual)
+                    with tempfile.TemporaryDirectory(dir=work_dir) as folder:
+                        paths = [unit_files[i]]
+                        if clips is not None:
+                            paths = []
+                            for k, clip in enumerate(clips):
+                                path = Path(folder) / f"voice{k}.wav"
+                                sf.write(path, clip, 16000)
+                                paths.append(str(path))
+                        results = aed_transcribe_oom_safe(aed, paths, {
+                            "work_dir": Path(folder), "log": log,
+                            "min_split_s": AED_MIN_SPLIT_S, "max_depth": AED_MAX_SPLIT_DEPTH})
+                        if clips is not None:
+                            return results or []
+                        return results[0] if results and len(results) == 1 else None
+
+            short_stats = stats["short_recovery"] = {}
+            aed_key = ("aed", str(args.device))
+            had_aed = aed_key in _MODEL_CACHE
+            try:
+                edits, alternatives, transfers = recover_short(
+                    lines, overlaps, audio, short_weights, args.device,
+                    lambda batch: qwen_transcribe_oom_safe(batch, recognize_short, log), short_stats)
+                resolve_conflicts(lines, alternatives, edits, short_stats,
+                                  confirm_voice if args.short_confirm_aed else None, transfers)
+                if short_stats.get("aed_fallback"):
+                    log(f"[降级] FireRed 复核失败（{short_stats['aed_fallback']}），保留冲突片段原文")
+                if short_stats.get("unresolved_ms"):
+                    log(f"[待复核] 短插话语义冲突，保留原文，起点（毫秒）{short_stats['unresolved_ms']}")
+                for i, text in edits.items():
+                    lines[i].pop("overlap_pauses", None)
+                    lines[i]["review_text"] = text
+                stats["modified"] += len(edits)
+            except (ImportError, RuntimeError, OSError, ValueError, TypeError, KeyError, MemoryError,
+                    AttributeError, StopIteration, AssertionError) as exc:
+                short_stats["fallback"] = type(exc).__name__
+                log(f"[降级] 短插话复听失败（{type(exc).__name__}），保留原文")
+            finally:
+                if not had_aed:
+                    _MODEL_CACHE.pop(aed_key, None)
                 gc_cuda()
         log(f"[抢话校对] {stats}")
 

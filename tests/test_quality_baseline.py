@@ -14,7 +14,8 @@
   python tests/test_quality_baseline.py              # 跑全部基线
   python tests/test_quality_baseline.py --no-generate  # 不自动补素材，缺了就跳过
   python tests/test_quality_baseline.py --der-max 0.25 # 自定义 DER 门槛
-  python tests/test_quality_baseline.py --strict --compare-overlap  # 追加两组同轮抢话对照
+  python tests/test_quality_baseline.py --strict --compare-overlap  # 追加长句对照及短插话
+  python tests/test_quality_baseline.py --only short --short-separator <权重>  # 仅短插话和顺序对照
 
 判定门槛（本机实测值留了余量）：
   DER ≤ 0.25   双人清晰对话，实测 0.10-0.14；放到 0.25 抗模型小版本波动
@@ -44,10 +45,12 @@ def check(name, cond, detail=""):
         fails.append(name)
 
 
-def ensure_fixtures(auto=True, only=None, compare=False):
+def ensure_fixtures(auto=True, only=None, compare=False, short=False):
     """只检查所选任务需要的素材。环境不支持可以跳过，生成失败必须报错。"""
     groups = {"dialog": ["dialog.wav", "dialog.wav.ref.json"],
               "overlap": ["overlap.wav"], "single": ["single.wav"]}
+    if only == "short" or (only is None and (compare or short)):
+        groups["short"] = ["short.wav", "short.wav.ref.json", "short_control.wav", "short_control.wav.ref.json"]
     need = {key: names for key, names in groups.items() if only in (None, key)}
     if compare and only == "overlap":
         need["dialog"] = ["dialog.wav"]
@@ -60,11 +63,15 @@ def ensure_fixtures(auto=True, only=None, compare=False):
         if not auto:
             print(f"[跳过] 缺少 {group} 素材，且指定了 --no-generate")
             return False
-        from scripts.make_fixtures import check_env
-        ok, reason = check_env()
-        if not ok:
-            print(f"[跳过] {reason}")
-            return False
+        if group == "short":
+            if any(p.exists() for p in files):
+                raise ValueError("短插话素材不完整，不自动覆盖已有文件")
+        else:
+            from scripts.make_fixtures import check_env
+            ok, reason = check_env()
+            if not ok:
+                print(f"[跳过] {reason}")
+                return False
         print(f"[准备] 生成 {group} 素材…")
         r = subprocess.run([sys.executable, str(MAKE_FIXTURES), "--out", str(FIXTURES), "--only", group],
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
@@ -110,11 +117,11 @@ def der(ref_segs, hyp_segs):
     return score
 
 
-def run_pipeline(media: Path, extra=()):
+def run_pipeline(media: Path, extra=(), script_dir=None):
     """基线始终本地重跑，不受机器默认引擎或旧目录影响。"""
     from benchmark_quality import run_pipeline as predict
     try:
-        payload = predict(media, extra, meeting=False)
+        payload = predict(media, extra, meeting=False, script_dir=script_dir)
         print(f"  引擎={payload['_engine']} 设备={payload['_runtime']['device']}")
         return payload
     except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
@@ -122,11 +129,11 @@ def run_pipeline(media: Path, extra=()):
         return None
 
 
-def test_dialog_der(der_max):
+def test_dialog_der(der_max, script_dir=None):
     print("[1] 双人对话：说话人分离质量（DER）")
     media = FIXTURES / "dialog.wav"
     ref_path = FIXTURES / "dialog.wav.ref.json"
-    payload = run_pipeline(media, ["--meeting", "--diarize-engine", "pyannote", "--num-speakers", "2"])
+    payload = run_pipeline(media, ["--meeting", "--diarize-engine", "pyannote", "--num-speakers", "2"], script_dir)
     check("管线产出结构化结果", isinstance(payload, dict) and bool(payload))
     if not isinstance(payload, dict) or not payload:
         return
@@ -171,13 +178,13 @@ def overlap_duration(intervals, duration_ms):
     return total
 
 
-def test_overlap(compare=False):
+def test_overlap(compare=False, script_dir=None):
     print("[2] 抢话素材：重叠检测")
     media = FIXTURES / "overlap.wav"
     flags = ["--meeting", "--diarize-engine", "pyannote"]
     if compare:
         flags.append("--reconcile-overlap")
-    payload = run_pipeline(media, flags)
+    payload = run_pipeline(media, flags, script_dir)
     if not payload:
         check("管线产出结构化结果", False, "找不到转写结果 json")
         return
@@ -209,12 +216,12 @@ def test_overlap(compare=False):
                             out.writeframes(bytes(16000 * 2 * 2))
                         out.writeframes(wav.readframes(wav.getnframes()))
             print("  附加对照：先对话，再抢话")
-            longer = run_pipeline(combined, flags)
+            longer = run_pipeline(combined, flags, script_dir)
             if longer:
                 compare_review(longer, DIALOG + OVERLAP_LINES)
             else:
                 check("带上下文的抢话转写", False)
-        print("  两条音频均为长句交叠，短插话召回率未评估。短回复与反对意见另用带标注的文本回归。")
+        print("  两条均为长句交叠。短插话另用 --only short 的带标注音频评测。")
 
 
 def compare_review(payload, reference):
@@ -236,10 +243,201 @@ def compare_review(payload, reference):
     check("抢话归属和重复均未退化", after <= before and dupe[1] <= dupe[0])
 
 
-def test_single_cer(cer_max):
+def read_short_fixture(control):
+    """按逐句时长重建标注，检查场景、身份、时序和文件指纹，再读实际 PCM。"""
+    import hashlib
+    from scripts.make_fixtures import SHORT_VOICES, short_plan
+
+    path = FIXTURES / ("short_control.wav" if control else "short.wav")
+    data = json.loads(path.with_suffix(".wav.ref.json").read_text(encoding="utf-8"))
+    rows = data["speakers"]
+    if (data["control"] is not control or data["voices"] != SHORT_VOICES
+            or data["audio_sha256"] != hashlib.sha256(path.read_bytes()).hexdigest()):
+        raise ValueError(f"{path.name} 和标注不匹配")
+    expected = short_plan([s["end_ms"] - s["start_ms"] for s in rows], control)
+    for i, (s, plan) in enumerate(zip(rows, expected)):
+        if not control and "case_id" in plan:
+            duration = min(plan["end_ms"], rows[i-1]["end_ms"]) - plan["start_ms"]
+            voiced = s["voiced_overlap_ms"]
+            if type(voiced) is not int or voiced % 10 or not 80 <= voiced <= duration:
+                raise ValueError("插话标注缺少有效的同时发声时长")
+            plan["voiced_overlap_ms"] = voiced
+        if s != plan:
+            raise ValueError(f"{path.name} 第 {i+1} 段偏离插话方案")
+    with wave.open(str(path), "rb") as wav:
+        frames = (max(s["end_ms"] for s in rows) + 600) * 16
+        if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate(), wav.getnframes()) != (1, 2, 16000, frames):
+            raise ValueError(f"{path.name} 需要与标注等长的 16 kHz 单声道 PCM16")
+        pcm = bytearray(wav.readframes(frames))
+        if len(pcm) != frames * 2:
+            raise ValueError(f"{path.name} 音频被截断")
+    return path, data, pcm
+
+
+def verify_short_mix(control, mixed):
+    """从顺序版独立重建混音。静音、换素材或只有标注重叠都不能过关。"""
+    import torch
+
+    if not torch.cuda.is_available():
+        raise ValueError("短插话实测需要 CUDA")
+    source, actual = [torch.frombuffer(item[2], dtype=torch.int16).to("cuda", torch.float32)
+                      for item in (control, mixed)]
+    rebuilt = torch.zeros_like(actual)
+    for c, m in zip(control[1]["speakers"], mixed[1]["speakers"]):
+        clip = source[c["start_ms"]*16:c["end_ms"]*16]
+        a, b = m["start_ms"] * 16, m["end_ms"] * 16
+        if len(clip) != b - a or clip.abs().max() < 100:
+            raise ValueError("两版片段时长不同或存在静音")
+        if "case_id" in m:
+            clip_rms = clip.square().mean().sqrt()
+            if abs(clip_rms / lead_rms - 10 ** (m["gain_db"] / 20)) > .01:
+                raise ValueError("插话与主讲人的相对音量不符")
+            both = torch.stack((rebuilt[a:b], clip)).unfold(1, 160, 160)
+            rms = both.square().mean(-1).sqrt()
+            active = (rms[0] > .1 * lead_rms) & (rms[1] > .1 * clip_rms)
+            if abs(active.sum().item() * 10 - m["voiced_overlap_ms"]) > 10:
+                raise ValueError(f"第 {m['case_id']} 处同时发声与标注不符")
+        else:
+            lead_rms = clip.square().mean().sqrt()
+        rebuilt[a:b] += clip
+    gain = actual.abs().max() / rebuilt.abs().max()
+    if not (.1 < gain <= 2 and (rebuilt * gain - actual).abs().max() <= 6):
+        raise ValueError("混音无法由顺序对照重建（含 PCM16 量化容差）")
+    print(f"  混音与顺序对照逐采样核对通过，设备={actual.device}")
+
+
+def score_short(data, payload, raw=False):
+    from benchmark_quality import anchor_mapping, overlap_metrics, short_matches, timed_phrases
+
+    rows = data["speakers"]
+    targets = [s for s in rows if "case_id" in s]
+    lines = payload["lines"]
+    if raw:
+        lines = [dict(s, text=s.get("unreviewed_text", s["text"])) for s in lines]
+    mapping = anchor_mapping(rows, lines)
+    if (len(mapping) != 2 or set(mapping.values()) != {s["spk"] for s in lines}
+            or len(targets) != 12 or not all(0 <= s["start_ms"] < s["end_ms"] < math.inf for s in lines)):
+        raise ValueError("缺少完整插话标注、有效时间戳或两个可独立确认的说话人")
+    hits = short_matches(targets, lines, mapping)
+    metrics = overlap_metrics(rows, lines)
+    expected = (0, None) if data["control"] else (len(targets), sum(hits) / len(targets))
+    if ((metrics["short_count"], metrics["short_recall"]) != expected
+            or metrics["cpwer"] is None or metrics["duplicate_units"] is None):
+        raise ValueError("插话数量或按人评分与标注不一致")
+    phrases = list(timed_phrases(lines))
+    cases = []
+    for row, hit in zip(targets, hits):
+        heard = [s["text"] for s in phrases if s["spk"] == mapping[row["spk"]]
+                 and s["start_ms"] < row["end_ms"] and s["end_ms"] > row["start_ms"]]
+        cases.append(dict(row, hit=hit, heard=heard))
+    return dict(metrics, hits=sum(hits), cases=cases, mapping=mapping,
+                audio_sha256=data["audio_sha256"], model=payload["engine"], device=payload["_runtime"]["device"])
+
+
+def check_short_scores(control, before, after, enhanced):
+    """按场景分开设下限，校对不得用新增命中抵消曾经正确的漏句。"""
+    scores = (control, before, after)
+    for name, result in zip(("顺序对照", "混音原始", "混音校对"), scores):
+        print(f"  {name} 命中 {result['hits']}/12，cpWER={result['cpwer']:.2%}，重复字数={result['duplicate_units']}")
+    for c, a, b in zip(*(s["cases"] for s in scores)):
+        if len({(r["case_id"], r["text"], r["spk"], r["scenario"]) for r in (c, a, b)}) != 1:
+            raise ValueError("对照和混音的目标不一致")
+        print(f"  {b['case_id']:02d} {b['scenario']} {b['position']} {b['text']} "
+              f"对照 {c['heard']}，混音 {a['heard']} → {b['heard']} {'命中' if b['hit'] else '漏句'}")
+        if a["hit"] and not b["hit"]:
+            check(f"保留第 {a['case_id']} 条原有插话", False)
+    check("顺序对照至少 10/12", control["hits"] >= 10)
+    minimum = 11 if enhanced else 7
+    check(f"混音短插话至少 {minimum}/12", after["hits"] >= minimum)
+    for scenario in ("抢话", "短回复", "反对意见"):
+        groups = [[r for r in s["cases"] if r["scenario"] == scenario] for s in scores]
+        counts = [sum(r["hit"] for r in group) for group in groups]
+        print(f"  {scenario} 对照 {counts[0]}/4，混音 {counts[1]}/4 → {counts[2]}/4")
+        check(f"{scenario} 四条齐备且命中达标", all(len(g) == 4 for g in groups)
+              and counts[0] >= 3 and counts[2] >= (3 if enhanced else 2))
+        if enhanced and scenario == "反对意见":
+            check("复听后保留全部反对意见", counts[2] == 4)
+    check("混音按人字错率及重复均未退化", after["cpwer"] <= before["cpwer"]
+          and after["duplicate_units"] <= before["duplicate_units"])
+
+
+def detected_short_overlaps(rows, spans):
+    """一段检测至多对应一处标注。覆盖整条音频或只有擦边的片段不能计为检出。"""
+    windows = [(s["case_id"], s["start_ms"], min(s["end_ms"], rows[i-1]["end_ms"]))
+               for i, s in enumerate(rows) if "case_id" in s]
+    duration = max(s["end_ms"] for s in rows) + 600
+    matched = {key: [] for key, _, _ in windows}
+    for span in spans:
+        a, b = span["start_ms"], span["end_ms"]
+        if not (type(a) is type(b) is int and 0 <= a < b <= duration):
+            raise ValueError("短插话检测的重叠时间无效")
+        start, end, key = max(((max(a, x), min(b, y), k) for k, x, y in windows),
+                              key=lambda hit: hit[1] - hit[0])
+        if (end - start) * 2 >= b - a:
+            matched[key].append((start, end))
+    detected = []
+    for key, x, y in windows:
+        covered, last = 0, x
+        for start, end in sorted(matched[key]):
+            covered += max(0, end - max(last, start))
+            last = max(last, end)
+        if covered >= 80 and covered * 2 >= y - x:
+            detected.append(key)
+    return detected
+
+
+def test_short(separator, report, script_dir=None, confirm_aed=False):
+    print("[4] 带标注的短插话与顺序对照")
+    control, mixed = read_short_fixture(True), read_short_fixture(False)
+    verify_short_mix(control, mixed)
+    # 两版均为纯人声。固定前处理并禁用机器上的热词与纠错词典。
+    flags = ["--meeting", "--diarize-engine", "pyannote", "--num-speakers", "2",
+             "--no-separate", "--hotwords", "", "--replace-file", ""]
+    extra = ["--reconcile-overlap"]
+    if separator:
+        option = f'--asr-extra=--short-separator "{Path(separator).resolve()}"'
+        extra.append(option + (" --short-confirm-aed" if confirm_aed else ""))
+    clean = run_pipeline(control[0], flags + extra, script_dir)
+    payload = run_pipeline(mixed[0], flags + extra, script_dir)
+    if not clean or not payload:
+        check("顺序对照和混音均成功转写", False)
+        return
+    clean_stats = clean["_runtime"].get("overlap_review", {})
+    check("顺序对照无伪重叠和误改", not clean.get("overlaps") and clean_stats.get("modified") == 0
+          and not any("unreviewed_text" in r for r in clean["lines"]) and not clean_stats.get("fallback")
+          and not clean_stats.get("short_recovery", {}).get("fallback"))
+    stats = payload["_runtime"].get("overlap_review", {})
+    print(f"  抢话校对 {stats}")
+    detected = detected_short_overlaps(mixed[1]["speakers"], payload.get("overlaps", []))
+    print(f"  重叠检出 {len(detected)}/12")
+    check("至少 10 处重叠命中标注时间且有 CUDA 对齐", len(detected) >= 10 and not stats.get("fallback")
+          and stats.get("device") == payload["_runtime"]["device"] and stats.get("aligned", 0) > 0)
+    check("变更行均可回看原文", stats.get("modified") == sum("unreviewed_text" in r for r in payload["lines"]))
+    if separator:
+        recovery = stats.get("short_recovery", {})
+        check("短插话实际在 CUDA 分离复听", recovery.get("device") == payload["_runtime"]["device"]
+              and 0 < recovery.get("separated", 0) <= recovery.get("candidates", 0)
+              and not recovery.get("fallback"))
+        check("无待核语义冲突，启用的独立复核均在 CUDA 上完成",
+              not recovery.get("unresolved_ms") and not recovery.get("aed_fallback")
+              and (not (recovery.get("confirmed") or recovery.get("reassigned")) or
+                   (confirm_aed and recovery.get("aed_device") == payload["_runtime"]["device"])))
+    clean_score = score_short(control[1], clean)
+    before = score_short(mixed[1], payload, raw=True)
+    after = score_short(mixed[1], payload)
+    check_short_scores(clean_score, before, after, bool(separator))
+    if report:
+        with Path(report).open("x", encoding="utf-8") as file:
+            json.dump(dict(control=clean_score, before=before, after=after, review=stats,
+                           detected=detected, control_review=clean_stats, failures=fails),
+                      file, ensure_ascii=False, indent=2)
+        print(f"  逐句报告已写入 {report}")
+
+
+def test_single_cer(cer_max, script_dir=None):
     print("[3] 单人素材：字错误率（CER）")
     media = FIXTURES / "single.wav"
-    payload = run_pipeline(media, ["--no-diarize"])
+    payload = run_pipeline(media, ["--no-diarize"], script_dir)
     if not payload:
         check("管线产出结构化结果", False, "找不到转写结果 json")
         return
@@ -264,34 +462,60 @@ def main():
     ap.add_argument("--compare-overlap", action="store_true", help="同一轮转写对比抢话校对前后的按人字错率与重复字数")
     ap.add_argument("--der-max", type=float, default=0.25, help="DER 上限（默认 0.25）")
     ap.add_argument("--cer-max", type=float, default=0.30, help="CER 上限（默认 0.30）")
-    ap.add_argument("--only", choices=["dialog", "overlap", "single"], help="只跑某一组")
+    ap.add_argument("--only", choices=["dialog", "overlap", "single", "short"], help="只跑某一组")
+    ap.add_argument("--short-separator", metavar="WEIGHTS", help="增加短插话组，使用本地 Conv-TasNet 复听")
+    ap.add_argument("--short-confirm-aed", action="store_true", help="用本地 FireRed 复核漏否定及归属冲突")
+    ap.add_argument("--short-report", metavar="JSON", help="增加短插话组，逐句结果写入新文件")
+    ap.add_argument("--skill-dir", type=Path, help="实测包含独立管线入口的用户级 funasr-transcribe 安装")
     args = ap.parse_args()
+
+    script_dir = None
+    if args.skill_dir:
+        script_dir = args.skill_dir.resolve() / "scripts"
+        files = ("av_to_transcript_and_minutes.py", "qwen_asr.py", "overlap_review.py")
+        if not (args.skill_dir / "SKILL.md").is_file() or not all((script_dir / f).is_file() for f in files):
+            ap.error("--skill-dir 缺少用户级技能入口或识别脚本")
+    print(f"管线目录：{script_dir or ROOT}")
 
     if any(not math.isfinite(value) or value < 0 for value in (args.der_max, args.cer_max)):
         ap.error("DER / CER 上限必须是非负有限数")
-    if args.compare_overlap and args.only not in (None, "overlap"):
-        ap.error("--compare-overlap 需要运行 overlap 组")
+    if args.compare_overlap and args.only not in (None, "overlap", "short"):
+        ap.error("--compare-overlap 需要运行 overlap 或 short 组")
+    if args.short_separator == "" or args.short_report == "":
+        ap.error("短插话权重和报告路径不能为空")
+    if (args.short_separator or args.short_report) and args.only not in (None, "short"):
+        ap.error("短插话选项需要运行 short 组")
+    if args.short_confirm_aed and not args.short_separator:
+        ap.error("--short-confirm-aed 需要 --short-separator")
+    if args.short_report and (Path(args.short_report).exists() or not args.short_report.endswith(".json")):
+        ap.error("--short-report 需要新的 .json 文件")
+    short = bool(args.only == "short" or args.short_separator or args.short_report
+                 or (args.compare_overlap and not args.only))
     try:
-        ready = ensure_fixtures(auto=not args.no_generate, only=args.only, compare=args.compare_overlap)
+        ready = ensure_fixtures(auto=not args.no_generate, only=args.only, compare=args.compare_overlap,
+                                short=short)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         print(f"FAIL：{exc}")
         return 1
     if not ready:
-        if args.strict:
-            print("FAIL：严格模式需要完整合成素材")
+        if args.strict or short:
+            print("FAIL：严格模式或短插话组需要完整合成素材")
             return 1
         print("SKIP：素材不可用（环境不支持或未生成），本次不判失败")
         return 0
 
-    tasks = {"dialog": lambda: test_dialog_der(args.der_max),
-             "overlap": lambda: test_overlap(args.compare_overlap),
-             "single": lambda: test_single_cer(args.cer_max)}
+    tasks = {"dialog": lambda: test_dialog_der(args.der_max, script_dir),
+             "overlap": lambda: test_overlap(args.compare_overlap, script_dir),
+             "single": lambda: test_single_cer(args.cer_max, script_dir)}
+    if short:
+        tasks["short"] = lambda: test_short(args.short_separator, args.short_report, script_dir,
+                                             args.short_confirm_aed)
     for name, fn in tasks.items():
         if args.only and args.only != name:
             continue
         try:
             fn()
-        except (OSError, ValueError, KeyError, TypeError, wave.Error, EOFError) as exc:
+        except (OSError, ValueError, KeyError, TypeError, ImportError, RuntimeError, wave.Error, EOFError) as exc:
             check(f"{name} 数据可评估", False, f"{type(exc).__name__}: {exc}")
 
     print()

@@ -2,7 +2,7 @@
 
 把录音和视频转成带时间戳、说话人标签的 Word 原文。支持批量转写、断点续跑、SRT / VTT 字幕、跨会议检索和 MCP 工具调用。
 
-**v2.20.0** · Python 3.10+ · FFmpeg · [MIT 许可](LICENSE) · [转写技能](skills/funasr-transcribe/SKILL.md) · [纪要技能](https://github.com/QIUZHI27/meeting-notes-expert)
+**v2.21.0** · Python 3.10+ · FFmpeg · [MIT 许可](LICENSE) · [转写技能](skills/funasr-transcribe/SKILL.md) · [纪要技能](https://github.com/QIUZHI27/meeting-notes-expert)
 
 [快速开始](#快速开始) · [从原文到纪要](#从原文到纪要) · [常用参数](#常用参数) · [输出文件](#输出文件) · [工具与检索](#工具与检索) · [接入 MCP 客户端](#接入-mcp-客户端) · [验证与质量基线](#验证与质量基线)
 
@@ -12,7 +12,9 @@
 | 保留底稿，后续改名、校对或补字幕 | 使用 `--meeting`，按需加 `--srt`、`--vtt` 或 `--rttm` | Markdown、Word、转写缓存、运行清单和所选附加文件 |
 | 会议纪要或总结 | 将原文交给 AI 助手，用 [meeting-notes-expert](https://github.com/QIUZHI27/meeting-notes-expert) 提炼并审阅 | 六节会议纪要和待办表，或按主题整理的总结稿 |
 
-**本版更新**　v2.20.0 接入 `meeting-notes-expert` v1.29.0 的办公规范第二版。常规纪要和「格式 2」使用同一版式。技能查找优先读取 `MEETING_SKILL_DIR` 和 Codex 用户目录。已有原文或纪要底稿时，可直接[生成 Word 并校验](#从原文到纪要)，无需重新识别。
+**本版更新**　v2.21.0 增加[短插话音频回归](#短插话音频回归)和可选的中文短插话复听，覆盖抢话、短回复与反对意见。
+
+v2.20.0 接入 `meeting-notes-expert` v1.29.0 的办公规范第二版。常规纪要和「格式 2」使用同一版式。技能查找优先读取 `MEETING_SKILL_DIR` 和 Codex 用户目录。已有原文或纪要底稿时，可直接[生成 Word 并校验](#从原文到纪要)，无需重新识别。
 
 ## 快速开始
 
@@ -262,7 +264,19 @@ python av_to_transcript_and_minutes.py "会议录音.m4a" --meeting --asr-engine
 python av_to_transcript_and_minutes.py "录音.wav" --meeting --asr-engine qwen --require-gpu --diarize-engine pyannote --reconcile-overlap
 ```
 
-程序只给重叠发言做 fa-zh 逐字对齐。两路连续相同的中文超过 8 字、字时段重合、独占时间轴在两路上均有至少 80% 的有效发音时长指向同一人时，才考虑删去另一人的完整重复分句。短应答、检测到的反对意见、某人仅有的发言及证据不足的片段均保留。它不能补回识别遗漏的声音。实际会议请抽听复核。
+程序只给重叠发言做 fa-zh 逐字对齐。两路连续相同的中文超过 8 字、字时段重合、独占时间轴在两路上均有至少 80% 的有效发音时长指向同一人时，才考虑删去另一人的完整重复分句。短应答、检测到的反对意见、某人仅有的发言及证据不足的片段均保留。仅开启去重无法补回识别遗漏的声音。实际会议请抽听复核。
+
+短插话复听另加 `--asr-extra`，默认关闭。该选项需要普通话、本地 Qwen、`pypinyin`（已有的 `fuzzy` 可选依赖包含它）和 [TorchAudio Conv-TasNet](https://github.com/pytorch/audio/blob/main/src/torchaudio/pipelines/_source_separation_pipeline.py) 的[双人分离权重](https://download.pytorch.org/torchaudio/models/conv_tasnet_base_libri2mix.pt)。示例假设文件已放在当前目录，程序会校验 SHA-256，不自动下载。
+
+```bash
+python av_to_transcript_and_minutes.py "录音.wav" --meeting --asr-engine qwen --require-gpu --diarize-engine pyannote --reconcile-overlap --asr-extra="--short-separator conv_tasnet_base_libri2mix.pt"
+```
+
+程序只复听已经分出第二人时间段的短句。它在 GPU 上分离两路声音，按插话前后的能量变化选取短句音轨，再对照无上文和有上文的两次识别。音轨不清晰、多人同时插话或证据不足时保留原文。复听不改变默认参数、时间轴、字幕和 RTTM，也不能恢复完全漏掉的说话人分段。
+
+如果本机已装 FireRedASR2-AED，可在上述 `--asr-extra` 的引号内追加 `--short-confirm-aed`。两次复听都提示漏掉否定时，FireRed 核对原声，独立结果一致且置信度足够高才补回否定。已有反对意见不会被反向覆盖。
+
+当插话疑似被记到主讲人名下时，程序先检查短句串音及主讲段内唯一的完整分句，再按整段重新分离。只有 Qwen 和 FireRed 各自核对短句与主讲人其余全文都相符时，才能同时修正两人的文字。未解决的冲突保留原话，逐段响应的 `review_conflict` 给出另一种读法，运行统计的 `overlap_review.short_recovery.unresolved_ms` 列出复核位置。
 
 开关使用独立识别缓存。只调整可读稿和相应的逐段响应，保留原始分离、重叠区间、字幕和 RTTM。`--json --include-transcript` 结果里的变更行带有 `unreviewed_text`，可回看处理前的内容。
 
@@ -484,7 +498,7 @@ python scripts/benchmark_backend.py
 ```
 
 ```bash
-# 本地 CUDA 回归。缺少素材时严格模式会失败
+# 本地 CUDA 回归。完整对照需先准备下方的短插话素材
 python tests/test_quality_baseline.py --strict --compare-overlap
 
 # 评测单份，强制本轮识别
@@ -501,7 +515,22 @@ python benchmark_quality.py 会议录音.m4a --strict --no-run
 
 DER 采用 pyannote.metrics，同时报告 0.25 秒容差和无容差两种结果。CER 对中文按字、英文按词计分，汇总时按参考长度加权。cpWER 需要逐段 `text`，用 SciPy 匹配说话人，漏掉和多出的说话人也计错。每个指标单列有效样本数，未评估项在各条结果的 `missing` 中说明原因。
 
-抢话对照共用一次识别的前后两版文本，检查跨说话人的重复单元数与 cpWER。短插话召回率按与另一人重叠、时长不超过 2.5 秒且不超过 8 个单元的参考发言统计，要求在相交时段找回对应说话人的文字。没有此类标注时不计分。
+抢话对照共用一次识别的前后两版文本，检查跨说话人的重复单元数与 cpWER。短插话须与另一人重叠、时长不超过 2.5 秒且不超过 8 个单元。按同一说话人、相交时段和完整文字计分，标点不计。相隔不超过 200 毫秒、都与同一条标注相交的同人碎段可以拼接。同一段内仅在逐字对齐证实标点两侧停顿至少 500 毫秒时才分句计分。一次发言只能命中一次，“不同意”不会命中“同意”。没有重叠短句时召回率留空。
+
+#### 短插话音频回归
+
+首次生成使用 CUDA 和 [Kokoro-82M-v1.1-zh](https://huggingface.co/hexgrad/Kokoro-82M-v1.1-zh)。在已有 CUDA 版 PyTorch 和 TorchAudio 的环境中准备可选依赖 `kokoro==0.9.4`、`misaki[zh]==0.9.4`。模型目录需有 `config.json`、`kokoro-v1_1-zh.pth`、`voices/zf_001.pt` 和 `voices/zm_010.pt`。生成后可用 `--no-generate` 重复实测，无需再加载合成模型。
+
+```bash
+python scripts/make_fixtures.py --only short --kokoro-dir "模型目录"
+python tests/test_quality_baseline.py --only short --strict --no-generate --short-separator conv_tasnet_base_libri2mix.pt --short-report .tmp/短插话.json
+```
+
+`--short-report` 只写新文件。验证用户级安装时加 `--skill-dir "用户级技能目录/funasr-transcribe"`，该目录需要包含独立管线入口。测试中启用独立复核可直接加 `--short-confirm-aed`。只测试原抢话去重时省略 `--short-separator`。完整 `--compare-overlap` 包含短插话，单跑原长句对照用 `--only overlap --compare-overlap`。
+
+- 同一批语音生成 `short_control.wav`（顺序对照）、`short.wav`（单声道混音）及两份 `.wav.ref.json`。默认放在 `.tmp/fixtures/`，仅使用合成台词，音频、权重和实测结果不入库。
+- 抢话、短回复、反对意见各 4 条，覆盖句尾与句中重叠、不同音量和互换发言人。先用两段独立发言确认身份，再按标注时间、有效发声、文件指纹和顺序版重建的波形验证素材。两版均使用 `--no-separate` 跳过背景音乐分离，禁用业务热词和纠错词典。
+- 顺序对照至少命中 10/12，不能出现伪重叠或误改。混音至少检出 10 个标注重叠位置。每段检测至少一半需在对应标注内，去重后须覆盖标注重叠时长的一半且不少于 80 毫秒。原去重至少命中 7/12，每类至少 2/4。开启短插话复听后至少命中 11/12，每类至少 3/4，反对意见须 4/4。校对不能丢失原来正确的任何一句，也不能增加按人字错率和重复单元数。这些下限只适用于上述合成回归集。
 
 本项目的回归阈值为 DER ≤ 0.25、CER ≤ 0.30。历史合成双人样本曾测得 DER 9.86%、CER 0，检测到 1 处 5.4 秒重叠。该结果只描述对应的测试素材。
 
