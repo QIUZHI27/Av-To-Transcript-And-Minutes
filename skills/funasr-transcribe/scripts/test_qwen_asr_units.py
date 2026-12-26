@@ -484,6 +484,84 @@ for ix, value in [(-1, [1., 0.]), (-2, [2**-.5, 2**-.5]), (0, [0., 1.])]:
     check("任一模型对切片或参考身份存疑时不换人", not speaker_agrees([vec, bad], 3, 3))
 check("独立参考不足不换人", not speaker_agrees([vec[1:], vec[1:]], 2, 3))
 
+print("[短句] 上下文复听与双轨交接")
+from overlap_review import (_edge_run, _handoffs, _joint_run, _reply_candidates, _reply_vote)
+
+
+def tones(text):
+    return [{"货": "huo4", "火": "huo3", "单": "dan1", "蛋": "dan4", "或": "huo4",
+             "店": "dian4", "点": "dian3"}.get(c, c) for c in text]
+
+
+lead = turn(0, "下午这批货直接装车。", 0, 3000)
+reply = turn(1, "先别发火！", 3800, 4900)
+check("不同主题的末字近音也能进入复听",
+      _reply_candidates([turn(0, "这笔订单先交给客服处理。", 0, 3000),
+                         turn(1, "请先下蛋。", 3800, 4900)], [], tones) == [(0, 1, "单")])
+check("独立上下文按时间选相邻两人", _reply_candidates([reply, lead], [], tones) == [(1, 0, "货")])
+for rows, spans in (
+        ([lead, reply], [(100, 500)]), ([lead, dict(reply, spk=0)], []),
+        ([lead, dict(reply, start_ms=3399)], []), ([lead, dict(reply, start_ms=4600, end_ms=5700)], []),
+        ([lead, turn(2, "等等。", 3100, 3500), reply], []), ([lead, dict(reply, language="English")], []),
+        ([lead, dict(reply, text="先别发货。")], []), ([lead, dict(reply, confidence=float("nan"))], []),
+        ([dict(lead, text="这批货或者明天再走。"), reply], []),
+        ([dict(lead, text="这批货要注意防火。"), reply], []),
+        ([dict(lead, review_text="其他。"), reply], []), ([lead, dict(reply, raw_text="其他。")], [])):
+    check("不猜测多解、跨人、重叠和已编辑片段", not _reply_candidates(rows, spans, tones))
+
+joint = "下午这批货直接装车先别发货"
+stamps = [[c, j*.3, j*.3+.25] for j, c in enumerate(joint[:-4])]
+stamps += [[c, 3.8+j*.25, 4.0+j*.25] for j, c in enumerate(joint[-4:])]
+aed = dict(text=joint, confidence=.99, timestamp=stamps)
+votes = [heard(joint), heard("先别发货。")]
+check("联合原音、短句复听、独立引擎和时间戳全吻合才改字，标点保留",
+      _reply_vote(lead, reply, "货", votes, aed) == "先别发货！")
+for proposed, second in (
+        ([heard(joint[:-1]+"火"), votes[1]], aed), ([heard(joint[1:]), votes[1]], aed),
+        ([votes[0], heard("先别发火。")], aed), ([votes[0], heard("可以发货。")], aed),
+        ([votes[0], heard("先别发货。", .8)], aed), (votes, dict(aed, text=joint[:-1]+"火")),
+        (votes, dict(aed, confidence=.9)), (votes, dict(aed, timestamp=[])),
+        (votes, dict(aed, timestamp=stamps[:-1]+[["货", 4.6, 5.9]])),
+        (votes, dict(aed, timestamp=stamps[:-1]+[["货", 1., 1.1]]))):
+    check("真反例、语义冲突、弱票和错误时戳保留原字", _reply_vote(lead, reply, "货", proposed, second) is None)
+
+touch = turn(1, "知道。", 3000, 3700)
+check("紧接与微交叠可复核", _handoffs([lead, touch], []) == [3000]
+      and _handoffs([lead, dict(touch, start_ms=2900)], [(2900, 3000)]) == [2950])
+fragmented = [lead, turn(1, "", 3000, 3050), turn(0, "", 3050, 3100), dict(touch, start_ms=3100)]
+check("只合看交接附近的双人空碎片", _handoffs(fragmented, []) == [3000]
+      and _handoffs([lead, touch, turn(0, "", 3050, 3110)], [(3050, 3110)]) == [3080])
+for rows, spans in (([lead, dict(touch, start_ms=3001)], []), ([lead, dict(touch, spk=0)], []),
+                    ([lead, touch], [(1000, 2000)]), ([lead, touch, turn(2, "好", 3300, 3850)], []),
+                    (fragmented+[turn(2, "", 3010, 3050)], []), (fragmented+[turn(0, "", 3240, 3290)], []),
+                    ([lead, touch, turn(0, "好", 3010, 3050)], []), ([lead, touch], [(3010, 3030), (3040, 3050)]),
+                    ([lead, dict(touch, start_ms=2600)], [(2600, 3000)]), ([lead, dict(touch, silent=True)], [])):
+    check("有间隔、第三人、已有明显交叠、同人或静音不改边界", not _handoffs(rows, spans))
+
+
+def activity(a, b):
+    return [a <= ms <= b for ms in range(-300, 301, 10)]
+
+
+both = [activity(-150, 160), activity(-120, 110)]
+check("只取两次分离共同支持的连续时段", _joint_run(both) == (-125, 115))
+for masks in (both[:1], [both[0], activity(0, 150)], [activity(-40, 40)]*2,
+              [both[0], activity(-150, -10)], [[True]*61]*2, [[False]*61]*2,
+              [both[0], [v and j != 30 for j, v in enumerate(both[1])]]):
+    check("单次命中、偏离交接、擦边或断续证据不补", _joint_run(masks) is None)
+
+core = [activity(-90, 90), activity(-80, 100)]
+edges = [activity(-130, 140), activity(-120, 150)]
+check("弱声边缘不能自行扩大区间", _edge_run(core, edges) == (-85, 95))
+split_mask = [v and not 34 <= j <= 37 for j, v in enumerate(activity(-90, 140))]
+check("短帧连续支持时可核实长帧中暂时变弱的音节",
+      _joint_run([split_mask]*2) is None and _edge_run([split_mask]*2, edges) == (-95, 145))
+for broad, fine in ((core, []), (core, [None, edges[0]]), (core, [activity(-90, 140), edges[0]]),
+                    (core, [activity(-300, 140)]*2), ([activity(-50, 50)]*2, edges),
+                    (core, [activity(-190, 200)]*2), (core, [activity(-160, -20)]*2),
+                    (core, [[v and not 32 <= j <= 35 for j, v in enumerate(mask)] for mask in edges])):
+    check("拒绝孤立短帧、边界不一致、大段空洞和缺失证据", _edge_run(broad, fine) is None)
+
 from overlap_review import _check_owners, _spoken_during_reply
 pending = [([3], 0, (60, 70), (61, 68)), ([5, 7], 1, (80, 90), (82, 88))]
 references = {1: [(0, 10), (10, 20), (20, 30)], 0: [(30, 40), (40, 50), (50, 60)]}

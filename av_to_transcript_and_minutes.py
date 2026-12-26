@@ -564,7 +564,7 @@ def asr_cache_name(threshold=None, diarize_engine=None, hotwords=None, names=Non
     if dict_hash:
         parts.append("词典" + dict_hash)
     if extra:
-        parts.append("扩展" + state.digest(extra)[:16])
+        parts.append("扩展" + state.digest(state.review_key(extra))[:16])
     if cloud_whole:
         # 云端整文件 vs 逐段是两条文本口径不同的路径（句子按词级时间戳重切到发言块），
         # 必须分开缓存；否则升级后命中旧的逐段结果，让人以为整文件没生效。
@@ -1332,6 +1332,13 @@ def apply_transcript_reviews(lines, raw=False):
             line["text"] = line.pop("review_text")
 
 
+def apply_overlap_review(payload, raw=False):
+    """重叠区间与文字一样保留原值，不移动原始回合、字幕或 RTTM 的边界。"""
+    if not raw and "review_overlaps" in payload:
+        payload["unreviewed_overlaps"] = payload.get("overlaps", [])
+        payload["overlaps"] = payload.pop("review_overlaps")
+
+
 def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
                                  meeting: bool = False, opts: dict = None,
                                  media_dir: Path | None = None) -> str:
@@ -1406,11 +1413,13 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
         payload = call_asr(vocals_asr, opts, force)
     # 缓存一直保留常规轨。只有可读稿和相应的逐段响应使用有证据的抢话校对。
     apply_transcript_reviews(payload.get("lines") or [], opts.get("raw_transcript"))
+    apply_overlap_review(payload, opts.get("raw_transcript"))
     payload = state.correct(payload, opts.get("corrections"))
     if opts.get("include_transcript"):
         # 交付本次改名、纠错和声道合并后的内容，不让调用方猜识别缓存文件名。
         opts["runtime"]["transcript"] = {
-            key: payload[key] for key in ("schema_version", "engine", "lines", "segments", "speakers", "overlaps", "text")
+            key: payload[key] for key in ("schema_version", "engine", "lines", "segments", "speakers",
+                                          "overlaps", "unreviewed_overlaps", "text")
             if key in payload}
     if (opts.get("corrections") or opts.get("split_channels")) and payload.get("sentences"):
         write_cached_subtitles(payload["sentences"], opts, stem_dir, vocals_asr.stem)

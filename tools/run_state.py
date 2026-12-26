@@ -66,6 +66,11 @@ def workspace(media, root, mode):
     raise RuntimeError(f"无法确认输出目录归属，已保留原文件 {folder}")
 
 
+def review_key(extra):
+    """只让启用了新版短答复核的识别缓存和出稿记录失效。"""
+    return ["short-turns-v2", extra] if "--review-short-turns" in extra else extra
+
+
 def job_key(opts):
     keys = ("threshold", "diarize_engine", "hotwords", "names", "engine", "dict_hash",
             "split_channels", "no_diarize", "low_conf_mark", "raw_transcript", "flat")
@@ -77,7 +82,7 @@ def job_key(opts):
         else:
             extra.append(tok)
     layout = "meeting-origins-v2" if opts.get("meeting") or opts.get("split_channels") else "formal-doc"
-    return digest([{k: opts.get(k) for k in keys}, extra, opts.get("corrections"), layout])
+    return digest([{k: opts.get(k) for k in keys}, review_key(extra), opts.get("corrections"), layout])
 
 
 def alignment_key(opts):

@@ -264,7 +264,7 @@ def check_turn_review(payload, enabled):
 def control_changes_ok(payload, before, after, enabled):
     """只有原本漏掉的目标被准确恢复才允许校对。不能用净增分抵销误改。"""
     changes = _changed(payload)
-    if (payload.get("overlaps") or before["mapping"] != after["mapping"]
+    if (payload.get("overlaps") or "unreviewed_overlaps" in payload or before["mapping"] != after["mapping"]
             or after["cpwer"] > before["cpwer"] or after["duplicate_units"] > before["duplicate_units"]
             or any(a["hit"] and not b["hit"] for a, b in zip(before["cases"], after["cases"]))):
         return False
@@ -451,6 +451,28 @@ def detected_short_overlaps(rows, spans):
     return detected
 
 
+def overlap_review_ok(rows, payload, enabled):
+    """复核不能丢失原区间。逐个检查新增或扩展的区间，避免多报后只数命中。"""
+    runtime = payload["_runtime"]
+    recovery = runtime.get("overlap_review", {}).get("short_recovery", {})
+    count = recovery.get("overlap_edits", 0)
+    if not count:
+        return "unreviewed_overlaps" not in payload
+    if (not enabled or type(count) is not int or not 0 < count <= recovery.get("handoffs", 0)
+            or recovery.get("device") != runtime["device"] or not runtime["device"].startswith("cuda")
+            or "unreviewed_overlaps" not in payload):
+        return False
+    old, new = payload["unreviewed_overlaps"], payload.get("overlaps", [])
+    for spans in (old, new):
+        if any(x["end_ms"] >= y["start_ms"] for x, y in zip(spans, spans[1:])):
+            return False
+    if any(not any(y["start_ms"] <= x["start_ms"] and x["end_ms"] <= y["end_ms"] for y in new) for x in old):
+        return False
+    changed = [s for s in new if s not in old]
+    return (len(changed) == len(detected_short_overlaps(rows, changed)) == count
+            and set(detected_short_overlaps(rows, old)) <= set(detected_short_overlaps(rows, new)))
+
+
 def test_short(separator, report, script_dir=None, confirm_aed=False, profile="default", review_turns=False):
     print(f"[4] 带标注的短插话与顺序对照 {profile}")
     control, mixed = [read_short_fixture(flag, profile) for flag in (True, False)]
@@ -479,8 +501,13 @@ def test_short(separator, report, script_dir=None, confirm_aed=False, profile="d
           control_changes_ok(clean, clean_raw, clean_score, review_turns))
     stats = payload["_runtime"].get("overlap_review", {})
     print(f"  抢话校对 {stats}")
-    detected = detected_short_overlaps(mixed[1]["speakers"], payload.get("overlaps", []))
-    print(f"  重叠检出 {len(detected)}/12")
+    rows = mixed[1]["speakers"]
+    spans = payload.get("overlaps", [])
+    original = payload.get("unreviewed_overlaps", spans)
+    detected_before = detected_short_overlaps(rows, original)
+    detected = detected_short_overlaps(rows, spans)
+    print(f"  重叠检出 {len(detected_before)}/12 → {len(detected)}/12")
+    check("复核后保留原区间，新增或扩展的区间各命中一个标注", overlap_review_ok(rows, payload, review_turns))
     check("至少 10 处重叠命中标注时间且有 CUDA 对齐", len(detected) >= 10 and not stats.get("fallback")
           and stats.get("device") == payload["_runtime"]["device"] and stats.get("aligned", 0) > 0)
     if separator:
@@ -495,14 +522,17 @@ def test_short(separator, report, script_dir=None, confirm_aed=False, profile="d
     before = score_short(mixed[1], payload, raw=True)
     after = score_short(mixed[1], payload)
     check_short_scores(clean_score, before, after, bool(separator))
-    if review_turns and profile in ("library", "sports"):
-        check("发音对照的两版均完整命中", clean_score["hits"] == after["hits"] == 12)
-        check("发音对照无跨人重复", clean_score["duplicate_units"] == after["duplicate_units"] == 0)
+    if review_turns:
+        check("短句复核后全部重叠位置命中", detected == list(range(1, 13)))
+        if profile in ("default", "library", "sports"):
+            check("顺序与混音文字均完整命中", clean_score["hits"] == after["hits"] == 12)
+            check("顺序与混音无跨人重复", clean_score["duplicate_units"] == after["duplicate_units"] == 0)
     if report:
         with Path(report).open("x", encoding="utf-8") as file:
             json.dump(dict(profile=profile, control_before=clean_raw, control=clean_score,
                            before=before, after=after, review=stats,
-                           detected=detected, control_review=clean_stats, failures=fails),
+                           detected_before=detected_before, detected=detected,
+                           overlaps_before=original, overlaps=spans, control_review=clean_stats, failures=fails),
                       file, ensure_ascii=False, indent=2)
         print(f"  逐句报告已写入 {report}")
 

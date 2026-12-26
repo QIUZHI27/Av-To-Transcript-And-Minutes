@@ -335,6 +335,25 @@ class Benchmark(LocalCases):
         self.assertNotEqual(pipe.asr_cache_name(extra=["--short-confirm-aed"]),
                             pipe.asr_cache_name(extra=["--short-confirm-aed", "--review-short-turns"]))
 
+    def test_review_cache_and_overlap_history(self):
+        original = [dict(start_ms=2200, end_ms=2300)]
+        reviewed = [dict(start_ms=2120, end_ms=2380)]
+        raw = dict(overlaps=original, review_overlaps=reviewed)
+        pipe.apply_overlap_review(raw, raw=True)
+        self.assertEqual(raw, dict(overlaps=original, review_overlaps=reviewed))
+        for old in (original, []):
+            payload = dict(review_overlaps=reviewed, **({"overlaps": old} if old else {}))
+            pipe.apply_overlap_review(payload)
+            self.assertEqual(payload, dict(overlaps=reviewed, unreviewed_overlaps=old))
+        for extra in ([], ["--short-confirm-aed"], ["--short-confirm-aed", "--review-short-turns"]):
+            opts = dict(extra=extra)
+            cache, job = pipe.asr_cache_name(extra=extra), pipe.state.job_key(opts)
+            with patch.object(pipe.state, "review_key", lambda args: args):
+                same = "--review-short-turns" not in extra
+                self.assertEqual(cache == pipe.asr_cache_name(extra=extra), same)
+                self.assertEqual(job == pipe.state.job_key(opts), same)
+            self.assertEqual(job, pipe.state.job_key(dict(extra=extra+["--max-cps", "19"])))
+
     def test_review_keeps_rttm_speaker_and_current_name(self):
         for names, expected in ((None, "spk1"), ("0=甲,1=乙", "乙"), ("0=甲,1=", "spk1")):
             with self.subTest(names=names):
@@ -383,6 +402,26 @@ class Benchmark(LocalCases):
         for bad in (span(-1, 100), span(0, 999999), span(20, 10), span(1.5, 4)):
             with self.assertRaises(ValueError):
                 detect([bad])
+
+    def test_short_overlap_review_rejects_forged_improvements(self):
+        rows = make_fixtures.short_plan([4000, 4000] + [4000, 800] * 12)
+        spans = [dict(start_ms=s["start_ms"], end_ms=min(s["end_ms"], rows[i-1]["end_ms"]))
+                 for i, s in enumerate(rows) if "case_id" in s]
+        part = dict(spans[0], end_ms=spans[0]["start_ms"]+90)
+        recovery = dict(device="cuda:0", handoffs=1, overlap_edits=1)
+        runtime = dict(device="cuda:0", overlap_review=dict(short_recovery=recovery))
+        accept = baseline.overlap_review_ok
+        for old in (spans[1:], [part]+spans[1:]):
+            valid = dict(overlaps=spans, unreviewed_overlaps=old, _runtime=runtime)
+            self.assertTrue(accept(rows, valid, True))
+            self.assertFalse(accept(rows, valid, False))
+            self.assertFalse(accept(rows, dict(valid, unreviewed_overlaps=spans), True))
+            for bad in (spans[1:], spans[:-1], spans+[spans[-1]], [dict(start_ms=1, end_ms=250)]+spans,
+                        [part]+spans[1:], [dict(spans[0], start_ms=0)]+spans[1:]):
+                self.assertFalse(accept(rows, dict(valid, overlaps=bad), True))
+            for bad in (dict(device="cpu"), dict(handoffs=0), dict(overlap_edits=2)):
+                rt = dict(runtime, overlap_review=dict(short_recovery=dict(recovery, **bad)))
+                self.assertFalse(accept(rows, dict(valid, _runtime=rt), True))
 
     def test_short_gate_rejects_swapped_misses(self):
         rows = make_fixtures.short_plan([4000, 4000] + [4000, 800] * 12)
