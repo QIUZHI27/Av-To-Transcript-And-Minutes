@@ -7,23 +7,31 @@
 
 跑法：python tests/test_tools_units.py
 """
+import importlib.util
 import json
 import os
 import sqlite3
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))
 
-passed = failed = 0
+passed = failed = skipped = 0
+
+
+def skip(reason):
+    global skipped
+    skipped += 1
+    print(f"  SKIP {reason}")
 
 
 def check(name, cond, detail=""):
     global passed, failed
-    if cond:
+    if cond is True:
         passed += 1
         print(f"  PASS {name}")
     else:
@@ -31,10 +39,14 @@ def check(name, cond, detail=""):
         print(f"  FAIL {name} {detail}")
 
 
+def check_equal(name, actual, expected):
+    check(name, actual == expected, f"{actual!r} != {expected!r}")
+
+
 def test_manifest_item():
     print("[1] 运行清单：产物枚举与状态记录")
     import av_to_transcript_and_minutes as pipe
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(prefix="manifest_srt_") as td:
         out = Path(td)
         media = out / "会议.wav"
         media.write_bytes(b"x" * 100)
@@ -45,21 +57,25 @@ def test_manifest_item():
         item = pipe.manifest_item(media, out, "done", None, 12.5)
         check("状态记录", item["status"] == "done")
         check("耗时记录", item["seconds"] == 12.5)
-        check("产物按实际存在列出", len(item["artifacts"]) == 2, item["artifacts"])
-        check("失败带 error 字段",
-              "error" in pipe.manifest_item(media, out, "failed", "boom", 1.0))
-
-        # 预期的产物不存在时不能凭空写进清单，否则失去核对意义
-        (stem_dir / "会议原文-会议.srt").unlink(missing_ok=True)
-        item2 = pipe.manifest_item(media, out, "done", None, 1.0)
-        check("不写不存在的产物", all("srt" not in a for a in item2["artifacts"]))
+        expected = {stem_dir / f"会议原文-会议{ext}" for ext in (".md", ".docx")}
+        check("产物路径完整且不重复", len(item["artifacts"]) == 2
+              and set(map(Path, item["artifacts"])) == expected, item["artifacts"])
+        failure = pipe.manifest_item(media, out, "failed", "boom", 1.0)
+        check("失败带错误原因", failure["status"] == "failed" and failure.get("error") == "boom")
+        subtitle = stem_dir / "会议原文-会议.srt"
+        subtitle.write_text("1", encoding="utf-8")
+        added = pipe.manifest_item(media, out, "done", None, 1.0)["artifacts"]
+        check("字幕存在时列入清单", len(added) == 3 and set(map(Path, added)) == expected | {subtitle}, added)
+        subtitle.unlink()
+        remaining = pipe.manifest_item(media, out, "done", None, 1.0)["artifacts"]
+        check("字幕删除后保留其余产物", len(remaining) == 2 and set(map(Path, remaining)) == expected, remaining)
 
 
 def test_output_naming():
     print("[N] 成稿命名：主题口径与历史口径")
     import av_to_transcript_and_minutes as pipe
     from minutes_sidecar import find_minutes
-    media = Path("D:/rec/录音机-20261207-0911.m4a")
+    media = Path("录音机-20261207-0911.m4a")
     # 业务规则：给了主题就出「原文-<主题>-<日期>」，日期取录音名里的 8 位录制日
     check("主题原文名", pipe.output_stem(media, True, "白胚检测") == "原文-白胚检测-20261207",
           pipe.output_stem(media, True, "白胚检测"))
@@ -75,7 +91,7 @@ def test_output_naming():
     # 主题为空/全空白等同于未给，避免产出「原文--20261207」这种残缺名
     check("空主题回落", pipe.output_stem(media, True, "  ") == "会议原文-录音机-20261207-0911")
     # 路径分隔符必须清掉：它直接拼进文件名，一个斜杠就会把产物写到别的目录
-    check("非法字符清洗", "/" not in pipe.output_stem(media, True, "a/b:c*d"))
+    check("非法字符清洗", pipe.output_stem(media, True, "a/b:c*d") == "原文-a_b_c_d-20261207")
 
     # 纪要发现：主题口径与历史口径都要认，且不能靠「去掉首个 - 前缀」反推
     with tempfile.TemporaryDirectory() as td:
@@ -100,8 +116,8 @@ def test_mcp_params():
     try:
         m.build_cmd("a.wav", {"拼错的键": True})
         check("未知参数被拒", False)
-    except ValueError:
-        check("未知参数被拒", True)
+    except ValueError as exc:
+        check("未知参数被拒", "不认识的参数：拼错的键" in str(exc), exc)
     # None/False 不能变成 "--output None"
     cmd2 = m.build_cmd("a.wav", {"output": None, "meeting": False})
     check("假值不落命令行", "--output" not in cmd2 and "--meeting" not in cmd2)
@@ -180,24 +196,29 @@ def test_index_search_cn():
 
 def test_timeline_render():
     print("[6] 泳道图：时间轴换算与渲染")
+    import re
     import speaker_timeline as st
     segs = [
         {"spk": "张三", "start": 0, "end": 30000, "text": "开场"},
         {"spk": "李四", "start": 30000, "end": 60000, "text": "回应"},
         {"spk": "张三", "start": 60000, "end": 90000, "text": "总结"},
     ]
-    html = st.render(segs, 90000, [{"start_ms": 30000, "end_ms": 32000}], "测试会议")
+    html = st.render(segs, 90000, [{"start_ms": 30000, "end_ms": 32000}], "<测试会议>")
     check("含两条泳道标签", html.count('class="lane-label"') == 2)
     check("含三条发言块", html.count('class="seg"') == 3)
     check("含重叠标记", 'class="ov"' in html)
-    check("标题被转义", "测试会议" in html)
-    # 发言结束位置应落在 100%（最后一段到 90s）
-    check("最右段贴到 100%", "left:66.667%" in html or "left:66.6" in html, html[:0])
+    check("标题被转义", "&lt;测试会议&gt;" in html and "<测试会议>" not in html)
+    spans = sorted((float(left), float(width)) for left, width in re.findall(
+        r'class="seg" style="left:([\d.]+)%;width:([\d.]+)%;', html))
+    check("三块起点和宽度均按总时长换算", len(spans) == 3 and all(
+        abs(left - i * 100 / 3) < .001 and abs(width - 100 / 3) < .001
+        for i, (left, width) in enumerate(spans)), spans)
     # XSS：文本里的尖括号不能原样进 HTML
     evil = [{"spk": "<b>x</b>", "start": 0, "end": 1000, "text": "<script>alert(1)</script>"}]
     h2 = st.render(evil, 1000, [], "t")
-    check("说话人名被转义", "<b>x</b>" not in h2)
-    check("正文被转义", "<script>alert" not in h2)
+    check("说话人名被转义且保留", "&lt;b&gt;x&lt;/b&gt;" in h2 and "<b>x</b>" not in h2)
+    check("正文被转义且保留", "&lt;script&gt;alert(1)&lt;/script&gt;" in h2.replace("&amp;", "&")
+          and "<script>" not in h2)
 
 
 def test_fmt_ts():
@@ -210,14 +231,7 @@ def test_fmt_ts():
 
 def test_minutes_quality():
     print("[8] 纪要导出与校验")
-    # offline CI job 只装 numpy；纪要工具依赖 python-docx。缺依赖时跳过而非判红，
-    # 完整覆盖由 skill-minutes job 的两个 --selftest 承担。
-    import importlib.util as _u
-    if _u.find_spec("docx") is None:
-        print("  SKIP python-docx 未安装（由 skill-minutes job 覆盖）")
-        return
     import minutes_quality as mq
-    from unittest.mock import patch
     with tempfile.TemporaryDirectory() as root, patch.object(Path, "home", return_value=Path(root)), \
             patch.dict(os.environ, {"MEETING_SKILL_DIR": ""}):
         check("未安装时不使用仓库副本", mq._skill_dir() is None)
@@ -229,7 +243,9 @@ def test_minutes_quality():
             check(f"可定位 {path.parts[-3]} 安装", mq._skill_dir() == path)
         os.environ["MEETING_SKILL_DIR"] = str(agents)
         check("明确指定目录优先", mq._skill_dir() == agents)
-    check("技能可定位", mq._skill_dir() is not None)
+    if mq._skill_dir() is None or importlib.util.find_spec("docx") is None:
+        skip("纪要导出与校验需要独立纪要技能和 python-docx")
+        return
     mod = mq._load_validator()
     check("校验器可加载", hasattr(mod, "validate"))
 
@@ -264,7 +280,8 @@ def test_minutes_quality():
         md = Path(td) / "会议纪要-测试.md"
         md.write_text(good, encoding="utf-8")
         res = mq.export(md)
-        check("导出文件落盘", Path(res["json"]).is_file())
+        check_equal("导出文件内容与返回值一致", json.loads(md.with_suffix(".json").read_text(encoding="utf-8")),
+                    res["data"])
         data = res["data"]
         check("待办解析出 1 条", len(data["action_items"]) == 1,
               str(len(data["action_items"])))
@@ -274,8 +291,8 @@ def test_minutes_quality():
                                                "priority", "note"})
 
         chk = mq.check(md, md)
-        check("校验返回三态", chk["status"] in ("complete", "degraded", "failed"),
-              chk["status"])
+        check("正常稿没有失败项", chk["status"] in ("complete", "degraded") and chk["rc"] == 0
+              and not chk["fails"], chk["fails"])
         check("校验结果带 PASS 明细",
               any(r[0] == "PASS" for r in chk["results"]))
 
@@ -299,11 +316,11 @@ def test_minutes_quality():
                           encoding="utf-8")
         chk3 = mq.check(num_md, src)
         check("编造数字给 WARN 不给 FAIL",
-              any("数字溯源" in w["step"] for w in chk3["warns"]),
-              str(chk3["warns"]))
+              any("数字溯源" in w["step"] and "777" in w["detail"] for w in chk3["warns"])
+              and not chk3["fails"] and chk3["rc"] == 0, chk3["warns"])
 
     # 工具入口不因校验 FAIL 返回非零：纪要是人写的稿，不该让管线判死
-    check("selftest 入口可跑", callable(mq.selftest))
+    check_equal("纪要导出自检", mq.selftest(), 0)
 
 
 def test_minutes_discovery():
@@ -316,14 +333,8 @@ def test_minutes_discovery():
     """
     print("[8b] 纪要发现与交付落点")
     import av_to_transcript_and_minutes as pipe
-    import importlib.util as _u
-    # CI 的 offline job 只装 numpy，不装 python-docx（由 skill-minutes job 覆盖）。
-    # 本用例必须造出真实可解析的 docx，缺库就整例跳过——直接 import 会让整个
-    # 测试文件在 import 阶段崩掉，后面几十条零依赖用例一条都跑不到（2026-12-05 实测）。
-    try:
-        import docx as _docx  # noqa: F401
-    except ImportError:
-        print("  SKIP python-docx 未安装（由 skill-minutes job 覆盖）")
+    if importlib.util.find_spec("docx") is None:
+        skip("纪要发现需要 python-docx")
         return
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -341,6 +352,8 @@ def test_minutes_discovery():
             d.add_heading("会议纪要：周会", 0)
             d.add_paragraph("## 会议结论")
             d.add_paragraph("本次会议决定采用方案 A。")
+            d.add_paragraph("## 会议内容")
+            d.add_paragraph("讨论两种方案后，决定采用方案 A。")
             d.save(str(p))
 
         # 规则①：纪要只存在录音目录（非 --flat 模式的常态）
@@ -362,25 +375,22 @@ def test_minutes_discovery():
               pipe._find_minutes(stem_dir, media_dir, "会议原文-周会") is None)
 
         # 规则②：JSON 落工作子目录，录音目录不得新增文件
-        if _u.find_spec("docx") is not None:
+        import minutes_quality
+        if minutes_quality._skill_dir() is not None:
             _make_docx(delivered)
             before = sorted(p.name for p in media_dir.iterdir())
             pipe.handle_minutes_sidecars(stem_dir, media_dir, "会议原文-周会", src)
             after = sorted(p.name for p in media_dir.iterdir())
             check("录音目录未被 JSON 污染", before == after, f"{before} -> {after}")
-            check("JSON 落在工作子目录",
-                  (stem_dir / "会议纪要-周会.json").is_file(),
-                  str(list(stem_dir.iterdir())))
+            artifact = stem_dir / "会议纪要-周会.json"
+            check("JSON 落在工作子目录且有会议结论",
+                  artifact.is_file() and "会议结论" in json.loads(artifact.read_text(encoding="utf-8"))["sections"])
         else:
-            print("  SKIP JSON 落点（python-docx 未安装）")
+            skip("纪要 JSON 落点需要独立纪要技能")
 
 
 def test_minutes_eval():
     print("[9] 纪要质量评测")
-    import importlib.util as _u
-    if _u.find_spec("docx") is None:
-        print("  SKIP python-docx 未安装（由 skill-minutes job 覆盖）")
-        return
     import minutes_eval as me
     check("中文数字展开 十五六", me._cn_to_values("十五六") >= {15, 16},
           str(sorted(me._cn_to_values("十五六"))))
@@ -391,6 +401,10 @@ def test_minutes_eval():
     check("中文数字不过宽", 56 not in me._cn_to_values("十五六"),
           str(sorted(me._cn_to_values("十五六"))))
 
+    import minutes_quality
+    if minutes_quality._skill_dir() is None or importlib.util.find_spec("docx") is None:
+        skip("纪要评测需要独立纪要技能和 python-docx")
+        return
     with tempfile.TemporaryDirectory() as td:
         src = Path(td) / "原文.md"
         # 转写稿用中文数字写价格，纪要用阿拉伯数字——这是忠实整理，不能判成编造
@@ -419,20 +433,20 @@ def test_minutes_eval():
             "会上给出 13 元至 16 元的区间", "会上给出 13 元至 16 元的区间，目标 99 亿"),
             encoding="utf-8")
         rep2 = me.evaluate(md2, src.read_text(encoding="utf-8"))
-        check("真编造被抓", rep2["metrics"]["invented_numbers"] >= 1,
-              str(rep2["metrics"]["invented_number_list"]))
+        check_equal("命中实际编造的数字", rep2["metrics"]["invented_number_list"], ["99"])
         check("编造判 fail", rep2["verdict"] == "fail")
 
-    check("selftest 入口可跑", callable(me.selftest))
+    check_equal("纪要评测自检", me.selftest(), 0)
 
 
 def test_mcp_options_model():
     print("[10] MCP：options 有类型模型（schema 自描述）")
     import mcp_server as m
 
-    if not getattr(m, "_PYDANTIC_OK", False):
-        print("  SKIP 未安装 pydantic（uv sync --extra mcp）")
+    if importlib.util.find_spec("pydantic") is None:
+        skip("未安装 pydantic（uv sync --extra mcp）")
         return
+    from pydantic import ValidationError
 
     # 模型字段数必须与命令行映射表一致，否则漏字段会静默丢弃参数
     check("字段数与白名单一致",
@@ -451,8 +465,9 @@ def test_mcp_options_model():
     try:
         m.TranscribeOptions(拼错的键=True)
         check("模型拒绝未知字段", False)
-    except Exception:
-        check("模型拒绝未知字段", True)
+    except ValidationError as exc:
+        check("模型拒绝未知字段", any(e["type"] == "extra_forbidden"
+              and e["loc"] == ("拼错的键",) for e in exc.errors()), exc)
 
     # to_cli 只保留显式设置项：不传与传 False 必须区分开
     check("空模型不产生参数", m.TranscribeOptions().to_cli() == {})
@@ -465,6 +480,7 @@ def test_mcp_options_model():
     # 互斥组合必须在提交时拒绝。否则 transcribe_start 已返回 job_id，
     # agent 要轮询到 failed 才知道参数错，而原因埋在 run.log 里。
     for kw, label in (
+        ({"auto_separate": True, "no_separate": True}, "分离选项互斥"),
         ({"meeting": True, "no_diarize": True}, "meeting 与 no_diarize 互斥"),
         ({"reconcile_overlap": True}, "非会议拒绝抢话校对"),
         ({"meeting": True, "reconcile_overlap": True, "asr_engine": "cloud"}, "云端拒绝抢话校对"),
@@ -475,8 +491,9 @@ def test_mcp_options_model():
         try:
             m.TranscribeOptions(**kw)
             check(label, False, str(kw))
-        except Exception:
-            check(label, True)
+        except ValidationError as exc:
+            check(label, any(e["type"] == "value_error" and any(k in e["msg"] for k in kw)
+                             for e in exc.errors()), exc)
     # 合法组合不能被误伤
     check("meeting + num_speakers 合法",
           m.TranscribeOptions(meeting=True, num_speakers=2).to_cli()
@@ -504,7 +521,9 @@ def _has_mcp_sdk():
     try:
         import mcp  # noqa: F401
         return True
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "mcp":
+            raise
         return False
 
 
@@ -513,7 +532,7 @@ def test_mcp_tool_contracts():
     import mcp_server as m
 
     if not _has_mcp_sdk():
-        print("  SKIP 未安装 mcp SDK（uv sync --extra mcp）")
+        skip("未安装 mcp SDK（uv sync --extra mcp）")
         return
 
     server = m.build_server()
@@ -566,7 +585,7 @@ def test_mcp_result_pagination_note():
     import mcp_server as m
 
     if not _has_mcp_sdk():
-        print("  SKIP 未安装 mcp SDK（uv sync --extra mcp）")
+        skip("未安装 mcp SDK（uv sync --extra mcp）")
         return
 
     with tempfile.TemporaryDirectory() as td:
@@ -602,7 +621,8 @@ def test_mcp_result_pagination_note():
             check("末页无 next_offset", r2.next_offset is None)
             check("末页提示可总结", "可以基于" in r2.note, r2.note)
             check("总段数正确", r2.total == 250, str(r2.total))
-            check("末页段数正确", len(r2.segments) == 50, str(len(r2.segments)))
+            check_equal("两页按序完整还原所有段落", r1.segments + r2.segments, lines)
+            check("首页和末页切分位置正确", len(r1.segments) == 200 and r2.offset == 200)
         finally:
             m.JOBS_DIR = old
 
@@ -613,7 +633,7 @@ def test_mcp_status_longpoll():
     import mcp_server as m
 
     if not _has_mcp_sdk():
-        print("  SKIP 未安装 mcp SDK（uv sync --extra mcp）")
+        skip("未安装 mcp SDK（uv sync --extra mcp）")
         return
 
     with tempfile.TemporaryDirectory() as td:
@@ -631,24 +651,30 @@ def test_mcp_status_longpoll():
             server = m.build_server()
             fn = server._tool_manager.get_tool("transcribe_status").fn
             # 已完成的任务应立即返回，不该等满整个等待窗口
-            import time as _t
-            t0 = _t.time()
-            r = asyncio.run(fn("j2", wait_seconds=60))
-            took = _t.time() - t0
-            check("已完成任务不等待", took < 2.0, f"{took:.2f}s")
-            check("状态为 completed", r.status == "completed", r.status)
-            check("回报实际等待时长", r.waited_seconds < 2.0, str(r.waited_seconds))
-            # 等待窗口必须夹在客户端超时线以内（ZCode 30 秒掐断，留余量取 25）
-            check("等待上限不超过客户端超时线",
-                  m.WAIT_SECONDS_MAX <= 25, str(m.WAIT_SECONDS_MAX))
-            r2 = asyncio.run(fn("j2", wait_seconds=99999))
-            check("超长等待被夹紧", r2.waited_seconds < 2.0, str(r2.waited_seconds))
+            from types import SimpleNamespace
+            # 已完成的任务无需等待，另外用进行中的任务核对等待上限。
+            clock = 0.0
+
+            async def advance(delay):
+                nonlocal clock
+                if not 0 < delay <= 1 or clock >= 25:
+                    raise AssertionError(f"轮询等待越界：{clock} + {delay}")
+                clock += delay
+
+            with patch.object(m, "time", SimpleNamespace(monotonic=lambda: clock)), \
+                    patch.object(m, "asyncio", SimpleNamespace(sleep=advance)):
+                r = asyncio.run(fn("j2", wait_seconds=60))
+                check("终态立即返回", r.status == "completed" and r.waited_seconds == clock == 0, r)
+                with patch.object(m, "job_status", return_value={"job_id": "j2", "status": "running"}):
+                    r2 = asyncio.run(fn("j2", wait_seconds=99999))
+                    check("运行中等待被夹紧", 0 < m.WAIT_SECONDS_MAX <= 25
+                          and clock == r2.waited_seconds == m.WAIT_SECONDS_MAX, r2)
             # 不存在的任务必须报错而不是返回空壳
             try:
                 asyncio.run(fn("nope"))
                 check("未知任务报错", False)
-            except ValueError:
-                check("未知任务报错", True)
+            except ValueError as exc:
+                check("未知任务报错", "没有这个任务：nope" in str(exc), exc)
         finally:
             m.JOBS_DIR = old
 
@@ -657,7 +683,7 @@ def test_mcp_resources():
     print("[14] MCP：成稿资源模板")
     import mcp_server as m
     if not _has_mcp_sdk():
-        print("  SKIP 未安装 mcp SDK（uv sync --extra mcp）")
+        skip("未安装 mcp SDK（uv sync --extra mcp）")
         return
     server = m.build_server()
     templates = server._resource_manager.list_templates()
@@ -666,10 +692,8 @@ def test_mcp_resources():
     for t in templates:
         uri = getattr(t, "uri_template", None) or getattr(t, "uriTemplate", "")
         uris.append(str(uri))
-    joined = " ".join(uris)
-    check("含 transcript 资源", "transcript" in joined, joined)
-    check("含 minutes 资源", "minutes" in joined, joined)
-    check("含 timeline 资源", "timeline" in joined, joined)
+    check_equal("资源模板完整路径", set(uris),
+                {"meeting://{stem}/" + suffix for suffix in ("transcript", "minutes", "timeline")})
 
 
 def test_cli_json_contract():
@@ -694,34 +718,29 @@ def test_cli_json_contract():
     def run(*argv):
         return subprocess.run([sys.executable, entry, *argv],
                               capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", cwd=str(ROOT))
+                              errors="replace", cwd=str(ROOT), timeout=30, env=dict(os.environ, PYTHONUTF8="1"))
 
-    r = run("/definitely/not/here.wav", "--json")
-    check("输入不存在退出码 20", r.returncode == 20, str(r.returncode))
-    try:
-        payload = json.loads(r.stdout)
-        check("stdout 是合法 JSON", True)
-        check("错误体含 code", payload.get("code") == 20, str(payload.get("code")))
-        check("错误体含 suggestion", bool(payload.get("suggestion")))
-        check("错误体标 error", payload.get("error") is True)
-    except ValueError:
-        check("stdout 是合法 JSON", False, r.stdout[:120])
-
-    r2 = run(str(ROOT / "README.md"), "--meeting", "--no-diarize", "--json")
-    check("参数冲突退出码 30", r2.returncode == 30, str(r2.returncode))
-    check("冲突错误体可解析", "code" in r2.stdout and "30" in r2.stdout, r2.stdout[:120])
-
-    r3 = run(str(ROOT / "README.md"), "--json")
-    check("不支持类型退出码 2", r3.returncode == 2, str(r3.returncode))
-
-    # 无 --json 时保持原有行为：错误走 stderr，stdout 为空
-    r4 = run("/definitely/not/here.wav")
-    check("默认模式不进 JSON", r4.stdout.strip() == "", r4.stdout[:80])
-    check("默认模式错误在 stderr", "不存在" in r4.stderr, r4.stderr[:80])
+    with tempfile.TemporaryDirectory(prefix="cli_code30_") as td:
+        missing = str(Path(td) / "missing.wav")
+        unsupported = Path(td) / "input.md"
+        unsupported.touch()
+        for argv, code in (((missing,), 20), ((str(unsupported), "--meeting", "--no-diarize"), 30),
+                           ((str(unsupported),), 2)):
+            r = run(*argv, "--json")
+            check_equal(f"退出码 {code}", r.returncode, code)
+            try:
+                payload = json.loads(r.stdout)
+            except ValueError:
+                check(f"错误 {code} 输出合法 JSON", False, r.stdout[:120])
+                continue
+            check(f"错误 {code} 标志、代码和提示", payload.get("error") is True
+                  and payload.get("code") == code and bool(payload.get("suggestion")), payload)
+        r4 = run(missing)
+        check("默认模式不进 JSON", r4.returncode == 20 and r4.stdout.strip() == "", r4.stdout[:80])
+        check("默认模式错误在 stderr", "不存在" in r4.stderr, r4.stderr[:80])
 
     # --watch 模式下 --json 不该透传给子进程，否则每个子进程各自往 stdout 打 JSON。
     # 截获投递入口，检查实际参数，不进入常驻循环。
-    from unittest.mock import patch
     with patch.object(sys, "argv", [entry, "--watch", str(ROOT), "--json", "--meeting"]), \
             patch.object(av, "watch_dir", return_value=0) as watch:
         check("watch 分支显式排除 --json", av.main() == 0 and
@@ -733,21 +752,19 @@ def test_mcp_minutes_tools():
     print("[16] MCP：纪要导出与评测工具（兼容历史行动项表）")
     import mcp_server as m
 
-    sample = ROOT / "samples" / "会议纪要.md"
     import minutes_quality
     if minutes_quality._skill_dir() is None:
-        print("  SKIP 未安装纪要校验器")
+        skip("未安装纪要校验器")
         return
     if not _has_mcp_sdk():
-        print("  SKIP 未安装 mcp SDK（uv sync --extra mcp）")
+        skip("未安装 mcp SDK（uv sync --extra mcp）")
         return
 
     server = m.build_server()
     with tempfile.TemporaryDirectory() as td:
         out = Path(td) / "minutes.json"
-        if not sample.is_file():
-            sample = Path(td) / "会议纪要.md"
-            sample.write_text("""# 会议纪要：试运行
+        sample = Path(td) / "会议纪要.md"
+        sample.write_text("""# 会议纪要：试运行
 
 ## 会议结论
 
@@ -774,33 +791,31 @@ def test_mcp_minutes_tools():
         r = fn(minutes=str(sample), out=str(out))
         check("导出退出码 0", r.exit_code == 0, str(r.exit_code))
         check("导出文件存在", r.exported and out.is_file())
-        check("待办计数已回填", r.action_items > 0, str(r.action_items))
-        check("决策计数已回填", r.decisions > 0, str(r.decisions))
-        check("节数已回填", r.sections > 0, str(r.sections))
         payload = json.loads(out.read_text(encoding="utf-8"))
-        check("导出内容含 action_items", "action_items" in payload)
+        check("待办和决策计数准确", r.action_items == len(payload["action_items"]) == 1
+              and r.decisions == len(payload["decisions"]) == 1, payload)
+        check("节数已回填", r.sections == len(payload["sections"]) > 0, r.sections)
 
-        # 评测：gate=false 时 verdict 与 exit_code 解耦，必须看 verdict
         ev = server._tool_manager.get_tool("eval_minutes").fn
-        r2 = ev(minutes=str(sample), source=str(sample), gate=False)
-        check("评测返回 verdict", r2.verdict in ("pass", "fail"), str(r2.verdict))
-        check("评测给 metrics", bool(r2.metrics))
+        source = Path(td) / "原文.md"
+        source.write_text("[00:10] 测试组：先上线测试环境，测试组负责记录试运行结果。", encoding="utf8")
+        r2 = ev(minutes=str(sample), source=str(source), gate=True)
+        check("正常稿门禁通过", r2.exit_code == 0 and r2.verdict == "pass" and not r2.failed_checks, r2)
+        check("评测给 metrics", r2.metrics.get("owner_groundedness") == 1)
         check("评测列 unjudged", len(r2.unjudged) >= 3, str(len(r2.unjudged)))
-        check("非 gate 模式退出码不反映合格与否",
-              r2.exit_code == 0 or r2.verdict == "fail", "")
-
-        # gate=true 时 verdict 与退出码必须一致
-        r3 = ev(minutes=str(sample), source=str(sample), gate=True)
-        expect = 0 if r3.verdict == "pass" else 1
-        check("gate 模式退出码与 verdict 一致",
-              r3.exit_code == expect, f"exit={r3.exit_code} verdict={r3.verdict}")
+        sample.write_text(sample.read_text(encoding="utf8").replace("同意启动试运行。", "试运行预算为 777 万元。"),
+                          encoding="utf8")
+        for gate in (False, True):
+            bad = ev(minutes=str(sample), source=str(source), gate=gate)
+            check(f"编造数字判 fail，gate={gate} 时退出码 {int(gate)}", bad.verdict == "fail"
+                  and "invented_numbers" in bad.failed_checks and bad.exit_code == int(gate), bad)
 
         # 缺 source 必须明确报错，不能悄悄算出错误指标
         try:
             ev(minutes=str(sample))
             check("缺 source 被拒", False)
-        except ValueError:
-            check("缺 source 被拒", True)
+        except ValueError as exc:
+            check("缺 source 被拒", "需要 source" in str(exc), exc)
 
 
 def test_mcp_artifact_lookup():
@@ -940,19 +955,19 @@ def test_strip_minutes_sources():
     import strip_minutes_sources as strip
 
     # 决策句末锚点：三种括号写法都要剥，正文原样保留
-    check("中文括号锚点剥离",
+    check_equal("中文括号锚点剥离",
           strip.strip_decision_text("决定采用方案 A。（出处：1:09:10「全员考核」）"),
           "决定采用方案 A。")
-    check("无括号锚点剥离",
+    check_equal("无括号锚点剥离",
           strip.strip_decision_text("决定采用方案 A。出处：00:35 张三"),
           "决定采用方案 A。")
-    check("无锚点不动", strip.strip_decision_text("决定采用方案 A。"), "决定采用方案 A。")
+    check_equal("无锚点不动", strip.strip_decision_text("决定采用方案 A。"), "决定采用方案 A。")
 
     # 备注只删到第一个分号，说明里的分号不能误伤
-    check("备注前缀剥离", strip.strip_note_text("出处：00:35 张三；周五前给"), "周五前给")
-    check("说明内分号保留", strip.strip_note_text("出处：00:35 张三；A；B"), "A；B")
+    check_equal("备注前缀剥离", strip.strip_note_text("出处：00:35 张三；周五前给"), "周五前给")
+    check_equal("说明内分号保留", strip.strip_note_text("出处：00:35 张三；A；B"), "A；B")
     # 前导空白必须补回：表格单元格 split 后带空格，吃掉会让竖线贴住文字
-    check("备注前导空白保留", strip.strip_note_text(" 出处：00:35 张三；说明"), " 说明")
+    check_equal("备注前导空白保留", strip.strip_note_text(" 出处：00:35 张三；说明"), " 说明")
 
     with tempfile.TemporaryDirectory() as td:
         src, dst = Path(td) / "in.md", Path(td) / "out.md"
@@ -966,11 +981,11 @@ def test_strip_minutes_sources():
             encoding="utf-8")
         res = strip.strip_any(src, dst)
         text = dst.read_text(encoding="utf-8")
-        check("决策锚点数", res["decisions"], 1)
-        check("备注前缀数", res["notes"], 1)
+        check_equal("决策锚点数", res["decisions"], 1)
+        check_equal("备注前缀数", res["notes"], 1)
         check("全文无出处残留", text.count("出处") == 0, f"残留 {text.count('出处')} 处")
         check("备注说明保留", "周五前给" in text)
-        check("表格列数不变", text.splitlines()[-1].count("|"), 8)
+        check_equal("表格列数不变", text.splitlines()[-1].count("|"), 8)
 
 
 def test_clean_delivered_minutes():
@@ -981,11 +996,10 @@ def test_clean_delivered_minutes():
 
     with tempfile.TemporaryDirectory() as td:
         docx_path = Path(td) / "会议纪要-x.docx"
-        try:
-            from docx import Document
-        except ImportError:
-            print("  SKIP python-docx 未安装")
+        if importlib.util.find_spec("docx") is None:
+            skip("未安装 python-docx")
             return
+        from docx import Document
         d = Document()
         d.add_paragraph("决定采用方案 A。（出处：1:09:10「全员考核」）")
         d.add_paragraph("会议指出，「你这里边说是对的了，就是说这个是对的，这就是工资部分嘛」。")
@@ -1101,20 +1115,28 @@ def test_worker_timeout():
     with tempfile.TemporaryDirectory() as td:
         # 永远不回话的假 worker
         fake = Path(td) / "fake_worker.py"
-        fake.write_text("import sys, time\nfor line in sys.stdin:\n    time.sleep(9999)\n",
-                        encoding="utf-8")
+        fake.write_text("import sys, time, pathlib\nfor line in sys.stdin:\n"
+                        "    pathlib.Path(__file__).with_suffix('.received').write_text(line, encoding='utf-8')\n"
+                        "    time.sleep(15)\n", encoding="utf-8")
         audio = Path(td) / "a.wav"
         audio.write_bytes(b"x")   # 时长读不出，走默认估值
 
         w = pipe.AsrWorker(fake, timeout_s=2.0)
         import time as _t
-        t0 = _t.time()
-        res = w.run(audio, [])
-        elapsed = _t.time() - t0
+        t0 = _t.monotonic()
+        try:
+            res = w.run(audio, [])
+        finally:
+            elapsed = _t.monotonic() - t0
+            released = w.proc is None
+            w.close()
+        marker = fake.with_suffix(".received")
+        check("卡死前子进程确实收到了任务", marker.is_file()
+              and json.loads(marker.read_text(encoding="utf-8"))["audio"] == str(audio))
         check("卡死返回 None 交给回退", res is None, str(res))
         check("卡死标记 broken", w.broken)
-        check("卡死清理进程引用", w.proc is None)
-        check("超时按设定触发（<10s）", elapsed < 10, f"{elapsed:.1f}s")
+        check("卡死清理进程引用", released)
+        check("超时按设定触发", 1.9 <= elapsed < 10, f"{elapsed:.1f}s")
 
 
 def test_qwen_oom_safe():
@@ -1206,6 +1228,8 @@ def test_mcp_jobs_prune():
 
 
 def main():
+    global passed, failed, skipped
+    passed = failed = skipped = 0
     test_manifest_item()
     test_mcp_params()
     test_job_key_idempotent()
@@ -1233,8 +1257,8 @@ def main():
     test_qwen_oom_safe()
     test_mcp_jobs_prune()
     test_output_naming()
-    print(f"\n合计 {passed + failed}，PASS {passed}，FAIL {failed}")
-    return 0 if failed == 0 else 1
+    print(f"\n合计 {passed + failed}，PASS {passed}，FAIL {failed}，SKIP {skipped} 组")
+    return 0 if passed and failed == 0 else 1
 
 
 if __name__ == "__main__":

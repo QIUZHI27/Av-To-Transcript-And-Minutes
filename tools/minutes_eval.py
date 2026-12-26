@@ -475,12 +475,11 @@ def selftest() -> int:
         if not cond:
             fails.append(name)
 
-    try:
-        _load_validator()
-    except FileNotFoundError:
-        print("  SKIP 技能未安装，跳过依赖它的全部指标断言")
-        print("SELFTEST PASS（技能未安装，仅验证了可安全跳过）")
+    from minutes_quality import _skill_dir
+    if _skill_dir() is None:
+        print("SELFTEST SKIP（未安装独立纪要技能，未运行指标断言）")
         return 0
+    _load_validator()
 
     src = ("[00:10] 张三：这次要 3000 万的销售额。\n"
            "[00:20] 李四：毛利率定在 18 个点。\n")
@@ -541,12 +540,13 @@ def selftest() -> int:
         ck("责任人未溯源判 fail", rep3["verdict"] == "fail")
 
         # 时间戳不得为编造数字背书：[00:20] 里的 20 不能被当成出处
-        ts_src = "[00:20] 张三：讨论一下。\n"
+        ts_src = "[00:20] 张三：销售额 3000 万。\n"
         ts_md = good.replace("毛利率 18 个点", "发了 20 台货")
         p4 = Path(td) / "ts.md"
         p4.write_text(ts_md, encoding="utf-8")
         rep4 = evaluate(p4, ts_src)
-        ck("时间戳不给数字背书", rep4["metrics"]["invented_numbers"] >= 1,
+        ck("时间戳不给数字背书", rep4["verdict"] == "fail"
+           and rep4["metrics"]["invented_number_list"] == ["20"],
            str(rep4["metrics"]["invented_number_list"]))
 
         # 缺节：删掉真正必填的「会议内容」。

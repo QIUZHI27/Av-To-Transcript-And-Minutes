@@ -12,7 +12,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 class DemucsCuda(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        os.environ["HF_HUB_OFFLINE"] = "1"
+        offline = patch.dict(os.environ, HF_HUB_OFFLINE="1")
+        offline.start()
+        cls.addClassCleanup(offline.stop)
         import torch
         if not torch.cuda.is_available():
             raise unittest.SkipTest("需要 CUDA")
@@ -34,8 +36,11 @@ class DemucsCuda(unittest.TestCase):
             expected = torch.stack((vocals, sum(stems.values()))).transpose(1, 2)
             stream = torch.cuda.Stream()
             stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(stream):
-                actual, peaks, _ = self.fast.separate_stems(self.model, wav, "cuda:0")
+            with torch.cuda.stream(stream), patch.object(self.fast, "Replay", wraps=self.fast.Replay) as replay:
+                actual, peaks, windows = self.fast.separate_stems(self.model, wav, "cuda:0")
+            expected_windows = (length + self.rate // 2 - offset + self.stride - 1) // self.stride
+            self.assertEqual(windows, expected_windows)
+            self.assertEqual(replay.call_count, int(expected_windows >= self.fast.GRAPH_MIN_WINDOWS))
         self.assertEqual(actual.shape, (2, length, 2))
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         torch.testing.assert_close(peaks, expected.abs().amax(dim=(1, 2)), rtol=0, atol=0)
@@ -57,7 +62,9 @@ class DemucsCuda(unittest.TestCase):
             for peak in (0.99, 2.0):
                 frames[-1, 0] = peak
                 self.fast.separate.save_audio(frames.t(), ref, samplerate=self.rate)
+                hyp.unlink(missing_ok=True)
                 self.fast.write_pcm(hyp, frames, self.rate, frames.abs().max())
+                self.assertGreater(ref.stat().st_size, 44)
                 self.assertEqual(hyp.read_bytes(), ref.read_bytes())
 
 

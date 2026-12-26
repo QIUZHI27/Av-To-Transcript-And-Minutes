@@ -12,8 +12,8 @@
 跑法：python skills/funasr-transcribe/scripts/test_v25_upgrade_units.py
 零重依赖：只用 numpy + 标准库（vad 可用性靠临时目录模拟，不加载任何模型）。
 """
-import io
-import os
+from types import ModuleType
+from unittest.mock import patch
 import sys
 import tempfile
 from pathlib import Path
@@ -22,6 +22,11 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import qwen_asr as q  # noqa: E402
+
+# 用户级技能的主管线与测试同目录，仓库版位于 skills/ 的上一级。
+PIPELINE_DIR = HERE if (HERE / "av_to_transcript_and_minutes.py").is_file() else HERE.parent.parent.parent
+sys.path.insert(0, str(PIPELINE_DIR))
+import av_to_transcript_and_minutes as av  # noqa: E402
 
 fails = []
 
@@ -34,29 +39,20 @@ def check(name, cond, detail=""):
 
 def test_vad_resolution():
     print("[1] VAD 后端自动选择")
-    real = q.FIRERED_VAD_DIR
-    try:
-        # 权重缺失：两条链路都必须回落 fsmn，不能因为"想用新的"就崩
-        q.FIRERED_VAD_DIR = Path(tempfile.gettempdir()) / "_no_such_firered_vad_dir"
+    with tempfile.TemporaryDirectory(prefix="firered_vad_") as td, \
+            patch.object(q, "FIRERED_VAD_DIR", Path(td)), \
+            patch.dict(sys.modules, {"fireredvad": ModuleType("fireredvad")}):
         check("无权重时分离链路回落 fsmn", q.resolve_vad_backend("auto", True) == "fsmn")
         check("无权重时分段链路回落 fsmn", q.resolve_vad_backend("auto") == "fsmn")
-
-        # 权重存在：分离链路仍 fsmn（碎段拉高 DER），分段链路换 firered
-        tmp = Path(tempfile.mkdtemp(prefix="firered_vad_"))
-        (tmp / "model.pth.tar").write_bytes(b"stub")
-        q.FIRERED_VAD_DIR = tmp
-        got_dia = q.resolve_vad_backend("auto", True)
-        got_seg = q.resolve_vad_backend("auto")
-        # fireredvad 包在 CI 上不存在，此时两条链路都回落 fsmn——两种环境的期望值不同，
-        # 按包是否可导入分别断言，避免测成一个"本机通过、CI 也'通过'"的空洞用例
-        pkg = q.vad_backend_available("firered")
-        check("权重+包齐备时分离链路用 fsmn", got_dia == "fsmn")
-        check("权重+包齐备时分段链路用 firered" if pkg else "包缺失时仍未崩",
-              got_seg == ("firered" if pkg else "fsmn"), got_seg)
-        check("显式指定不被改写", q.resolve_vad_backend("firered", True) == "firered")
+        (Path(td) / "model.pth.tar").write_bytes(b"stub")
+        check("权重和包齐备时可用", q.vad_backend_available("firered"))
+        check("分离链路保留 fsmn", q.resolve_vad_backend("auto", True) == "fsmn")
+        check("分段链路选 firered", q.resolve_vad_backend("auto") == "firered")
         check("显式 fsmn 不被改写", q.resolve_vad_backend("fsmn") == "fsmn")
-    finally:
-        q.FIRERED_VAD_DIR = real
+        sys.modules["fireredvad"] = None
+        check("缺包时即使有权重也回落", not q.vad_backend_available("firered")
+              and q.resolve_vad_backend("auto") == "fsmn")
+        check("显式指定不被改写", q.resolve_vad_backend("firered", True) == "firered")
 
 
 def test_hard_cut():
@@ -72,13 +68,13 @@ def test_hard_cut():
     # 有软标点时优先在标点处切，不把词劈开
     soft = "第一句话，第二句话，第三句话，第四句话，第五句话，第六句话"
     ps = q.split_sentences(soft, 8)
-    check("软标点优先", all(p[2].rstrip().endswith(("，", "。")) for p in ps[:-1]),
-          [p[2] for p in ps])
+    check("软标点优先且每句不超限", len(ps) > 1 and all(len(p[2]) <= 8 for p in ps)
+          and all(p[2].rstrip().endswith(("，", "。")) for p in ps[:-1]), ps)
     check("软标点切分也不丢字", "".join(p[2] for p in ps) == soft)
 
     # 上限过小（<8）时不硬切，避免把参数写错变成逐字出条
     tiny = q.split_sentences("一二三四五六七八九十", 2)
-    check("上限过小时不逐字切", all(len(p[2]) > 2 for p in tiny), [p[2] for p in tiny])
+    check("上限过小时保留整句", tiny == [(0, 10, "一二三四五六七八九十")], tiny)
 
 
 def test_reading_speed():
@@ -120,13 +116,10 @@ def test_rttm():
         text = p.read_text(encoding="utf-8")
     lines = [ln for ln in text.splitlines() if ln.strip()]
     check("无说话人标签的段被跳过", n == 2 and len(lines) == 2, (n, len(lines)))
-    cols = lines[0].split()
-    check("字段数固定 10 列", len(cols) == 10, cols)
-    check("首列是 SPEAKER", cols[0] == "SPEAKER", cols[0])
-    check("起点秒与时长秒正确", abs(float(cols[3]) - 1.0) < 1e-6
-          and abs(float(cols[4]) - 1.5) < 1e-6, cols[3:5])
-    check("标签里的空格被替换", "张_三" in lines[1], lines[1])
-    check("空输入写出空文件不抛错", True)
+    check("两条 RTTM 的时间、列序、默认标签和空格替换", [line.split() for line in lines] == [
+        "SPEAKER demo 1 1.000 1.500 <NA> <NA> spk0 <NA> <NA>".split(),
+        "SPEAKER demo 1 2.500 1.500 <NA> <NA> 张_三 <NA> <NA>".split(),
+    ], lines)
     with tempfile.TemporaryDirectory() as td:
         p = Path(td) / "empty.rttm"
         n0 = q.write_rttm([], p, uri="x")
@@ -135,17 +128,14 @@ def test_rttm():
 
 def test_pipeline_helpers():
     print("[5] 主管线：VAD 解析、发言概览、RTTM")
-    sys.path.insert(0, str(HERE.parent.parent.parent))
-    import av_to_transcript_and_minutes as av
-
-    real = av.FIRERED_VAD_DIR
-    try:
-        av.FIRERED_VAD_DIR = Path(tempfile.gettempdir()) / "_no_such_firered_vad_dir"
+    check("加载当前副本的主管线", Path(av.__file__).resolve().parent == PIPELINE_DIR, av.__file__)
+    with tempfile.TemporaryDirectory() as td, patch.object(av, "FIRERED_VAD_DIR", Path(td)):
         check("管线无权重时回落 fsmn", av.resolve_vad_arg("auto", diarize=True) == "fsmn")
         check("管线显式值直传", av.resolve_vad_arg("firered", diarize=True) == "firered")
         check("管线 None 也解析成具体值", av.resolve_vad_arg(None, diarize=False) == "fsmn")
-    finally:
-        av.FIRERED_VAD_DIR = real
+        (Path(td) / "model.pth.tar").touch()
+        check("管线有权重时按用途选择", av.resolve_vad_arg("auto", diarize=False) == "firered"
+              and av.resolve_vad_arg("auto", diarize=True) == "fsmn")
 
     payload = {"lines": [
         {"spk": 0, "spk_name": "张三", "start_ms": 0, "end_ms": 60000, "text": "第一段"},
@@ -177,13 +167,17 @@ def test_pipeline_helpers():
     with tempfile.TemporaryDirectory() as td:
         p = Path(td) / "x.rttm"
         n = av.write_rttm(payload["lines"], p, "demo")
-        check("管线 RTTM 写 3 行", n == 3, n)
+        rows = [line.split() for line in p.read_text(encoding="utf-8").splitlines()]
+        check("管线 RTTM 逐行保留时间与发言人", n == 3 and len(rows) == 3
+              and all(len(row) == 10 for row in rows)
+              and [(row[3], row[4], row[7]) for row in rows] == [
+                  ("0.000", "60.000", "张三"), ("60.000", "30.000", "李四"),
+                  ("90.000", "30.000", "李四")], rows)
 
 
 def test_conf_mark():
     """低置信度标记：低于阈值行尾加【待校对】，高于/缺字段/关闭时不加。
     标记只改会议原文渲染，不进缓存键——改阈值不该触发重转。"""
-    import av_to_transcript_and_minutes as av
     print("[6] 会议原文低置信度标记")
     payload = {"lines": [
         {"spk": 0, "start_ms": 0, "end_ms": 1000, "text": "清晰段", "confidence": 0.95},
@@ -193,9 +187,9 @@ def test_conf_mark():
     md = av.meeting_md(payload, "demo", low_conf=0.6)
     check("低置信度段被标记", "含糊段　【待校对】" in md, md[-200:])
     check("高置信度段不标记", "清晰段　【待校对】" not in md and "清晰段" in md, md)
-    check("缺置信度字段不标记", "旧缓存段　【待校对】" not in md, md)
+    check("旧缓存段保留且只有低置信度段标记", "旧缓存段" in md and md.count("【待校对】") == 1, md)
     md2 = av.meeting_md(payload, "demo", low_conf=None)
-    check("关闭阈值时全文无标记", "【待校对】" not in md2, md2)
+    check("关闭阈值只移除标记", md2 == md.replace("　【待校对】", ""), md2)
 
 
 def test_partial_batches():
@@ -226,6 +220,7 @@ def test_partial_batches():
 
 
 def main():
+    fails.clear()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     test_vad_resolution()

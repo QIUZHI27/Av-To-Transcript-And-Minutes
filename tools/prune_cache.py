@@ -196,11 +196,13 @@ def selftest():
     check("容量 M", parse_size("500M") == 500 * (1 << 20))
     check("容量裸数字", parse_size("1024") == 1024)
     check("容量小数", parse_size("1.5G") == int(1.5 * (1 << 30)))
-    try:
-        parse_size("abc")
-        check("非法容量报错", False)
-    except ValueError:
-        check("非法容量报错", True)
+    for invalid in ("", "   ", "abc", "-1G", "5GB", "1.2.3M"):
+        try:
+            parse_size(invalid)
+        except ValueError as exc:
+            check(f"非法容量 {invalid!r} 报错", "容量" in str(exc), exc)
+        else:
+            check(f"非法容量 {invalid!r} 报错", False)
 
     check("人声可删", is_prunable(Path("人声.wav")))
     check("转写结果可删", is_prunable(Path("转写结果_pyannote_扩展e0a4cf.json")))
@@ -208,7 +210,7 @@ def selftest():
     check("纪要不可删", not is_prunable(Path("会议纪要-x.docx")))
     check("用户音频不可删", not is_prunable(Path("录音.m4a")))
 
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(prefix="old_cache_") as td:
         root = Path(td)
         old_dir = root / "old"; old_dir.mkdir()
         new_dir = root / "new"; new_dir.mkdir()
@@ -224,26 +226,26 @@ def selftest():
             os.utime(f, (past, past))
 
         # 年龄淘汰：只删旧目录的中间件，不碰成稿
-        files, _ = plan_prune(root, max_age_days=30, now=now)
-        names = sorted(f.name for f in files)
-        check("年龄淘汰命中旧中间件", names == ["人声.wav", "转写结果_a.json"], str(names))
-        check("成稿不入淘汰", not any("会议原文" in n for n in names))
+        expected = {old_dir / "人声.wav", old_dir / "转写结果_a.json"}
+        files, kept = plan_prune(root, max_age_days=30, now=now)
+        check("年龄淘汰仅命中旧中间件", len(files) == 2 and set(files) == expected and kept == 500, files)
 
-        # 容量淘汰：上限 1200 字节，应删最旧目录
         files2, kept = plan_prune(root, max_size=1200, now=now)
-        check("容量淘汰删最旧", any("人声.wav" in str(f) and "old" in str(f) for f in files2))
-        check("容量淘汰后不超限", kept <= 1200, str(kept))
+        check("容量淘汰按完整路径选择旧缓存", len(files2) == 2 and set(files2) == expected, files2)
+        check("容量淘汰后只留新缓存", kept == 500, str(kept))
 
-        # dry-run 不真删
-        before = (old_dir / "人声.wav").exists()
-        prune(root, max_age_days=30, dry_run=True, log=lambda *_: None)
-        check("dry-run 不删文件", (old_dir / "人声.wav").exists() == before)
+        def snapshot():
+            return {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
-        # 真删
+        before = snapshot()
+        preview = prune(root, max_age_days=30, dry_run=True, log=lambda *_: None)
+        check("dry-run 不更改任何文件", snapshot() == before)
+        check("预览准确", preview == {"deleted_files": 2, "freed_bytes": 2000,
+                                     "kept_bytes": 500, "dry_run": True}, preview)
         res = prune(root, max_age_days=30, log=lambda *_: None)
-        check("真删生效", not (old_dir / "人声.wav").exists())
-        check("真删保留成稿", (old_dir / "会议原文-old.md").exists())
-        check("真删统计文件数", res["deleted_files"] == 2, str(res))
+        check("仅删除旧缓存，保留成稿和新文件", snapshot() == {
+            old_dir / "会议原文-old.md": "成稿".encode(), new_dir / "人声.wav": b"x" * 500})
+        check("实删与预览相符", res == dict(preview, dry_run=False), res)
 
         nested = root / ("source-" + "a" * 20) / "demo"
         nested.mkdir(parents=True)
@@ -254,11 +256,10 @@ def selftest():
         foreign.touch()
         os.utime(foreign, (past, past))
         files, _ = plan_prune(root, max_size=0, now=now)
-        check("保护新暂存文件", staged not in files)
+        check("容量为零时仍保护新暂存文件", files == [new_dir / "人声.wav"], files)
         os.utime(staged, (past, past))
         files, _ = plan_prune(root, max_age_days=30, now=now)
-        check("隔离目录识别过期暂存", staged in files)
-        check("不清理归属未知的同名文件", foreign not in files)
+        check("仅清理归属明确的过期暂存", files == [staged] and foreign.exists(), files)
 
     print(f"\n合计：PASS {ok} / FAIL {fail}")
     return 0 if fail == 0 else 1

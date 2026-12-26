@@ -66,7 +66,7 @@ diff = (ref_shift - new_shift).abs().max().item()
 check("rel_shift 分块逐元素等价", torch.allclose(ref_shift, new_shift, atol=1e-6),
       f"max diff {diff:.3e}")
 
-print("[3] DecoderScaledDotProductAttention 等价性(4D 因果 mask / 3D 交叉 mask / None)")
+print("[3] DecoderScaledDotProductAttention 等价性(4D 因果 mask / 4D 交叉 mask / None)")
 dec = td.DecoderScaledDotProductAttention(temperature=4)
 q = torch.randn(2, 4, 17, 16)
 k_self = torch.randn(2, 4, 17, 16)   # 自注意力 q/k 等长
@@ -94,6 +94,13 @@ check("缓存值与原始实现逐元素一致", torch.equal(ref_tri, new_tri.cp
       f"dtype {ref_tri.dtype} vs {new_tri.dtype}")
 check("二次调用命中缓存(同对象)", m_td.upper_triangular_is_0(9) is new_tri)
 check("缓存张量在 decoder 设备上", new_tri.device == m_td.tgt_word_prj.weight.device)
+firered_mem_patch.restore()
+check("恢复原始注意力和掩码实现", ce.RelPosMultiHeadAttention.forward is orig_relpos
+      and td.DecoderScaledDotProductAttention.forward is orig_dec
+      and td.TransformerDecoder.upper_triangular_is_0 is firered_mem_patch._originals["upper_tri"])
+firered_mem_patch.apply(chunk=7)
+check("重新应用补丁后掩码仍等价", td.TransformerDecoder.upper_triangular_is_0
+      is not firered_mem_patch._originals["upper_tri"] and torch.equal(m_td.upper_triangular_is_0(9).cpu(), ref_tri))
 
 print("[4] qwen_asr.aed_batch_plan 时长感知分批")
 from qwen_asr import (aed_batch_plan, aed_transcribe_oom_safe, merge_aed_results,
@@ -111,23 +118,25 @@ for i, dur in enumerate((2.0, 3.0, 4.0)):
 plan = aed_batch_plan(wavs, batch_size=8, budget_s=5.0)
 check("时长预算分批 2+3/4", plan == [wavs[:2], wavs[2:]], f"got {plan}")
 plan = aed_batch_plan(wavs, batch_size=2, budget_s=100.0)
-check("批大小上限分批", [len(b) for b in plan] == [2, 1], f"got {plan}")
+check("批大小上限分批", plan == [wavs[:2], wavs[2:]], f"got {plan}")
 plan = aed_batch_plan(wavs, batch_size=8, budget_s=0.0)
-check("预算 0 仍受批大小限制", len(plan) == 3 and all(len(b) == 1 for b in plan), f"got {plan}")
+check("预算 0 逐文件分批", plan == [[w] for w in wavs], f"got {plan}")
 plan = aed_batch_plan([], 8, 120.0)
 check("空输入返回空计划", plan == [])
 
 print("[5] split_wav_at_quiet 静音点二分")
 sr = 16000
 y = np.sin(np.linspace(0, 400 * 2 * np.pi, int(2.0 * sr))).astype(np.float32) * 0.5
-y[int(1.0 * sr):int(1.2 * sr)] = 0.0  # 1.0-1.2s 静音
+y[int(1.2 * sr):int(1.4 * sr)] = 0.0  # 避开中点，固定平分不能冒充静音切分
 p = tmp / "seg.wav"
 sf.write(str(p), y, sr)
 pa, pb, split_ms = split_wav_at_quiet(p, tmp, 0)
-check("切点落在静音区", 0.98 <= split_ms / 1000.0 <= 1.22, f"got {split_ms / 1000.0:.3f}s")
-check("前后段文件生成", os.path.isfile(pa) and os.path.isfile(pb))
-da = sf.info(pa).duration + sf.info(pb).duration
-check("前后段时长守恒", abs(da - 2.0) < 0.01, f"got {da:.3f}s")
+check("切点落在静音区", 1200 <= split_ms < 1400, f"got {split_ms:.1f}ms")
+check("前后段为不同文件", pa != pb and os.path.isfile(pa) and os.path.isfile(pb))
+first, sr_a = sf.read(pa)
+second, sr_b = sf.read(pb)
+check("切点与文件长度一致", sr_a == sr_b == sr and len(first) == round(split_ms * sr / 1000))
+check("按顺序拼回逐样本一致", np.array_equal(np.concatenate([first, second]), sf.read(p)[0]))
 
 print("[6] merge_aed_results 拼接/平移/置信度")
 ra = [{"uttid": "u0", "text": "你好世界", "confidence": 0.9, "dur_s": 1.0,
@@ -175,7 +184,7 @@ beh_a = lambda u, paths: empty(u, paths) if len(paths) > 1 else ok(u, paths)
 m = FakeModel(beh_a)
 res = aed_transcribe_oom_safe(m, wavs, ctx)
 check("拆单后全成功", [r["text"] for r in res] == [f"ok:w{i}" for i in range(3)], f"got {[r['text'] for r in res]}")
-check("调用序列 1 批 + 3 单", len(m.calls) == 4 and len(m.calls[0]) == 3, f"got {len(m.calls)}")
+check("调用序列 1 批 + 3 单", m.calls == [wavs, *([w] for w in wavs)], m.calls)
 
 # 用例 B: 仅原文件返回空结果。目录和原文件名里的 _d 都不能让它跳过重试。
 logs.clear()
@@ -204,7 +213,7 @@ check("短段不重试直接返回", len(m.calls) == 1 and res[0]["text"] == "")
 # 用例 D: 多短段批空 → 拆单后各自因过短放弃,结果仍按序补齐
 m = FakeModel(empty)
 res = aed_transcribe_oom_safe(m, wavs, {**ctx, "min_split_s": 100.0})
-check("拆单到限返回原状", len(m.calls) == 4 and [r["text"] for r in res] == [""] * 3,
+check("拆单到限返回原状", m.calls == [wavs, *([w] for w in wavs)] and [r["text"] for r in res] == [""] * 3,
       f"calls={len(m.calls)}")
 workspace.cleanup()
 
@@ -230,8 +239,9 @@ if torch.cuda.is_available():
     check(f"patched 峰值更低({peak_orig:.0f}MB -> {peak_new:.0f}MB)", peak_new < peak_orig * 0.8,
           f"orig {peak_orig:.0f}MB new {peak_new:.0f}MB")
 
+firered_mem_patch.restore()
 print()
 if fails:
     print(f"FAIL {len(fails)} 项: {fails}")
     sys.exit(1)
-print("ALL PASS")
+print("ALL PASS" if torch.cuda.is_available() else "已执行项通过，SKIP GPU 显存对比")

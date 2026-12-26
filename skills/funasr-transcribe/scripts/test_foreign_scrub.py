@@ -9,6 +9,7 @@ import os
 import sys
 
 import numpy as np
+import soundfile as sf
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -61,7 +62,7 @@ check("超长混语不替换", not hit and got == long_mixed, f"得到 {got!r}")
 
 # 中外混排（有中文也有外来字符）即使是短段也不替换，避免误删真实内容
 got, hit = scrub_foreign_filler("嗯아")
-check("中外混排不替换", not hit, f"得到 {got!r}")
+check("中外混排不替换", not hit and got == "嗯아", f"得到 {got!r}")
 
 # 空串与纯空白原样返回
 for blank in ("", "   ", "\n"):
@@ -83,10 +84,15 @@ check("scrub_units 结果", [u["text"] for u in units] == ["嗯。", "嗯。", "
 # ---- rescue_short_segments：只确认，不改写文本 ----
 def fake_infer(paths, resume=None):
     """模拟云端：返回有内容的结果，验证不改写文本"""
+    clips = [sf.read(path) for path in paths]
+    check("扩边范围与原文顺序一致", len(clips) == 2 and all(
+        rate == 16000 and len(samples) == len(expected)
+        and np.allclose(samples, expected, atol=1 / 32768)
+        for (samples, rate), expected in zip(clips, [audio[:36800], audio[144000:180800]])))
     return [{"transcription": "联系了啊，他联系了我。"} for _ in paths]
 
 
-audio = np.zeros(16000 * 20, dtype="float32")      # 20 秒静音，足够覆盖测试段
+audio = np.linspace(-0.5, 0.5, 16000 * 20, dtype="float32")  # 位置可辨，防止切错段仍通过
 units_rescue = [
     {"start_ms": 1000, "end_ms": 1300, "text": "아."},          # 应确认
     {"start_ms": 3000, "end_ms": 5000, "text": "正常内容"},      # 无外来字符，跳过
@@ -116,10 +122,11 @@ check("无目标不调用识别", c0 == 0 and s0 == 0)
 
 # 扩边后无文字：判为静音
 def empty_infer(paths, resume=None):
+    check("首段扩边截于零且仅送一条", len(paths) == 1 and sf.info(paths[0]).frames == 20800)
     return [{"transcription": ""} for _ in paths]
 
 
-units_silent = [{"start_ms": 1000, "end_ms": 1300, "text": "아."}]
+units_silent = [{"start_ms": 0, "end_ms": 300, "text": "아."}]
 c1, s1 = rescue_short_segments(units_silent, audio, {"pad_ms": 1000, "max_ms": 1500}, empty_infer)
 check("扩边无字判静音", c1 == 0 and s1 == 1 and units_silent[0].get("silent") is True,
       f"{c1}/{s1}")

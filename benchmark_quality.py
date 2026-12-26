@@ -42,6 +42,7 @@ CER 自写：中文按字、英文按词，编辑距离/参考长度。不引入
 """
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -130,15 +131,19 @@ def der_from_segments(ref_segments, hyp_segments, collar=0.25):
     def build(segs):
         ann = Annotation(uri="x")
         for s in segs:
-            spk = str(s["spk"] if s.get("spk") is not None else s.get("spk_name") or "?")
-            start = float(s.get("start_ms", 0)) / 1000.0
-            end = float(s.get("end_ms", 0)) / 1000.0
-            if end > start:
-                ann[Segment(start, end), spk] = spk
+            label = s.get("spk") if s.get("spk") is not None else s.get("spk_name")
+            if label is None or not str(label).strip():
+                raise ValueError("缺少说话人标签")
+            start, end = float(s["start_ms"]) / 1000, float(s["end_ms"]) / 1000
+            if not 0 <= start < end < math.inf:
+                raise ValueError("时间区间无效")
+            ann[Segment(start, end), str(label)] = str(label)
         return ann
 
-    ref = build(ref_segments)
-    hyp = build(hyp_segments)
+    try:
+        ref, hyp = build(ref_segments), build(hyp_segments)
+    except (KeyError, TypeError, ValueError) as exc:
+        return None, {"reason": f"无法计算 DER：{exc}"}
     if not ref:
         return None, {"reason": "参考为空"}
     # collar 是构造参数而非调用参数（pyannote.metrics 4.x）：0.25s 容差让段边界的
@@ -146,6 +151,8 @@ def der_from_segments(ref_segments, hyp_segments, collar=0.25):
     metric = DiarizationErrorRate(collar=collar)
     value = metric(ref, hyp)
     comp = metric[:]
+    if comp["total"] <= 0:
+        return None, {"reason": "扣除边界容差后没有可评分的参考时长"}
     return float(value), {
         "miss_s": round(float(comp["missed detection"]), 2),
         "false_alarm_s": round(float(comp.get("false alarm", 0.0)), 2),
@@ -252,7 +259,7 @@ def check_prediction(payload, engine):
     runtime = payload.get("_runtime") or {}
     if (payload.get("_engine") != engine or not (payload.get("engine") or "").startswith(models[engine])
             or runtime.get("asr") != "inference"
-            or (engine != "cloud" and not runtime.get("device", "").startswith("cuda"))):
+            or (engine != "cloud" and not re.fullmatch(r"cuda(?::[0-9]+)?", runtime.get("device", "")))):
         raise ValueError("实际识别模型、设备或推理状态与评测设置不符")
 
 
@@ -274,9 +281,10 @@ def run_pipeline(media, extra_args, meeting=True):
     response = json.loads(r.stdout)
     item, = response["items"]
     runtime = item["runtime"]
-    if (not response["success"] or Path(item["source"]).resolve() != media.resolve()
-            or response["options"]["engine"] != engine or not response.get("transcript")
-            or not (response.get("gpu_check") or {}).get("device", "").startswith("cuda")):
+    if (response.get("success") is not True or response.get("exit_code") != 0 or item.get("status") != "done"
+            or Path(item["source"]).resolve() != media.resolve() or response["options"]["engine"] != engine
+            or not response.get("transcript") or not re.fullmatch(
+                r"cuda(?::[0-9]+)?", (response.get("gpu_check") or {}).get("device", ""))):
         raise ValueError("本轮素材、引擎、GPU 或逐段结果不匹配")
     payload = dict(response["transcript"], _runtime=runtime, _engine=engine)
     check_prediction(payload, engine)
@@ -364,6 +372,8 @@ def evaluate_one(media: Path, ref_path: Path, hyp_path=None, run=True, extra_arg
                     result["der_detail"] = detail
                 if d is None:
                     missing[field] = detail["reason"]
+                elif not math.isfinite(d) or d < 0:
+                    raise ValueError(f"{field} 不是有效分数")
                 else:
                     result[field] = round(d, 4)
             overlap = overlap_metrics(ref_segs, hyp_segs)
@@ -407,6 +417,31 @@ def aggregate(results):
     return out
 
 
+def valid_strict_report(report):
+    """逐项核对旧报告，防止正常的汇总均值遮住无效样本。"""
+    results, summary = report.get("results"), report.get("summary")
+    if not results or not isinstance(summary, dict):
+        return False
+    metrics = ("cer", "der", "der_nocollar", "cpwer", "duplicate_units", "short_recall")
+    for row in results:
+        if (row.get("error") or row.get("verified") is not True
+                or not row.get("sha256") or not row.get("reference_sha256")
+                or not any(row.get(k) is not None for k in ("cer", "der", "cpwer"))
+                or ("der_detail" in row and (row.get("der") is None or row.get("der_nocollar") is None))):
+            return False
+        for key in metrics:
+            value = row.get(key)
+            if value is not None and (type(value) not in (int, float) or not math.isfinite(value)
+                                      or value < 0 or (key == "short_recall" and value > 1)):
+                return False
+    try:
+        actual = aggregate(results)
+    except (KeyError, TypeError, ValueError, ArithmeticError):
+        return False
+    return all(summary.get(k + "_mean") == actual.get(k + "_mean") for k in metrics) and all(
+        summary[key] == actual[key] for key in actual if key in summary and key.endswith("count"))
+
+
 def compare(old, new):
     """两份报告对比：只报变化量与方向，不替用户判断好坏阈值"""
     def samples(report, metric):
@@ -422,6 +457,8 @@ def compare(old, new):
         a, b = (old.get("summary") or {}).get(key), (new.get("summary") or {}).get(key)
         if a is None or b is None:
             continue
+        if not all(type(value) in (int, float) and math.isfinite(value) and value >= 0 for value in (a, b)):
+            raise ValueError(f"{label} 均值无效，不能比较")
         metric = key.removesuffix("_mean")
         if comparable and samples(old, metric) != samples(new, metric):
             raise ValueError(f"{label} 的素材或标注集合不同，不能比较均值")
@@ -450,7 +487,7 @@ def selftest():
     check("全半角归一", cer("ＡＢＣ", "ABC") == 0.0)
     check("错一字 = 1/6", abs(cer("今天天气很好", "今天天汽很好") - 1 / 6) < 1e-9,
           cer("今天天气很好", "今天天汽很好"))
-    check("多字计入", cer("今天", "今天天气") > 0.9)
+    check("多字计入", cer("今天", "今天天气") == 1.0)
     check("参考为空返回 None", cer("", "任意") is None)
     check("英文按词比较", abs(cer("hello world", "hello word") - 0.5) < 1e-9)
 
@@ -462,15 +499,26 @@ def selftest():
     print("[3] DER（需 pyannote.metrics）")
     segs = [{"start_ms": 0, "end_ms": 3000, "spk": "A"},
             {"start_ms": 3000, "end_ms": 6000, "spk": "B"}]
-    d, detail = der_from_segments(segs, segs)
-    if d is None:
-        print(f"  SKIP DER（{detail.get('reason')}）")
+    try:
+        from pyannote.metrics.diarization import DiarizationErrorRate  # noqa: F401
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"pyannote", "pyannote.core", "pyannote.metrics"}:
+            raise
+        der_checked = False
+        print("  SKIP DER（未安装 pyannote.metrics）")
     else:
-        check("完全相同 DER=0", abs(d) < 1e-6, d)
+        der_checked = True
+        d, detail = der_from_segments(segs, segs)
+        check("完全相同 DER=0", d is not None and abs(d) < 1e-6, detail)
         wrong = [{"start_ms": 0, "end_ms": 3000, "spk": "B"},
                  {"start_ms": 3000, "end_ms": 6000, "spk": "B"}]
         d2, _ = der_from_segments(segs, wrong)
-        check("错标一人 DER>0", d2 is not None and d2 > 0.2, d2)
+        check("错标一人 DER=0.5", d2 is not None and abs(d2 - 0.5) < 1e-6, d2)
+        for changes in ({"spk": None}, {"start_ms": 4000}, {"end_ms": math.inf}):
+            invalid = [dict(segs[0], **changes), segs[1]]
+            check(f"拒绝无效说话人或时间 {changes}", der_from_segments(segs, invalid)[0] is None)
+        tiny = [dict(segs[0], end_ms=100)]
+        check("扣除容差后无参考时长不能判为满分", der_from_segments(tiny, tiny)[0] is None)
         d0, _ = der_from_segments(segs, segs, collar=0.0)
         check("无容差同输入仍为 0", d0 is not None and abs(d0) < 1e-6, d0)
         # 边界抖动 0.1 秒：容差内（0.25s）不计错误，无容差版必须能看见
@@ -503,7 +551,7 @@ def selftest():
     if fails:
         print(f"FAILED ({len(fails)}): {', '.join(fails)}")
         return 1
-    print("SELFTEST PASS")
+    print("SELFTEST PASS" if der_checked else "已执行项通过，SKIP DER")
     return 0
 
 
@@ -587,14 +635,18 @@ def main():
                                   encoding="utf-8")
         print(f"\n报告已写入 {out_path}")
 
+    if args.strict and not valid_strict_report(report):
+        print("严格模式未通过，请检查失败样本、预测来源和指标依赖", file=sys.stderr)
+        return 1
     if args.compare:
         old = json.loads(Path(args.compare).read_text(encoding="utf-8"))
         print(f"\n=== 与 {args.compare} 对比 ===")
-        if any(not r.get("verified") or not r.get("reference_sha256") or r.get("error")
-               for rep in (old, report) for r in (rep.get("results") or [{}])):
+        if args.strict and not valid_strict_report(old):
+            print("旧报告的样本、指标或汇总未通过严格检查", file=sys.stderr)
+            return 1
+        if any(r.get("verified") is not True or not r.get("sha256") or not r.get("reference_sha256")
+               or r.get("error") for rep in (old, report) for r in (rep.get("results") or [{}])):
             print("对比含失败样本或未核验的旧数据，不能确认样本一致", file=sys.stderr)
-            if args.strict:
-                return 1
         try:
             rows = compare(old, report)
         except ValueError as exc:
@@ -602,14 +654,12 @@ def main():
             return 1
         if not rows:
             print("  两份报告没有可对比的指标")
+            if args.strict:
+                return 1
         for row in rows:
             fmt = ".2f" if row["metric"] == "重复单元" else ".2%"
             print(f"  {row['metric']}: {row['before']:{fmt}} → {row['after']:{fmt}} "
                   f"({row['delta']:+{fmt}}) {row['verdict']}")
-    if args.strict and any(r.get("error") or not r.get("verified")
-                           or ("der_detail" in r and r.get("der") is None) for r in results):
-        print("严格模式未通过，请检查失败样本、预测来源和指标依赖", file=sys.stderr)
-        return 1
     return int(summary["failed"] == summary["count"])
 
 

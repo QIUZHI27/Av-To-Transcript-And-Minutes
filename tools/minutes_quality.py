@@ -137,10 +137,7 @@ def selftest() -> int:
 
     skill = _skill_dir()
     if skill is None:
-        print("  SKIP 能定位 meeting-notes-expert（技能未安装，跳过依赖它的断言）")
-        print("  SKIP 校验器可加载")
-        print("  SKIP 导出结构与三态")
-        print("SELFTEST PASS（技能未安装，仅验证了定位逻辑可安全降级）")
+        print("SELFTEST SKIP（未安装独立纪要技能，未运行校验和导出断言）")
         return 0
     ck("能定位 meeting-notes-expert", skill is not None)
     mod = _load_validator()
@@ -165,12 +162,19 @@ def selftest() -> int:
         src.write_text(sample, encoding="utf-8")
         out = Path(td) / "x.json"
         data = export(src, out)
-        ck("导出落盘", out.is_file())
+        ck("落盘内容与导出数据一致", out.is_file() and json.loads(out.read_text(encoding="utf-8")) == data["data"])
         for k in ("basic_info", "sections", "action_items", "decisions"):
-            ck(f"导出含 {k}", k in data["data"])
+            ck(f"导出含 {k}", bool(data["data"].get(k)))
+        ck("任务和责任人准确", [(a["task"], a["owner"]) for a in data["data"]["action_items"]]
+           == [("完成自检", "张三")])
+        ck("决策内容准确", [d["text"] for d in data["data"]["decisions"]] == ["决定采用方案 A。"])
         res = check(src)
-        ck("校验返回三态", res["status"] in ("complete", "degraded", "failed"),
-           res["status"])
+        ck("有效样稿通过校验", res["rc"] == 0 and res["status"] in ("complete", "degraded")
+           and not res["fails"] and bool(res["results"]), res["status"])
+        src.write_text(sample.replace("2026-11-18", "待确认"), encoding="utf-8")
+        bad = check(src)
+        ck("禁用标注触发校验失败", bad["rc"] != 0 and bad["status"] == "failed"
+           and any("禁用标注" in f.get("step", "") for f in bad["fails"]), bad["status"])
 
     print("SELFTEST", "PASS" if not fails else f"FAIL（{len(fails)} 项）")
     return 0 if not fails else 1

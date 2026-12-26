@@ -1,6 +1,7 @@
 # 自测: qwen_asr.py 的纯函数逻辑(切句/时间戳映射/SRT格式/碎段合并/字幕细分)
 # 运行: python scripts/test_qwen_asr_units.py
 import sys, os
+from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from qwen_asr import (split_sentences, char_times, fmt_srt_ts, merge_by_speaker,
@@ -30,7 +31,7 @@ check("无标点=单句", len(r2) == 1 and r2[0][:2] == (0, 4), f"got {r2}")
 # 超长句按软标点细分
 long_text = "第一段内容" * 5 + "，" + "第二段内容" * 5 + "。"
 r3 = split_sentences(long_text, 28)
-check("超长句至少切 2 条", len(r3) >= 2, f"got {len(r3)}")
+check("超长句切开且不丢字", len(r3) >= 2 and "".join(x[2] for x in r3) == long_text, r3)
 # 标点开头
 r4 = split_sentences("。你好。", 28)
 check("前置标点不产生空句", len(r4) == 1 and r4[0][2] == "你好。", f"got {r4}")
@@ -79,7 +80,9 @@ check("无对齐=整段一条", len(subs2) == 1 and subs2[0]["start_ms"] == 0, f
 units_ov = [{"start_ms": 0, "end_ms": 3000, "text": "第一句。第二句。", "spk": None}]
 al_ov = [{"tokens": ["第", "一", "句", "第", "二", "句"], "ts": [[0, 1000], [1000, 1200], [1200, 1400], [1300, 1500], [1500, 1700], [1700, 1900]]}]
 subs3 = subtitle_units(units_ov, al_ov, 28)
-check("重叠收敛(前条 end<=后条 start)", all(subs3[i]["end_ms"] <= subs3[i + 1]["start_ms"] for i in range(len(subs3) - 1)), f"got {subs3}")
+check("重叠收敛且不丢字幕", [s["text"] for s in subs3] == ["第一句。", "第二句。"]
+      and 0 <= subs3[0]["start_ms"] < subs3[0]["end_ms"] <= subs3[1]["start_ms"]
+      < subs3[1]["end_ms"] <= 3000, subs3)
 
 print("[6] 专名纠错 matcher")
 mm = build_matcher({"开饭时间": "开放时间"}, fuzzy=False)
@@ -106,8 +109,12 @@ check("秒->毫秒换算", al[0]["ts"] == [[100, 250], [250, 400]] and al[0]["to
 
 class _BoomModel:
     """模拟 fa-zh 对某条文本抛 sentence_postprocess 的 ValueError"""
+    def __init__(self):
+        self.seen = []
+
     def generate(self, input, data_type):
         wavs, texts = input
+        self.seen.extend(texts)
         if any("炸" in t for t in texts):
             raise ValueError("time_stamp is missing a retained token timestamp")
         return [{"text": " ".join(t), "timestamp": [[0, 100]] * len(t)} for t in texts]
@@ -128,14 +135,19 @@ print("[7b] align_batch 空文本与单条失败隔离")
 # 90 分钟真实素材实测：AED 返回短列表后缺失段补成空文本，送进 fa-zh 必抛
 # ValueError 并中断整批，整份素材无字幕。空文本必须在入口拦掉。
 _echo = _EchoModel()
-_mixed = align_batch(_echo, ["a.wav", "b.wav", "c.wav"], ["你好", "", "世界"])
+with patch("qwen_asr.audio_array", side_effect=lambda path: path):
+    _mixed = align_batch(_echo, ["a.wav", "b.wav", "c.wav"], ["你好", "", "世界"])
 check("空文本不送模型", _echo.seen == ["你好", "世界"], f"got {_echo.seen}")
 check("空文本回填空 ts", _mixed[1] == {"tokens": [], "ts": []}, f"got {_mixed[1]}")
 check("有文本段保留对齐", len(_mixed[0]["ts"]) == 2 and len(_mixed[2]["ts"]) == 2, f"got {_mixed}")
 # 单条失败只影响该条：坏条退空 ts 走跨度均分，其它条照常产出
-_boom = align_batch(_BoomModel(), ["a.wav", "b.wav", "c.wav"], ["你好", "炸了", "世界"])
+_model = _BoomModel()
+with patch("qwen_asr.audio_array", side_effect=lambda path: path):
+    _boom = align_batch(_model, ["a.wav", "b.wav", "c.wav"], ["你好", "炸了", "世界"])
+check("坏条确实送进模型并继续处理后续条目", _model.seen == ["你好", "炸了", "世界"], _model.seen)
 check("坏条不中断整批", _boom[1] == {"tokens": [], "ts": []}, f"got {_boom[1]}")
-check("好条仍产出对齐", len(_boom[0]["ts"]) == 2 and len(_boom[2]["ts"]) == 2, f"got {_boom}")
+check("好条仍按序产出对齐", _boom == _mixed and _boom[0]["tokens"] == list("你好")
+      and _boom[2]["tokens"] == list("世界"), _boom)
 check("返回条数与输入等长", len(_boom) == 3, f"got {len(_boom)}")
 
 print("[8] merge_short_segments 碎段并入邻近段")
@@ -149,7 +161,7 @@ check("min_seg=0 关闭", merge_short_segments([[0, 100], [200, 300]], 0, 500) =
 
 print("[9] split_long_segments 超长段等分")
 sl1 = split_long_segments([[0, 130000]], 60000)
-check("130s 切 3 段", len(sl1) == 3 and sl1[0][0] == 0 and sl1[-1][1] == 130000, f"got {sl1}")
+check("130s 等分为连续 3 段", sl1 == [(0, 43333), (43333, 86667), (86667, 130000)], sl1)
 check("每段<=60s", all(e - s <= 60001 for s, e in sl1), f"got {sl1}")
 sl2 = split_long_segments([[0, 30000]], 60000)
 check("短段不动", sl2 == [(0, 30000)], f"got {sl2}")
@@ -188,27 +200,36 @@ import shutil, subprocess as sp, tempfile
 from pathlib import Path as _P
 import soundfile as sf
 from qwen_asr import ensure_libsndfile_readable
+aac_checked = False
 tmpd = _P(tempfile.mkdtemp(prefix="asr_fmt_test_"))
 try:
     wav = tmpd / "t.wav"
     sf.write(str(wav), np.zeros(1600, dtype="float32"), 16000)
     check("wav 可读原样返回", ensure_libsndfile_readable(str(wav), log=lambda m: None) == str(wav))
     if shutil.which("ffmpeg"):
-        m4a = tmpd / "t.m4a"
-        r = sp.run(["ffmpeg", "-y", "-v", "error", "-i", str(wav), "-c:a", "aac", str(m4a)],
-                   capture_output=True)
-        if r.returncode == 0 and m4a.is_file():
-            native = True
-            try:
-                sf.info(str(m4a))
-            except Exception:
-                native = False
-            out = ensure_libsndfile_readable(str(m4a), log=lambda m: None)
-            if native:
-                check("m4a 原生可读则原样返回", out == str(m4a), f"out={out!r}")
-            else:
-                check("m4a 转出可读 wav",
-                      out != str(m4a) and out and sf.info(out).duration > 0, f"out={out!r}")
+        encoders = sp.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", check=True, timeout=30)
+        if any(line.split()[1:2] == ["aac"] for line in encoders.stdout.splitlines()):
+            m4a = tmpd / "t.m4a"
+            r = sp.run(["ffmpeg", "-y", "-v", "error", "-i", str(wav), "-c:a", "aac", str(m4a)],
+                       capture_output=True, timeout=30)
+            aac_checked = True
+            check("AAC 编码成功且有产物", r.returncode == 0 and m4a.is_file()
+                  and m4a.stat().st_size > 0, r.stderr[-400:])
+            if r.returncode == 0 and m4a.is_file():
+                try:
+                    sf.info(str(m4a))
+                except RuntimeError:
+                    native = False
+                else:
+                    native = True
+                out = ensure_libsndfile_readable(str(m4a), log=lambda m: None, tmp_dir=tmpd)
+                if native:
+                    check("m4a 原生可读则原样返回", out == str(m4a), f"out={out!r}")
+                else:
+                    check("m4a 转出可读单声道 16k wav", bool(out) and _P(out).parent == tmpd
+                          and _P(out).suffix == ".wav" and sf.info(out).frames > 0
+                          and sf.info(out).samplerate == 16000 and sf.info(out).channels == 1, out)
         else:
             print("  SKIP ffmpeg 无 aac 编码器")
     else:
@@ -271,4 +292,4 @@ print()
 if fails:
     print(f"FAILED: {len(fails)} 项 -> {fails}")
     sys.exit(1)
-print("ALL PASS")
+print("ALL PASS" if aac_checked else "已执行项通过，SKIP AAC 容器对照")

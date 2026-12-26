@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -24,6 +26,26 @@ class Workflow(unittest.TestCase):
         self.out = self.root / "out"
         self.folder = self.out / "录音"
         self.md = self.folder / "会议原文-录音.md"
+
+    def test_e2e_requires_exact_status_and_source(self):
+        import test_pipeline_e2e as e2e
+        item = dict(status="skip", source=str(self.src), work_dir=str(self.folder), runtime={})
+        summary = dict(completed=0, skipped=1, failed=0, redocx=0, resrt=0, novoice=0, no_audio_track=0)
+        report = dict(success=True, exit_code=0, items=[item], summary=summary, options={"engine": "qwen"},
+                      gpu_check={"device": "cuda:0"})
+        for rc, changes, expected in (
+            (0, {}, True), (1, {}, False),
+            (0, {"summary": dict(summary, skipped=10)}, False),
+            (0, {"summary": dict(summary, failed=1)}, False),
+            (0, {"items": [dict(item, source="other.wav")]}, False),
+            (0, {"items": [dict(item, status="done")]}, False),
+            (0, {"items": [dict(item, runtime={"asr": "inference"})]}, False),
+        ):
+            proc = subprocess.CompletedProcess([], rc, json.dumps(dict(report, **changes)), "跳过 1")
+            with self.subTest(rc=rc, changes=changes), patch.object(e2e, "fails", []), \
+                    patch.object(e2e.subprocess, "run", return_value=proc), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(e2e.run_pipeline(self.src, self.out, "重跑", skip=True), expected)
+                self.assertEqual(not e2e.fails, expected)
 
     def test_source_ownership(self):
         other = self.root / "B" / self.src.name

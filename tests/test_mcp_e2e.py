@@ -46,10 +46,22 @@ def check(name, cond, detail=""):
         print(f"  FAIL {name}" + (f"  <<{detail}>>" if detail else ""))
 
 
+def tool_payload(result):
+    """成功调用必须有结构化内容，并与文本 JSON 一致。"""
+    if attr(result, "isError", "is_error"):
+        raise AssertionError(f"意外的工具错误：{result.content}")
+    payload = json.loads(result.content[0].text)
+    if not isinstance(payload, dict) or attr(result, "structuredContent", "structured_content") != payload:
+        raise AssertionError("工具响应缺少结构化结果或与文本不一致")
+    return payload
+
+
 async def check_minutes_formats(session, folder):
+    global skipped
     sys.path.insert(0, str(ROOT / "tools"))
     import minutes_quality
     if not minutes_quality._skill_dir():
+        skipped += 1
         print("  SKIP 原文格式对照（未安装独立纪要技能）")
         return
     from word_layout import render_word
@@ -64,11 +76,16 @@ async def check_minutes_formats(session, folder):
     for path in (source, source.with_suffix(".docx")):
         args = {"minutes":str(minutes), "source":str(path)}
         res = await session.call_tool("eval_minutes", dict(args, gate=True))
-        report = json.loads(res.content[0].text)
-        check(f"{path.suffix} 原文门禁通过", report["exit_code"] == 0 and not report["failed_checks"])
+        report = tool_payload(res)
+        check(f"{path.suffix} 原文门禁通过", report["verdict"] == "pass"
+              and report["exit_code"] == 0 and not report["failed_checks"])
         scores.append([report["metrics"][key] for key in ("fact_coverage", "owner_groundedness")])
-        res = await session.call_tool("export_minutes", dict(args, out=str(folder / f"{path.suffix}.json")))
-        check(f"{path.suffix} 原文结构化导出成功", json.loads(res.content[0].text)["exported"])
+        target = folder / f"{path.suffix}.json"
+        res = await session.call_tool("export_minutes", dict(args, out=str(target)))
+        exported = tool_payload(res)
+        check(f"{path.suffix} 原文结构化导出成功", exported["exported"] is True and exported["exit_code"] == 0
+              and Path(exported["json_path"]) == target and target.is_file()
+              and "会议内容" in json.loads(target.read_text(encoding="utf-8"))["sections"])
     check("两种格式的数字、责任人均已核对", scores == [[1, 1], [1, 1]], str(scores))
 
 
@@ -82,9 +99,6 @@ async def run_session():
     except ImportError:
         from mcp.client import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
-
-    params = StdioServerParameters(command=sys.executable, args=[str(SERVER)],
-                                   cwd=str(ROOT))
 
     with tempfile.TemporaryDirectory() as td:
         jobs = Path(td) / "jobs"
@@ -118,9 +132,11 @@ async def run_session():
                 # 1. 工具发现
                 tools = await session.list_tools()
                 names = {t.name for t in tools.tools}
-                check("发现 10 个工具", len(tools.tools) == 10, str(len(tools.tools)))
-                check("纪要工具可见",
-                      {"export_minutes", "eval_minutes"} <= names, str(sorted(names)))
+                expected = {"transcribe_start", "transcribe_status", "transcribe_result",
+                            "transcribe_cancel", "transcribe_list", "search_meetings", "index_meetings",
+                            "render_timeline", "export_minutes", "eval_minutes"}
+                check("精确发现 10 个不同的工具", names == expected and len(tools.tools) == len(expected),
+                      str(sorted(names)))
                 await check_minutes_formats(session, Path(td))
 
                 # 2. 客户端视角看 schema：每个工具都要有 outputSchema，参数要是对象
@@ -129,80 +145,80 @@ async def run_session():
                 no_ann = [t.name for t in tools.tools if not t.annotations]
                 check("客户端看到 annotations", not no_ann, str(no_ann))
                 ts = next(t for t in tools.tools if t.name == "transcribe_start")
-                check("客户端看到 options 具名字段",
-                      "TranscribeOptions" in json.dumps(attr(ts, "inputSchema", "input_schema")), "")
+                schema = attr(ts, "inputSchema", "input_schema")
+                options = schema.get("$defs", {}).get("TranscribeOptions", {})
+                check("客户端看到 options 具名字段", "options" in schema["properties"]
+                      and {"require_gpu", "asr_engine", "meeting"} <= set(options.get("properties", {})))
 
                 # 3. 真实调用只读工具
                 r = await session.call_tool("transcribe_list", {"limit": 5})
-                payload = json.loads(r.content[0].text)
-                check("transcribe_list 可调用", payload.get("count") == 1, str(payload))
-                check("列表含预置任务", payload["jobs"][0]["job_id"] == "jobdemo")
+                payload = tool_payload(r)
+                check("列表仅有预置任务", payload.get("count") == 1
+                      and [j["job_id"] for j in payload["jobs"]] == ["jobdemo"], str(payload))
 
                 # 4. 分页语义经协议验证
                 r2 = await session.call_tool("transcribe_result",
                                              {"job_id": "jobdemo", "offset": 0, "limit": 10})
-                p2 = json.loads(r2.content[0].text)
+                p2 = tool_payload(r2)
                 check("分页首页 has_more", p2.get("has_more") is True, str(p2.get("has_more")))
                 check("分页首页 next_offset", p2.get("next_offset") == 10, str(p2.get("next_offset")))
                 check("分页提示不可截断", "未拉完" in p2.get("note", "") or
                       "还有" in p2.get("note", ""), p2.get("note", ""))
-                check("结构化结果同时有 structuredContent 或文本",
-                      bool(attr(r2, "structuredContent", "structured_content")) or bool(r2.content), "")
-
+                check("首页数据完整且顺序正确", p2["offset"] == 0 and p2["total"] == len(lines)
+                      and p2["segments"] == lines[:10])
+                mid = tool_payload(await session.call_tool(
+                    "transcribe_result", {"job_id": "jobdemo", "offset": p2["next_offset"], "limit": 10}))
+                check("中间页对接下一页", mid["offset"] == 10 and mid["has_more"] is True
+                      and mid["next_offset"] == 20 and mid["segments"] == lines[10:20])
                 r3 = await session.call_tool("transcribe_result",
-                                             {"job_id": "jobdemo", "offset": 20, "limit": 10})
-                p3 = json.loads(r3.content[0].text)
-                check("分页末页 has_more 为假", p3.get("has_more") is False, str(p3.get("has_more")))
+                                             {"job_id": "jobdemo", "offset": mid["next_offset"], "limit": 10})
+                p3 = tool_payload(r3)
+                check("末页结束且三页无丢失、重复", p3.get("has_more") is False and p3.get("next_offset") is None
+                      and p3["offset"] == 20 and p2["segments"] + mid["segments"] + p3["segments"] == lines)
                 check("末尾提示可总结", "可以基于" in p3.get("note", ""), p3.get("note", ""))
 
                 # 5. 状态查询（含 wait_seconds 参数被接受）
                 r4 = await session.call_tool("transcribe_status",
                                              {"job_id": "jobdemo", "wait_seconds": 5})
-                p4 = json.loads(r4.content[0].text)
-                check("状态查询返回 completed", p4.get("status") == "completed", str(p4))
-                check("状态回报等待时长", "waited_seconds" in p4, str(p4.keys()))
+                p4 = tool_payload(r4)
+                check("状态查询返回预置终态", p4.get("job_id") == "jobdemo" and p4.get("status") == "completed"
+                      and p4["exit_code"] == 0 and 0 <= p4["waited_seconds"] < 5, str(p4))
 
-                # 6. 错误路径：未知任务应以协议错误传出，而不是返回空壳
-                err = None
-                try:
-                    e = await session.call_tool("transcribe_status", {"job_id": "does-not-exist"})
-                    err = "no-raise"
-                    if attr(e, "isError", "is_error"):
-                        err = "isError"
-                except Exception as ex:
-                    err = type(ex).__name__
-                check("未知任务以错误传出", err != "no-raise", str(err))
+                # SDK 2.x 隐藏服务端异常详情。真实连接错误和超时必须由外层判失败。
+                error = await session.call_tool("transcribe_status", {"job_id": "does-not-exist"})
+                check("未知任务返回协议错误", attr(error, "isError", "is_error") is True
+                      and any("transcribe_status" in getattr(c, "text", "") for c in error.content), error.content)
 
                 # 7. 资源模板
                 resources = await session.list_resource_templates()
                 tpls = attr(resources, "resourceTemplates", "resource_templates")
-                uris = " ".join(str(attr(t, "uriTemplate", "uri_template")) for t in tpls)
-                check("三个资源模板可见", len(tpls) == 3, str(len(tpls)))
-                check("模板含 transcript", "transcript" in uris, uris)
+                uris = {str(attr(t, "uriTemplate", "uri_template")) for t in tpls}
+                check("三个资源模板路径完整", len(tpls) == 3 and uris == {
+                    f"meeting://{{stem}}/{suffix}" for suffix in ("transcript", "minutes", "timeline")}, uris)
 
                 # 8. 真读一个资源
                 try:
                     rr = await session.read_resource("meeting://demo/transcript")
                     text = rr.contents[0].text if rr.contents else ""
-                    check("资源可读取", "演示稿" in text, text[:60])
+                    check("资源正文来自预置任务", text.strip() == "# 演示稿\n\n第0句内容", text[:60])
                 except Exception as ex:
                     check("资源可读取", False, f"{type(ex).__name__}: {ex}")
 
-                # 9. 提示能力（FastMCP 未注册 prompt 时不应报错）
-                try:
-                    await session.list_prompts()
-                    check("list_prompts 不报错", True)
-                except Exception as ex:
-                    check("list_prompts 不报错", False, str(ex))
+                # 9. 服务未注册 prompt，客户端应取得明确的空列表。
+                prompts = await session.list_prompts()
+                check("未注册提示时返回空列表", prompts.prompts == [], prompts.prompts)
 
 
 def main():
+    global passed, failed, skipped
+    passed = failed = skipped = 0
     try:
         import mcp  # noqa: F401
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "mcp":
+            raise
         print("SKIP：未安装 mcp SDK（uv sync --extra mcp）")
         return 0
-    from mcp import ClientSession  # noqa: F401
 
     print("[E2E] MCP stdio 握手与工具调用")
     # 环境自检：SDK 与 pydantic 任一缺失都直接报出来，别让它以
@@ -233,8 +249,8 @@ def main():
                     type(sub), sub, sub.__traceback__))
         check("会话正常结束", False, detail[-700:].replace("\n", " ⏎ "))
 
-    print(f"\n合计 {passed + failed}，PASS {passed}，FAIL {failed}")
-    return 0 if failed == 0 else 1
+    print(f"\n合计 {passed + failed}，PASS {passed}，FAIL {failed}，SKIP {skipped} 组")
+    return 0 if passed and failed == 0 else 1
 
 
 if __name__ == "__main__":

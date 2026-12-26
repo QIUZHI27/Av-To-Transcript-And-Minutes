@@ -43,7 +43,7 @@ def test_merge_spans():
     check("重叠合并", q._merge_spans([(0, 10), (5, 15), (30, 40), (38, 50)]) == [(0, 15), (30, 50)])
     check("空输入", q._merge_spans([]) == [])
     check("完全包含", q._merge_spans([(0, 100), (10, 20)]) == [(0, 100)])
-    check("相邻不合并（gap=0）", q._merge_spans([(0, 10), (10, 20)]) == [(0, 20)])
+    check("相邻区间合并（gap=0）", q._merge_spans([(0, 10), (10, 20)]) == [(0, 20)])
 
 
 def test_split_without_audio():
@@ -51,22 +51,19 @@ def test_split_without_audio():
     out = q.split_long_segments([(0, 120000)], 60000)
     check("两段等分", out == [(0, 60000), (60000, 120000)], out)
     out3 = q.split_long_segments([(0, 130000)], 60000)
-    check("三段等分", len(out3) == 3, out3)
+    check("三段等分且连续", out3 == [(0, 43333), (43333, 86667), (86667, 130000)], out3)
     check("max_ms<=0 原样返回", q.split_long_segments([(0, 120000)], 0) == [(0, 120000)])
 
 
 def test_quiet_snap():
     print("[3] 有音频时切点吸附到静音窗")
-    y = make_speech()
-    out = q.split_long_segments([(0, 120000)], 60000, audio=y, sr=SR)
-    check("切成两段", len(out) == 2, out)
-    if len(out) == 2:
-        # 静音在 58–59s，理想切点 60s，搜索窗 ±1.35s 应能覆盖到 58.5s 附近
-        cut = out[0][1]
-        check("切点毫秒量级（非采样索引）", cut <= 120000, f"cut={cut}")
-        check("切点落入静音窗附近", 57000 <= cut <= 61000, f"cut={cut}")
-    check("首端保真", out[0][0] == 0, out)
-    check("尾端保真", out[-1][1] == 120000, out)
+    # 静音窗既不含等分点 60s，也不含搜索窗口首帧，防止忽略音量仍通过。
+    for lo, hi in ((59.0, 59.5), (60.5, 61.0)):
+        y = make_speech(quiet_s=(lo, hi))
+        out = q.split_long_segments([(0, 120000)], 60000, audio=y, sr=SR)
+        check(f"切点吸附到 {lo}–{hi}s 静音窗，首尾连续", len(out) == 2
+              and out[0][0] == 0 and out[-1][1] == 120000
+              and out[0][1] == out[1][0] and lo * 1000 <= out[0][1] <= hi * 1000, out)
 
 
 def test_no_zero_length():
@@ -74,8 +71,9 @@ def test_no_zero_length():
     y = make_speech()
     for max_ms in (5000, 7000, 15000, 30000, 45000, 60000, 100000, 119000):
         out = q.split_long_segments([(0, 120000)], max_ms, audio=y, sr=SR)
-        ok_len = all(b > a for a, b in out)
-        ok_edge = out[0][0] == 0 and out[-1][1] == 120000
+        ok_len = len(out) == (120000 + max_ms - 1) // max_ms and all(b > a for a, b in out)
+        ok_edge = (bool(out) and out[0][0] == 0 and out[-1][1] == 120000
+                   and all(left[1] == right[0] for left, right in zip(out, out[1:])))
         # 吸附最多把切点推 ±45% step，单段理论上不超过 1.45 倍上限
         ok_cap = all((b - a) <= max_ms * 1.5 + 1000 for a, b in out)
         check(f"max_ms={max_ms}", ok_len and ok_edge and ok_cap,
@@ -84,10 +82,11 @@ def test_no_zero_length():
 
 def test_continuous_segments():
     print("[5] 多段输入各自独立切分")
-    y = make_speech()
+    y = make_speech(total_s=130)
     out = q.split_long_segments([(0, 70000), (70000, 130000)], 60000, audio=y, sr=SR)
-    check("覆盖完整区间", out[0][0] == 0 and out[-1][1] == 130000, out)
-    check("无零长段", all(b > a for a, b in out), out)
+    check("完整覆盖且保留原始分界", len(out) == 3 and out[0][0] == 0
+          and out[0][1] == out[1][0] and out[1][1] == 70000 and out[2] == (70000, 130000), out)
+    check("无零长段", bool(out) and all(b > a for a, b in out), out)
 
 
 def test_centroid():
@@ -97,13 +96,16 @@ def test_centroid():
     c = q.centroid_by_label(embs, [0, 0, 1])
     check("标签齐全", set(c.keys()) == {0, 1}, c.keys())
     check("质心归一化", all(abs(float(np.linalg.norm(v)) - 1.0) < 1e-5 for v in c.values()))
-    check("同簇质心偏向多数成员", float(c[0][0]) > 0.99, c[0])
+    mean = embs[:2].mean(axis=0)
+    check("同簇取归一化均值，单成员簇保留方向",
+          np.allclose(c[0], mean / np.linalg.norm(mean)) and np.allclose(c[1], embs[2]), c)
     # 负标签（无向量的短段）应被忽略
     c2 = q.centroid_by_label(embs, [0, 0, -1])
     check("负标签被忽略", set(c2.keys()) == {0}, c2.keys())
 
 
 def main():
+    fails.clear()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     test_merge_spans()

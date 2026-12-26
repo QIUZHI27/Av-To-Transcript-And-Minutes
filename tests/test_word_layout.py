@@ -85,7 +85,8 @@ class WordLayout(unittest.TestCase):
 
     def test_structured_summary_and_cleanup(self):
         old = self.source.read_bytes()
-        original, summary = docx_delivery.deliver(self.out, self.original, self.source)
+        with patch("minutes_quality._skill_dir", return_value=None):
+            original, summary = docx_delivery.deliver(self.out, self.original, self.source)
         self.assertEqual({original, summary}, set(self.out.iterdir()))
         self.assertEqual(summary.name, "总结-示例.docx")
         self.assertEqual(self.source.read_bytes(), old)
@@ -113,7 +114,7 @@ class WordLayout(unittest.TestCase):
         for content in (" \n", "|甲|乙|\n|---|---|\n|少一列|"):
             self.source.write_text(content, encoding="utf-8")
             renderer = Mock()
-            with self.assertRaises(ValueError):
+            with patch("minutes_quality._skill_dir", return_value=None), self.assertRaises(ValueError):
                 docx_delivery.deliver(self.out, renderer, self.source)
             renderer.assert_not_called()
             self.assertFalse(list(self.out.iterdir()))
@@ -134,7 +135,7 @@ class WordLayout(unittest.TestCase):
         old = self.out / "总结-示例.docx"
         old.write_bytes(b"keep")
         subprocess.run([sys.executable, word_layout.__file__, self.source, "-o", self.out],
-                       check=True, capture_output=True)
+                       check=True, capture_output=True, timeout=30)
         new = self.out / "总结-示例（2）.docx"
         self.assertEqual({old, new}, set(self.out.iterdir()))
         self.assertEqual(old.read_bytes(), b"keep")
@@ -143,12 +144,19 @@ class WordLayout(unittest.TestCase):
     def test_cli_rejects_wrong_mode_type_and_multiple_companions(self):
         src = self.root / "录音.wav"
         src.touch()
-        for args in (["--companion-md", self.source],
-                     ["--docx-only", "--companion-docx", self.source],
-                     ["--docx-only", "--companion-md", self.source, "--companion-docx", "x.docx"]):
-            result = subprocess.run([sys.executable, ROOT / "av_to_transcript_and_minutes.py",
-                                     src, *args], capture_output=True)
-            self.assertIn(result.returncode, (2, 30))
+        other = self.original(self.root)
+        for args, code, message in (
+            (["--companion-md", self.source], 30, "附稿需要 --docx-only"),
+            (["--docx-only", "--companion-docx", self.source], 2, "请指定有效的 .docx 附稿文件"),
+            (["--docx-only", "--companion-md", self.source, "--companion-docx", other], 2, "--companion-md"),
+        ):
+            with self.subTest(args=args):
+                result = subprocess.run([sys.executable, "-X", "utf8", ROOT / "av_to_transcript_and_minutes.py",
+                                         src, *args], capture_output=True, encoding="utf-8", timeout=30)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(message, result.stderr)
+                if other in args:
+                    self.assertIn("--companion-docx", result.stderr)
 
 
 if __name__ == "__main__":

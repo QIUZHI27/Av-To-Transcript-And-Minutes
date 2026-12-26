@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  # 离线测试仅需 numpy / scipy，不加载识别模型。
+  # 离线测试读写合成 WAV，不加载识别模型。
   offline:
     runs-on: ubuntu-latest
     strategy:
@@ -19,13 +19,15 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: 安装最小依赖
-        run: pip install numpy scipy
+        run: pip install numpy scipy soundfile
       - name: 语法检查（全部脚本）
-        run: python -m py_compile av_to_transcript_and_minutes.py test_pipeline_e2e.py benchmark_quality.py scripts/make_fixtures.py scripts/meeting_launcher.py tests/test_meeting_regressions.py tests/test_quality_baseline.py tests/test_tools_units.py tests/test_mcp_e2e.py tools/*.py skills/funasr-transcribe/scripts/*.py
+        run: python -m py_compile *.py scripts/*.py tests/*.py tools/*.py skills/funasr-transcribe/scripts/*.py
       - name: 转写渲染、多人评分、批量选择和抢话校对（独立纪要技能缺席项单列）
         run: python tests/test_meeting_regressions.py -v
-      - name: tools 工具单测（清单/MCP 参数/索引/泳道图，零依赖）
+      - name: 工具单测（独立技能和可选依赖缺席项单列）
         run: python tests/test_tools_units.py
+      - name: 缓存淘汰与保留文件自检
+        run: python tools/prune_cache.py --selftest
       - name: 素材隔离与出稿缓存回归
         run: python tests/test_workflow.py
       - name: 索引与文件隔离回归
@@ -44,7 +46,7 @@ jobs:
         run: python skills/funasr-transcribe/scripts/test_pyannote_cuda.py
       - name: VAD 自动选择 / 字幕硬切 / 阅读速度 / RTTM / 发言概览单测（零依赖）
         run: python skills/funasr-transcribe/scripts/test_v25_upgrade_units.py
-      - name: pyannote 分块与重叠区间单测（无 pyannote 时自动跳过）
+      - name: pyannote 分块与重叠区间（仅 API 对照需要 pyannote.core）
         run: python skills/funasr-transcribe/scripts/test_pyannote_chunking.py
       - name: 基准脚本自检（CER/编辑距离；DER 需 pyannote.metrics，缺则跳过）
         run: python benchmark_quality.py --selftest
@@ -55,12 +57,7 @@ jobs:
       - name: 两仓共享规则机检自检（零依赖）
         run: python scripts/check_shared_rules.py --selftest
 
-  # 纪要技能job：装 python-docx + jsonschema，跑本仓纪要工具自检。
-  # 2026-10-22 新增——此前 meeting-notes-expert 的脚本完全不在 CI 覆盖面内，
-  # 其 docx 校验缺陷（只认字面 ##）因此长期未被发现。
-  # 2026-11-22：技能已拆为独立私有仓库（ADC1920/meeting-notes-expert），本仓不再携带副本。
-  # 技能自身的 selftest 不在本仓 CI 里跑——它在独立仓库自己的 CI 跑更合适；
-  # 本 job 只验证「本仓工具在技能缺席时能正常运行」这一件事，那才是本仓的责任边界。
+  # 独立纪要技能另有 CI。这里验证本仓 Word 工具和缺少外部技能时的行为。
   skill-minutes:
     runs-on: ubuntu-latest
     strategy:
@@ -75,6 +72,10 @@ jobs:
         run: pip install python-docx
       - name: Word 原文与附稿排版交付
         run: python tests/test_word_layout.py
+      - name: 交付清洗和纪要去重自检
+        run: |
+          python tools/strip_minutes_sources.py --selftest
+          python tools/check_minutes_dup.py --selftest
       - name: 纪要导出与校验工具自检
         run: python tools/minutes_quality.py --selftest
       - name: 纪要质量评测基准自检
@@ -98,13 +99,15 @@ jobs:
         with:
           python-version: "3.12"
       - name: 安装 MCP SDK（${{ matrix.mcp-version }}）
-        run: pip install "${{ matrix.mcp-version }}" "filelock>=3.32.3,<5"
+        run: pip install "${{ matrix.mcp-version }}" "filelock>=3.32.3,<5" numpy python-docx
+      - name: 两版 SDK 的参数、资源、分页和错误响应
+        run: python tests/test_tools_units.py
       - name: MCP 任务调度与取消回归
         run: python tests/test_backend.py
       - name: MCP stdio 握手与工具调用
         run: python tests/test_mcp_e2e.py
 
-  # 引擎单测job：装 funasr（Linux 上自动带 CPU torch）+ soundfile，跑 51 项纯函数单测
+  # 引擎纯函数单测，不运行模型推理。
   engine-units:
     runs-on: ubuntu-latest
     steps:
@@ -119,10 +122,8 @@ jobs:
       - name: 引擎单元测试（切句/时间戳/碎段合并/字幕细分/词典合并等）
         run: python skills/funasr-transcribe/scripts/test_qwen_asr_units.py
 
-  # 质量基线：DER/CER/重叠检测。需要 Windows TTS 造素材 + GPU 跑模型，
-  # Linux runner 上 make_fixtures 会自己识别环境并跳过（退出码 0），
-  # 所以本 job 在 CI 里的作用是"入口存在且脚本可导入"，真正的质量门槛在本机跑。
-  # 需要 CI 也验质量时，改成自托管 Windows runner 并预先放好 fixtures。
+  # Linux 用合成标注跑真实评分，显式覆盖缺素材的跳过和严格失败。
+  # 完整音频质量门槛另在本机用 Windows 素材和 GPU 实测。
   quality-baseline:
     runs-on: ubuntu-latest
     steps:
@@ -130,7 +131,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: 素材生成脚本环境自检（非 Windows 应报告不可用且不失败）
-        run: python scripts/make_fixtures.py --check
-      - name: 质量基线（缺素材自动跳过，不判失败）
-        run: python tests/test_quality_baseline.py --no-generate
+      - name: 安装评分依赖
+        run: pip install "pyannote.metrics>=4,<5"
+      - name: CER、DER、多人评分和素材失败路径
+        run: |
+          python benchmark_quality.py --selftest
+          python tests/test_meeting_regressions.py Benchmark -v
+          python skills/funasr-transcribe/scripts/test_pyannote_chunking.py
+      - name: 检查素材生成入口和无素材时的提示
+        run: |
+          python scripts/make_fixtures.py --check
+          python tests/test_quality_baseline.py --no-generate
