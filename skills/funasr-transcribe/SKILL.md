@@ -6,12 +6,12 @@ description: "本地音视频转文字（离线、无需 API 密钥）：录音/
 # FunASR / Qwen3-ASR 本地语音转写
 
 > **会议交付**　转写原文保留字面内容。常规会议纪要使用 `meeting-notes-expert` v1.29.0 起的办公规范第二版，保留七项信息、六节结构和六列待办表。用该技能的 `scripts/word.py create 底稿.md --kind minutes -o 纪要.docx` 出稿，或在转写项目根目录运行 `python tools/word_layout.py 底稿.md -o 交付目录`。总结沿用听脑风格。
-> 脚本真源在本仓库根 `av_to_transcript_and_minutes.py` 与 `skills/funasr-transcribe/scripts/`（2026-11-02 自 `Daily Use/publish/av-to-transcript-and-minutes` 整体移入项目根）。
 >
-> **本机（2026-11-02 起）只走云端识别**：识别环节统一用阿里云百炼 `--engine cloud`，不加载本地 ASR 大模型。本机默认值由环境变量 `ASR_ENGINE=cloud` 提供（管线 `--asr-engine` 默认读它），密钥走 `DASHSCOPE_API_KEY`。**本地仍保留说话人分离**（fsmn-vad 切段 + cam++ 声纹聚类，依赖 torch/funasr/sklearn），会议与访谈原文必须靠它出说话人标签。依赖装在项目内 `.venv`（Python 3.12，uv 管理）。
-> 注意：本机未装 pyannote / demucs；`--meeting` 走 campp 分离，人声分离环节需另装 demucs 或加 `--no-separate`。
-
-把录音、视频转成文字的本地工具箱，完全离线、无需 API 密钥。依赖装在项目内 `.venv`，实际版本以 `.venv/Scripts/python.exe -c "import torch,funasr,transformers;print(torch.__version__,funasr.__version__,transformers.__version__)"` 为准（2026-11-12 实测 torch 2.14.1+cu130、funasr 1.4.19、transformers 5.22.1）。模型缓存在 `~/.cache/modelscope/models/`。本地模型推理走 GPU（RTX 4060 8GB，torch cu130 版，`--device` 未显式指定时自动选 `cuda:0`）。
+> **运行环境**　在转写项目根目录使用项目虚拟环境。管线入口是 `av_to_transcript_and_minutes.py`，引擎脚本在 `skills/funasr-transcribe/scripts/`。安装步骤见 [安装说明](https://github.com/QIUZHI27/Av-To-Transcript-And-Minutes#快速开始)。
+>
+> **选择识别引擎**　命令行优先采用 `--asr-engine`，其次读取 `ASR_ENGINE`，未指定时使用本地 Qwen。Windows 的 `会议转写.cmd` 固定使用本地 Qwen 和 CUDA。首次使用本地模型需要下载权重，模型就绪后可离线识别。
+>
+> 云端模式会把音频发给服务商。仅在材料允许上传且已配置 `DASHSCOPE_API_KEY` 时使用。需要确保在本地识别时，显式传入 `--asr-engine qwen`。
 
 ## 快速决策（按需求选脚本）
 
@@ -24,12 +24,12 @@ description: "本地音视频转文字（离线、无需 API 密钥）：录音/
 | 要字幕文件（SRT，可带说话人标签） | 加 `--srt`（fa-zh 强制对齐，字级时间戳） |
 | 专有名词/人名总听错 | 加 `--replace "错词=>对词"`（确定性替换） |
 | 录音嘈杂/带背景音乐 | 加 `--denoise`（ZipEnhancer 前处理，见约束 5） |
-| **免显存云端引擎（付费,准确率更高）** | `python .../qwen_asr.py <音频> --engine cloud` （默认 qwen-audio-3.1-asr-message,整文件直出时间戳;需 DASHSCOPE_API_KEY;详见下方 cloud 引擎节） |
+| 可选云端识别 | `python scripts/qwen_asr.py <音频> --engine cloud`（在技能目录执行，服务可能收费，详见云端配置） |
 | 只要 FunASR 原生通道（对照/低显存兜底） | `python <技能目录>/scripts/transcribe.py <音频文件>` |
 | 给无标点的转写文本补标点 | 见 references/advanced.md 的 ct-punc 节 |
 | 分析录音/某段音频的情绪 | 见 references/advanced.md 的 emotion2vec 节 |
 
-`<技能目录>` = 本 SKILL.md 所在目录。脚本直接用 `python` 跑，无需安装任何东西。
+`<技能目录>` 指本文件所在目录。使用项目虚拟环境的 Python 解释器。下文直接调用 `qwen_asr.py` 的命令在 `<技能目录>/scripts/` 下执行。
 
 ## 主力脚本 qwen_asr.py（双引擎，Qwen3-ASR 默认 / FireRedASR2-AED 可选）
 
@@ -65,7 +65,7 @@ python qwen_asr.py 嘈杂.m4a --denoise              # 含 BGM/强噪前处理
 python qwen_asr.py 录音.m4a --vad firered           # 强制 FireRedVAD 切段（默认 auto：分离链路 fsmn、纯分段 firered）
 python qwen_asr.py 录音.m4a --rttm                 # 额外出 .rttm 说话人日志（pyannote.metrics/meeteval 可直接读）
 python qwen_asr.py 录音.m4a --srt --max-cps 9      # 字幕按 9 字/秒补足展示时长（默认 12）
-python qwen_asr.py 长录音.m4a --hotwords "十三希诺,试样单"   # 热词偏置（prompt 层，弱于 --replace）
+python qwen_asr.py 长录音.m4a --hotwords "标准光源,试样单"   # 热词偏置，确定性替换用 --replace
 ```
 
 输出：stdout 全文；音频同目录落 `.json`（结构化：segments / sentences）；`--srt` 时额外落 `.srt`。
@@ -117,7 +117,7 @@ python av_to_transcript_and_minutes.py 录像.mp4 --asr-engine cloud  # 管线�
 - **云端不提供说话人标签**（2026-12-03 实测）：message 通道传 `diarization_enabled=True` 返回的
   `speaker_id` 恒为 null，因此 diarize 场景的说话人归属只能由本地分离提供；filetrans 通道的
   `speaker_id` 才是云端给的。这也是整文件路径「本地定边界 + 云端出文本」的原因。
-- **本机云端优先用法**：`ASR_ENGINE=cloud` 已设为本机默认，直接跑管线即走云端，无需每次带 `--asr-engine cloud`。`--device` 默认自动选（CUDA 可用则 `cuda:0`，否则 `cpu`），本机装的是 cu130 版 torch，分离环节走 GPU，32 秒双人素材走 VAD + campp 约 13 秒完成（含模型加载）。
+- **云端配置**　项目管线使用 `--asr-engine cloud`，直接调用 `qwen_asr.py` 使用 `--engine cloud`。设置 `ASR_ENGINE=cloud` 会改变管线的默认识别路径。运行前核对所选引擎与材料的上传权限。
 - **VAD 断句必须显式传阈值**：funasr 1.4.19 起 fsmn-vad 在未传 `max_end_silence_time` 时启用动态静音阈值，长语音下阈值逐步放宽，1.5 秒静音间隙切不开、整段被判成一段，下游「段数<2 跳过聚类」静默退化成单说话人。`qwen_asr.py` 已固定传 800ms 关闭该逻辑（实测 32 秒素材由 1 段恢复为 5 段）。
 
 ### transcribe.py — FunASR 原生通道（备选）
