@@ -39,7 +39,7 @@ SKIP_PATTERNS = (r"\.bak-", r"\.bak$")
 # 仓库级配置与开发资料：独立仓库是技能自己的仓，本仓副本只是被嵌进别人的仓，
 # 两者的 .gitignore/.gitattributes 本就该不同（副本的忽略规则由所在仓决定），不算漂移。
 # AGENTS.md 同理——它是给改这个仓的人看的开发规则，技能使用者不需要，
-# 装到 ~/.zcode/skills 也不会被读取。README/CHANGELOG 仍参与比对，因为使用者会看。
+# 装到 ~/.codex/skills 也不会被读取。README/CHANGELOG 仍参与比对，因为使用者会看。
 REPO_CONFIG_FILES = {".gitignore", ".gitattributes", ".gitmodules", "AGENTS.md"}
 # 整目录不参与技能分发比对：.github/ 是 CI 配置，只对仓库自身有意义
 REPO_ONLY_DIRS = {".github"}
@@ -116,14 +116,14 @@ def installed_skill(skill, home, override=None):
     if override and skill == "meeting-notes-expert":
         return Path(override).expanduser()
     candidates = [home / base / "skills" / skill for base in
-                  (".zcode", ".agents", ".claude", ".codex")]
+                  (".codex", ".agents", ".claude")]
     return next((p for p in candidates if (p / "SKILL.md").is_file()), candidates[0])
 
 
 def selftest() -> int:
     """零依赖自检：临时目录造两套技能，验证「一致/版本漂移/缺文件/换行差异」四种判定。
 
-    CI 环境没有本机 ~/.zcode/skills，只能靠这里验证判断逻辑本身。
+    CI 环境没有本机 ~/.codex/skills，只能靠这里验证判断逻辑本身。
     """
     import tempfile
 
@@ -159,11 +159,12 @@ def selftest() -> int:
         # 1. 一致 → 0
         name = "meeting-notes-expert"
         home = base / "home"
+        check("首次安装默认使用 Codex", installed_skill(name, home) == home / ".codex/skills" / name)
+        agents = make_skill(home / ".agents/skills")
+        check("兼容已有 agents 安装", installed_skill(name, home) == agents)
         codex = make_skill(home / ".codex/skills")
-        check("可定位 Codex 安装", installed_skill(name, home) == codex)
-        zcode = make_skill(home / ".zcode/skills")
-        check("保留原有安装优先级", installed_skill(name, home) == zcode)
-        check("环境路径优先", installed_skill(name, home, str(codex)) == codex)
+        check("同名技能优先使用 Codex", installed_skill(name, home) == codex)
+        check("环境路径优先", installed_skill(name, home, str(agents)) == agents)
         argv = ["--repo-root", str(repo_root), "--user-root", str(user_root)]
         check("一致时应 exit 0", main(argv) == 0)
 
@@ -223,7 +224,7 @@ def selftest() -> int:
 
         # 9b. 仓库专属基础设施不算技能内容差异
         # 2026-11-26 实测：独立仓库加了 .github/workflows/tests.yml 与 AGENTS.md 后，
-        # 比对误报「用户级缺文件」，因为它们只对仓库有意义、装到 ~/.zcode/skills 无用途。
+        # 比对误报「用户级缺文件」，因为它们只对仓库有意义、装到 ~/.codex/skills 无用途。
         (up / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
         (up / ".github" / "workflows" / "tests.yml").write_text("on: push\n", encoding="utf-8")
         (up / "AGENTS.md").write_text("# 开发规则\n", encoding="utf-8")

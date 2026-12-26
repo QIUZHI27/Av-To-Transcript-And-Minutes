@@ -31,7 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 BEGIN = "<!-- SHARED-RULES:BEGIN -->"
 END = "<!-- SHARED-RULES:END -->"
 # 共享段在两个 AGENTS.md 里的位置锚点：插在「通用规则见全局」之后、仓特有内容之前。
-ANCHOR_AFTER = "通用规则见全局 `~/.zcode/AGENTS.md`。"
+ANCHOR_AFTER = "通用规则见全局 `~/.codex/AGENTS.md`。"
 
 
 def extract_shared(text):
@@ -84,7 +84,7 @@ def selftest():
             fail += 1
             print(f"[FAIL] {name}" + (f"  {detail}" if detail else ""))
 
-    doc = "# 规则\n\n通用规则见全局 `~/.zcode/AGENTS.md`。\n\n## 仓特有\n\n内容。\n"
+    doc = "# 规则\n\n通用规则见全局 `~/.codex/AGENTS.md`。\n\n## 仓特有\n\n内容。\n"
     body = "\n## 共享\n\n内容。\n"
     filled = replace_shared(doc, body)
     check("无标记时能插入", filled is not None and BEGIN in filled and END in filled)

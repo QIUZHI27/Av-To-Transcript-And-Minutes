@@ -1,6 +1,6 @@
 # 项目规则 · Av-To-Transcript-And-Minutes
 
-通用规则见全局 `~/.zcode/AGENTS.md`。
+通用规则见全局 `~/.codex/AGENTS.md`。
 
 <!-- SHARED-RULES:BEGIN -->
 **本节是两仓共用的规则，逐字一致。权威源在 meeting-notes-expert 仓；改规则只改这里，
@@ -46,7 +46,7 @@
 
 ### 技能副本同步（仅当改的是纪要技能）
 
-权威源是**独立仓库** `meeting-notes-expert`，实际安装由 `MEETING_SKILL_DIR` 或用户级目录确定，依次检查 `~/.zcode/skills`、`~/.agents/skills`、`~/.claude/skills`、`~/.codex/skills`。
+权威源是**独立仓库** `meeting-notes-expert`，实际安装由 `MEETING_SKILL_DIR` 或用户级目录确定，依次检查 `~/.codex/skills`、`~/.agents/skills`、`~/.claude/skills`。
 只改用户级副本会导致下次重装丢失改动；只改本仓而不同步，本机行为不变。
 
 下列命令都在 **av-to-transcript-and-minutes** 仓里跑（它持有这两个检查脚本）：
@@ -76,7 +76,7 @@ python scripts/check_shared_rules.py --fix    # 用技能仓版覆盖管线仓�
 | 主管线脚本 | `av_to_transcript_and_minutes.py` | 音视频 → 转写文稿 / 会议纪要，一条命令全流程 |
 | 质量基准 | `benchmark_quality.py` | 转写质量对比（DER / CER / 重叠检测），已入库，支持 `--selftest` |
 | 识别技能 | `skills/funasr-transcribe/` | 识别引擎技能，随本仓分发 |
-| 纪要技能 | **独立仓库** `github.com/ADC1920/meeting-notes-expert` | 模板、校验器、排版脚本。**本仓不携带副本**，需单独安装到 `~/.zcode/skills/`；本仓代码按环境变量与用户级目录自动定位，找不到则降级 |
+| 纪要技能 | **独立仓库** `github.com/QIUZHI27/meeting-notes-expert` | 模板、校验器、排版脚本。**本仓不携带副本**，需单独安装到 `~/.codex/skills/`；本仓代码按环境变量与用户级目录自动定位，找不到则降级 |
 | 端到端测试 | `test_pipeline_e2e.py` | 管线冒烟 |
 | 项目档案 | `docs/project-info.md` | 架构、模块表、依赖与环境分层 |
 
@@ -88,8 +88,8 @@ python scripts/check_shared_rules.py --fix    # 用技能仓版覆盖管线仓�
 4. 改动影响识别参数后，跑 `python tests/test_quality_baseline.py` 对照门槛（DER ≤ 0.25、CER ≤ 0.30）。
 5. 提交前门禁按「共享规则」里的表执行；本仓相关的那两行是 `py_compile` + `tests/test_tools_units.py` + 各脚本 `--selftest`。
 6. 依赖用 uv 管理：`uv sync` 按 `uv.lock` 安装（torch 走 cu130 索引）；改依赖改 `pyproject.toml` 后重跑 `uv lock`，不要手改 `uv.lock`。判断装对没有看版本后缀有没有 `+cu130`，只看版本号会漏掉 CPU 版。
-7. **纪要技能是独立项目**（`github.com/ADC1920/meeting-notes-expert`），本仓不携带副本。改动该技能请到独立仓库进行；同步与一致性机检见「共享规则」。
-8. 项目代码**不硬依赖技能路径**：`tools/minutes_quality.py` 与 `tools/meeting_index.py` 按「`MEETING_SKILL_DIR` → `~/.zcode/skills` → `~/.agents/skills` → `~/.claude/skills` → `~/.codex/skills` → 本仓副本」定位，技能未安装时降级而非崩溃。改这类定位逻辑时保持同样顺序，别把仓库副本放回首位。
+7. **纪要技能是独立项目**（`github.com/QIUZHI27/meeting-notes-expert`），本仓不携带副本。改动该技能请到独立仓库进行；同步与一致性机检见「共享规则」。
+8. `tools/minutes_quality.py` 集中定位技能，索引和 Word 排版复用同一入口。路径顺序见共享规则，缺少技能时保留可用的基础功能并提示。
 
 ## 工具层（tools/）
 
@@ -127,18 +127,18 @@ python scripts/check_shared_rules.py --fix    # 用技能仓版覆盖管线仓�
 - md 稿不动：工作子目录的 `会议纪要-*.md` 是校验器输入，剥了出处会让数字与责任归属溯源全部失效。
 - 判据钉在代码里，不靠记忆：`tools/strip_minutes_sources.py --selftest`（20 条断言）与 `tests/test_tools_units.py` 的 `test_strip_minutes_sources` / `test_clean_delivered_minutes` 覆盖。
 
-## 纪要文体：格式 2，一事一说（2026-12-16）
+## 纪要文体（2026-12-26）
 
-用户要求「参与人能条理记住会上说了什么，简单明了，不重复」。新建常规纪要统一用会议纪要技能中的格式 2。A4 竖版，标题居中，一级标题红色二号宋体加粗，二、三级标题三号仿宋加粗，正文三号仿宋_GB2312。
+新建纪要遵循 `meeting-notes-expert` 的 `references/reading-layout.md`。A4 四边 25 mm，标题居中，主题独立成行。一级、二级标题用黑体 16、14 磅，正文宋体 12 磅。每个议题把核心讨论和决议分列为两段，未定事项明确写「未形成决议」。待办表突出责任人，页脚左列主题、右列动态页码和总页数。
 
-标题下逐行写会议主题、会议时间、会议地点、主持人、记录人、参会人员、缺席人员。按以下六节出稿。
+底稿在标题下依次写会议主题、会议时间、会议地点、主持人、记录人、参会人员、缺席人员，每项独立成段。成稿的时间与地点在左栏，主持人与记录人在右栏，名单另起通栏。按以下六节出稿。
 
 | 节 | 内容 |
 |---|---|
 | 一、会议目的 | 背景和目标，两三句话 |
 | 二、会议议程 | 按顺序列出议程 |
 | 三、会议内容摘要 | 每个议题分列核心讨论与结论/决议，只写一次 |
-| 四、待办事项 | 全表无底色，表头黑字加粗，依次为序号、待办任务内容、责任人、协办人、完成时限、备注 |
+| 四、待办事项 | 全表无底色，表头与责任人黑字加粗，依次为序号、待办任务内容、责任人、协办人、完成时限、备注 |
 | 五、下次会议计划 | 预计时间和预计议题 |
 | 六、其他需要说明的事项 | 待协调、上报或延期的事项 |
 
@@ -152,7 +152,7 @@ python scripts/check_shared_rules.py --fix    # 用技能仓版覆盖管线仓�
 
 - 默认识别引擎可用环境变量 `ASR_ENGINE` 覆盖本机默认值（如 `ASR_ENGINE=cloud`），命令行显式传参优先。- `--diarize-engine auto` 在会议模式下先探测 pyannote.audio，未装时回落 campp 并提示，不再子进程崩溃。
 - 未装 demucs 时分离环节直接报可读结论并按单素材计失败，批量不中断；纯人声素材加 `--no-separate` 绕开。
-- Word 交付使用 `--docx-only`。总结稿按内容安排重点。新纪要按上述六节模板和格式 2 排版。仅交付原文和用户指定的附稿 DOCX，主题和日期一致。提炼、排版和 Word 审阅统一使用 `meeting-notes-expert`。
+- Word 交付使用 `--docx-only`。总结稿按内容安排重点。新纪要按上述六节模板和默认纪要版式排版。仅交付原文和用户指定的附稿 DOCX，主题和日期一致。提炼、排版和 Word 审阅统一使用 `meeting-notes-expert`。
 - 先读原文再撰写附稿。可直接制作 DOCX，或在临时目录写好 Markdown 后用 `python tools/word_layout.py <底稿.md> -o <交付目录>` 出稿，无需重跑识别。核验内容、版面与文件清单后清理本次临时稿，保留用户文件。内置排版回归运行 `python tests/test_word_layout.py`。
 
 ## 本机专属目录（已 gitignore）
