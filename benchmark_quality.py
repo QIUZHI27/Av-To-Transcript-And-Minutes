@@ -191,6 +191,88 @@ def cpwer(ref_segs, hyp_segs, assignment=None):
     return sum(distances[i][j] for i, j in zip(rows, cols)) / total
 
 
+def short_targets(ref):
+    """短插话必须与另一人实际相交，时长不超过 2.5 秒，至多 8 个识别单元。"""
+    return [s for s in ref if 0 < s["end_ms"] - s["start_ms"] <= 2500
+            and 0 < len(_norm_units(s.get("text"))) <= 8
+            and any(t["spk"] != s["spk"] and t["start_ms"] < s["end_ms"]
+                    and s["start_ms"] < t["end_ms"] for t in ref)]
+
+
+def anchor_mapping(ref, hyp):
+    """有单人引导段时按时间确定身份，不让待评分的答案反过来决定谁在说话。"""
+    mapping = {}
+    for row in (s for s in ref if s.get("anchor")):
+        start, end = row["start_ms"], row["end_ms"]
+        votes, covered = {}, {}
+        for line in sorted(hyp, key=lambda s: s["start_ms"]):
+            who = line.get("spk")
+            a = max(start, line["start_ms"], covered.get(who, start))
+            b = min(end, line["end_ms"])
+            if b > a and who is not None:
+                votes[who] = votes.get(who, 0) + b - a
+                covered[who] = b
+        winners = [who for who, ms in votes.items() if ms > (end - start) / 2]
+        if len(winners) != 1 or mapping.get(row["spk"], winners[0]) != winners[0]:
+            return {}
+        mapping[row["spk"]] = winners[0]
+    return mapping if len(set(mapping.values())) == len(mapping) else {}
+
+
+def timed_phrases(hyp):
+    """只有逐字对齐返回了标点和至少半秒的停顿，才允许拆开同一人的长发言。"""
+    for line in hyp:
+        text = line.get("text") or ""
+        start, pos = line["start_ms"], 0
+        for cut, last, following in line.get("overlap_pauses", []):
+            if (not all(type(v) is int for v in (cut, last, following))
+                    or not pos < cut < len(text) or not text[cut].isalnum()
+                    or not text[pos:cut].rstrip().endswith(tuple("，。！？；,!?;"))
+                    or not start < last <= following - 500 < following < line["end_ms"]):
+                raise ValueError("无效的插话分句边界")
+            yield dict(spk=line["spk"], start_ms=start, end_ms=last, text=text[pos:cut])
+            pos, start = cut, following
+        yield dict(spk=line["spk"], start_ms=start, end_ms=line["end_ms"], text=text[pos:])
+
+
+def short_matches(targets, hyp, mapping):
+    """完整短句、同人、时间相交，预测中的同一次发言最多记一分。
+
+    只拼接同人、各自接触目标且间隔不超过 200 ms 的碎片，避免把拆开的
+    “我不。/ 同意。”漏算，或把其中的“同意”算作肯定。单靠标点不能断句。
+    """
+    from collections import defaultdict
+
+    by_speaker = defaultdict(list)
+    for i, line in enumerate(sorted(timed_phrases(hyp), key=lambda s: s["start_ms"])):
+        units = _norm_units(line.get("text"))
+        if units:
+            by_speaker[line["spk"]].append((i, line["start_ms"], line["end_ms"], units))
+
+    hits, used = [False] * len(targets), set()
+    for i, row in sorted(enumerate(targets), key=lambda pair: pair[1]["end_ms"]):
+        if row["spk"] not in mapping:
+            continue
+        groups = []
+        for part in by_speaker[mapping[row["spk"]]]:
+            _, start, end, _ = part
+            if start >= row["end_ms"]:
+                break
+            if end <= row["start_ms"]:
+                continue
+            if not groups or not 0 <= start - groups[-1][-1][2] <= 200:
+                groups.append([])
+            groups[-1].append(part)
+        wanted = _norm_units(row["text"])
+        for group in sorted(groups, key=lambda g: g[-1][2]):
+            ids = {p[0] for p in group}
+            if not ids.intersection(used) and [u for p in group for u in p[3]] == wanted:
+                used.update(ids)
+                hits[i] = True
+                break
+    return hits
+
+
 def overlap_metrics(ref, hyp):
     """统计重叠发言里重复的连续文本和短插话的同人召回。无短句标注时不报满分。"""
     from difflib import SequenceMatcher
@@ -198,24 +280,13 @@ def overlap_metrics(ref, hyp):
     mapping = {}
     score = cpwer(ref, hyp, mapping)
     # 只有文字、没有时间轴的预测仍可算 cpWER，但不能把重复数误报为零。
-    if any(s.get("spk") is None or s.get("start_ms") is None or s.get("end_ms") is None
-           or s["end_ms"] <= s["start_ms"] for s in [*ref, *hyp]):
+    if any(s.get("spk") is None or not all(type(s.get(k)) in (int, float) for k in ("start_ms", "end_ms"))
+           or not 0 <= s["start_ms"] < s["end_ms"] < math.inf for s in [*ref, *hyp]):
         return {"cpwer": score, "duplicate_units": None, "short_count": None, "short_recall": None}
-    short = [s for s in ref if 0 < s["end_ms"] - s["start_ms"] <= 2500
-             and 0 < len(_norm_units(s.get("text"))) <= 8
-             and any(t["spk"] != s["spk"] and t["start_ms"] < s["end_ms"]
-                     and s["start_ms"] < t["end_ms"] for t in ref)]
-    recovered = 0
-    for s in short:
-        words = _norm_units(s["text"])
-        for t in hyp:
-            if (s["spk"] not in mapping or t["spk"] != mapping[s["spk"]]
-                    or t["start_ms"] >= s["end_ms"] or t["end_ms"] <= s["start_ms"]):
-                continue
-            tokens = _norm_units(t.get("text"))
-            if any(tokens[i:i+len(words)] == words for i in range(len(tokens))):
-                recovered += 1
-                break
+    if any(s.get("anchor") for s in ref):
+        mapping = anchor_mapping(ref, hyp)
+    short = short_targets(ref)
+    recovered = sum(short_matches(short, hyp, mapping)) if short else 0
     duplicate = 0
     active = []
     for row in sorted(hyp, key=lambda s: s["start_ms"]):
@@ -263,10 +334,11 @@ def check_prediction(payload, engine):
         raise ValueError("实际识别模型、设备或推理状态与评测设置不符")
 
 
-def run_pipeline(media, extra_args, meeting=True):
+def run_pipeline(media, extra_args, meeting=True, script_dir=None):
     """独占工作目录，直接消费本次命令的逐段响应，禁止回捞旧结果。"""
     engine, extra = engine_args(extra_args)
-    cmd = [sys.executable, str(SCRIPT_DIR / "av_to_transcript_and_minutes.py"), str(media.resolve())]
+    entry = (script_dir or SCRIPT_DIR) / "av_to_transcript_and_minutes.py"
+    cmd = [sys.executable, str(entry), str(media.resolve())]
     if meeting:
         cmd.append("--meeting")
     env = dict(os.environ, PYTHONUTF8="1", AV2M_REQUIRE_GPU="1")
@@ -319,6 +391,8 @@ def evaluate_one(media: Path, ref_path: Path, hyp_path=None, run=True, extra_arg
             raise ValueError("标注缺少正文和说话人")
         result["reference_sha256"] = digest(ref)
         key = prediction_key(media, extra_args) if media and media.is_file() else None
+        if "audio_sha256" in ref and (not key or ref["audio_sha256"] != key["sha256"]):
+            raise ValueError("音频与标注指纹不一致")
         if hyp_path is None:
             if not key:
                 raise ValueError("无配对素材，或同名素材不唯一")
@@ -434,6 +508,10 @@ def valid_strict_report(report):
             if value is not None and (type(value) not in (int, float) or not math.isfinite(value)
                                       or value < 0 or (key == "short_recall" and value > 1)):
                 return False
+        count = row.get("short_count")
+        if ((count is not None and (type(count) is not int or count < 0))
+                or bool(count) != (row.get("short_recall") is not None)):
+            return False
     try:
         actual = aggregate(results)
     except (KeyError, TypeError, ValueError, ArithmeticError):

@@ -12,12 +12,14 @@
   overlap.wav       双人抢话（重叠语音），用于验 overlaps 字段
   single.wav        单人连续语音，用于验 CER 与最短路径
   quiet.wav         低信噪（叠白噪），用于验 VAD 与降噪提示
+  short.wav / short_control.wav 和各自的 .ref.json   显式 --only short，CUDA 合成短插话及顺序对照
 
-各素材都用 Windows TTS 生成，两个说话人靠不同系统音色 + 音高偏移拉开声纹距离
-（实测跨音色相似度 0.30，低于 0.5 的判定阈值）。
+默认四组用 Windows TTS 和音高偏移。短插话用本地 Kokoro 的两种中文音色及 CUDA，
+同一批语音分别生成顺序对照和单声道重叠混音。
 
 用法：
-  python scripts/make_fixtures.py                 # 生成全部到 .tmp/fixtures/
+  python scripts/make_fixtures.py                 # 生成默认四组到 .tmp/fixtures/
+  python scripts/make_fixtures.py --only short --kokoro-dir <模型目录>
   python scripts/make_fixtures.py --out DIR       # 指定输出目录
   python scripts/make_fixtures.py --only dialog   # 只生成一类
   python scripts/make_fixtures.py --check         # 只检查环境依赖是否齐备
@@ -227,6 +229,123 @@ def build_quiet(outdir: Path):
     return wav
 
 
+# 每项为场景、主句、另一人的插话、句尾重合毫秒数（None 表示句中）、插话相对音量 dB。
+# 两人轮流发起话题，开场各有一段独立发言，供评分时确定身份，不用插话本身猜人。
+SHORT_ANCHORS = [
+    ("A", "我来说明今天的交付计划，请大家先核对手里的清单。"),
+    ("B", "我负责仓库调度，稍后会把运输安排发给各位。"),
+]
+SHORT_SCENES = [
+    ("抢话", "第一批材料已经送到现场，接下来开始安排验收。", "请等一下。", 320, 0),
+    ("短回复", "麻烦把新的排班表也发到工作群里。", "收到。", 200, 0),
+    ("反对意见", "下午这批货直接装车，今天就可以发走。", "先别发货。", 360, -3),
+    ("抢话", "剩下的费用按照上次商定的比例分摊，月底统一结算。", "我补充一句。", 300, 3),
+    ("短回复", "订单的数量和送货日期需要再核实一遍。", "明白了。", 220, -3),
+    ("反对意见", "我们先把最后一道检查取消，节省一些时间。", "我不同意。", 400, 0),
+    ("抢话", "下一项是讨论样品的颜色和包装要求，先看第一张图。", "等一等。", None, 0),
+    ("短回复", "明天开会之前把名单打印出来，每个人都发一份。", "好。", None, 3),
+    ("反对意见", "这次可以直接按原来的价格签合同，周五安排付款。", "不行。", None, 3),
+    ("抢话", "我准备把客户反馈的情况整理成一张表格发给大家。", "让我说完。", None, -3),
+    ("短回复", "下周一我们提前半个小时到现场检查设备。", "没问题。", None, 0),
+    ("反对意见", "如果大家今天都能确认这个方案，我们就马上执行。", "我反对。", None, 0),
+]
+SHORT_VOICES = {"A": "zf_001", "B": "zm_010"}
+
+
+def short_turns():
+    turns = list(SHORT_ANCHORS)
+    for i, (_, lead, reply, _, _) in enumerate(SHORT_SCENES):
+        a, b = ("A", "B") if i % 2 == 0 else ("B", "A")
+        turns.extend(((a, lead), (b, reply)))
+    return turns
+
+
+def short_plan(lengths, control=False):
+    """时间取自实际合成的有效帧，同一批语音分别排成顺序对照和单声道混音。"""
+    turns = short_turns()
+    if len(lengths) != len(turns) or any(type(n) is not int or n <= 0 for n in lengths):
+        raise ValueError("插话素材数量或长度不对")
+    rows = []
+    for i, ((spk, text), duration) in enumerate(zip(turns, lengths)):
+        start = max(r["end_ms"] for r in rows[-2:]) + 1000 if rows else 600
+        row = {"spk": spk, "text": text}
+        if i >= len(SHORT_ANCHORS) and (i - len(SHORT_ANCHORS)) % 2:
+            case = (i - len(SHORT_ANCHORS)) // 2
+            kind, _, _, tail, db = SHORT_SCENES[case]
+            lead = rows[-1]
+            if not 0 < duration <= 2500 < lead["end_ms"] - lead["start_ms"]:
+                raise ValueError(f"短插话时长超出设计范围：{text} {duration} ms")
+            if not control:
+                start = (lead["end_ms"] - min(tail, duration // 2) if tail else
+                         (lead["start_ms"] + lead["end_ms"] - duration) // 2)
+            row.update(case_id=case + 1, scenario=kind, position="句尾" if tail else "句中", gain_db=db)
+        elif i < len(SHORT_ANCHORS):
+            row["anchor"] = True
+        row.update(start_ms=start, end_ms=start + duration)
+        rows.append(row)
+    return rows
+
+
+def build_short(outdir, model_dir):
+    """仅显式请求时加载本地 Kokoro。CUDA 合成、重采样、裁静音和混音，标注按采样点生成。"""
+    import hashlib
+    import torch
+    import torchaudio
+    import soundfile as sf
+    from kokoro import KModel, KPipeline
+
+    need(torch.cuda.is_available(), "合成短插话需要 CUDA")
+    repo = "hexgrad/Kokoro-82M-v1.1-zh"
+    torch.manual_seed(271828)
+    model = KModel(repo_id=repo, config=str(model_dir / "config.json"),
+                   model=str(model_dir / "kokoro-v1_1-zh.pth")).to("cuda:0").eval()
+    pipeline = KPipeline(lang_code="z", repo_id=repo, model=model)
+    print(f"[短插话] {repo} 设备={model.device} {torch.cuda.get_device_name(0)}")
+    clips = []
+    with torch.inference_mode():
+        for spk, text in short_turns():
+            voice = str(model_dir / "voices" / (SHORT_VOICES[spk] + ".pt"))
+            result, = pipeline(text, voice=voice)
+            audio = torchaudio.functional.resample(result.audio.to(model.device), 24000, SR)
+            # 10 ms 帧能量去掉合成器的首尾静音，避免两段只有静音相交。
+            frames = audio[:audio.numel() // 160 * 160].view(-1, 160)
+            rms = frames.square().mean(1).sqrt()
+            if not audio.is_cuda or not rms.numel() or not audio.isfinite().all():
+                raise ValueError(f"合成语音为空、非有限值或不在 CUDA 上：{text}")
+            active = (rms > rms.max() * .04).nonzero().flatten()
+            if active.numel() < 8:
+                raise ValueError(f"无有效 CUDA 语音：{text}")
+            clip = frames[active[0]:active[-1] + 1].flatten()
+            clips.append(clip / clip.square().mean().sqrt())
+    paths = []
+    with tempfile.TemporaryDirectory(dir=outdir) as tmp:
+        for control, name in ((True, "short_control"), (False, "short")):
+            rows = short_plan([len(c) // 16 for c in clips], control)
+            mix = torch.zeros((max(r["end_ms"] for r in rows) + 600) * 16, device=model.device)
+            for i, (row, clip) in enumerate(zip(rows, clips)):
+                start, end = row["start_ms"] * 16, row["end_ms"] * 16
+                if "case_id" in row and not control:
+                    n = min(end, rows[i-1]["end_ms"] * 16) - start
+                    if n <= 0:
+                        raise ValueError("插话没有交叠")
+                    levels = torch.stack([mix[start:start+n], clip[:n]]).unfold(1, 160, 160)
+                    simultaneous = (levels.square().mean(-1) > .01).all(dim=0).sum().item() * 10
+                    if simultaneous < 80:
+                        raise ValueError(f"同时发声不足 80 ms：{row['text']}")
+                    row["voiced_overlap_ms"] = simultaneous
+                mix[start:end] += clip * (10 ** (row.get("gain_db", 0) / 20))
+            wav = Path(tmp) / f"{name}.wav"
+            sf.write(wav, (.95 * mix / mix.abs().max()).cpu().numpy(), SR, subtype="PCM_16")
+            ref = wav.with_suffix(".wav.ref.json")
+            data = {"speakers": rows, "voices": SHORT_VOICES, "control": control,
+                    "audio_sha256": hashlib.sha256(wav.read_bytes()).hexdigest()}
+            ref.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            paths.extend((wav, ref))
+        for path in paths:
+            path.replace(outdir / path.name)
+    return tuple(outdir / path.name for path in paths)
+
+
 BUILDERS = {
     "dialog": build_dialog,
     "overlap": build_overlap,
@@ -240,9 +359,32 @@ def main():
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description="合成带标注的回归测试素材")
     ap.add_argument("--out", default=".tmp/fixtures", help="输出目录（默认 .tmp/fixtures）")
-    ap.add_argument("--only", choices=sorted(BUILDERS), help="只生成某一类")
+    ap.add_argument("--only", choices=sorted([*BUILDERS, "short"]), help="只生成某一类")
+    ap.add_argument("--kokoro-dir", default=os.environ.get("AV2M_KOKORO_DIR"),
+                    help="本地 Kokoro-82M-v1.1-zh 目录，仅 --only short 需要")
     ap.add_argument("--check", action="store_true", help="只检查环境，不生成")
     args = ap.parse_args()
+
+    if args.only == "short":
+        if not args.kokoro_dir:
+            ap.error("--only short 需要 --kokoro-dir 或 AV2M_KOKORO_DIR")
+        model_dir = Path(args.kokoro_dir)
+        for file in ("config.json", "kokoro-v1_1-zh.pth", *(f"voices/{v}.pt" for v in SHORT_VOICES.values())):
+            need((model_dir / file).is_file() and (model_dir / file).stat().st_size, f"缺少或为空：{file}")
+        if args.check:
+            import torch
+            import torchaudio
+            import soundfile
+            from kokoro import KModel, KPipeline
+
+            need(torch.cuda.is_available(), "合成短插话需要 CUDA")
+            print(f"[环境] 短插话依赖可导入，权重文件齐备，CUDA={torch.cuda.get_device_name(0)}")
+            return 0
+        outdir = Path(args.out)
+        outdir.mkdir(parents=True, exist_ok=True)
+        for p in build_short(outdir, model_dir):
+            print(f"[生成] {p.name}  {p.stat().st_size} bytes")
+        return 0
 
     ok, why = check_env()
     if args.check or not ok:

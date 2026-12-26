@@ -182,6 +182,149 @@ class Benchmark(LocalCases):
         data.append(row(7, "新增"))
         self.assertEqual(bench.cpwer(data, data[::-1]), 0)
 
+    def test_short_phrase_boundaries_and_identity(self):
+        anchors = [dict(row("A", "主讲人说明今天的外出安排", 0, 4000), anchor=True),
+                   dict(row("B", "下面请我介绍准备工作", 5000, 9000), anchor=True)]
+        audio = [dict(s, spk=i) for i, s in zip((7, 2), anchors)]
+
+        def score(ref, hyp):
+            return bench.overlap_metrics(anchors + ref, audio + hyp)["short_recall"]
+
+        for target, got in (("好", "不好。"), ("同意", "不同意"), ("行", "不行。"), ("能", "不能。")):
+            self.assertEqual(score([row("B", target, 500, 1000)], [row(2, got, 550, 970)]), 0)
+        ref = [row("B", "我不同意。", 500, 1600)]
+        fragments = [row(2, "我不。", 500, 950), row(2, "同意。", 1010, 1600)]
+        self.assertEqual(score(ref, fragments[::-1]), 1)
+        self.assertEqual(score([row("B", "同意。", 500, 1600)], fragments), 0)
+        for hyp in ([], [row(7, "我不同意。", 600, 1300)], [row(2, "我不同意", 1600, 2100)],
+                    [fragments[0], row(2, "同意", 1151, 1600)]):
+            self.assertEqual(score(ref, hyp), 0)
+        repeated = [row("B", "收到", 500, 800), row("B", "收到", 1200, 1500)]
+        self.assertEqual(score(repeated, [row(2, "收到。", 500, 1500)]), .5)
+        self.assertEqual(score(repeated, [dict(s, spk=2) for s in repeated]), 1)
+        self.assertEqual(bench.anchor_mapping(anchors, audio), {"A": 7, "B": 2})
+        for hyp in (audio[:1], [dict(s, spk=2) for s in audio], audio + [dict(audio[0], spk=2)],
+                    [audio[0], *[dict(audio[1], end_ms=6200)] * 2]):
+            self.assertFalse(bench.anchor_mapping(anchors, hyp))
+
+    def test_short_inside_aligned_turn(self):
+        from overlap_review import aligned_pauses
+        target = row("B", "可以", 500, 1200)
+        segment = row(1, "可以，继续讲", 500, 4100)
+        stamp = dict(tokens=list("可以继续讲"), ts=[[30, 240], [280, 590], [1600, 1900],
+                                                       [1930, 2210], [2360, 2500]])
+        self.assertEqual(bench.short_matches([target], [segment], {"B": 1}), [False])
+        pauses = aligned_pauses(segment, stamp)
+        self.assertEqual(pauses, [[3, 1090, 2100]])
+        timed = dict(segment, overlap_pauses=pauses)
+        self.assertEqual(bench.short_matches([target], [timed], {"B": 1}), [True])
+        self.assertEqual(bench.short_matches([row("B", "可以", 2100, 3300)], [timed], {"B": 1}), [False])
+        spaced = dict(segment, text="可以， 继续讲")
+        spaced["overlap_pauses"] = aligned_pauses(spaced, stamp)
+        self.assertEqual(bench.short_matches([target], [spaced], {"B": 1}), [True])
+        for line in (dict(segment, text="可以继续讲"), dict(segment, text="不可以，继续讲"),
+                     dict(segment, text="可以，+继续讲")):
+            self.assertEqual(aligned_pauses(line, stamp), [])
+        stamp["ts"][2][0] = 1089
+        self.assertEqual(aligned_pauses(segment, stamp), [])
+        for bad in ([[3, 1000, 1100]], [[1, 1000, 2000]], [[3, 1090, 4500]]):
+            with self.assertRaises(ValueError):
+                list(bench.timed_phrases([dict(segment, overlap_pauses=bad)]))
+
+    def test_short_target_limits(self):
+        lead = row(1, "今天下午我们安排小组讨论", 0, 4000)
+        valid = row(2, "一二三四五六七八", 1000, 3500)
+        self.assertEqual(bench.short_targets([lead, valid]), [valid])
+        for update in (dict(end_ms=3501), dict(spk=1), dict(text="第一二三四五六七八"),
+                       dict(text="。"), dict(start_ms=4000, end_ms=4500)):
+            ref = [lead, dict(valid, **update)]
+            self.assertEqual(bench.short_targets(ref), [])
+            self.assertIsNone(bench.overlap_metrics(ref, ref)["short_recall"])
+
+    def test_short_audio_plan_and_fail_closed(self):
+        lengths = [4000, 4000] + [4000, 900] * 12
+        mixed = make_fixtures.short_plan(lengths)
+        sequential = make_fixtures.short_plan(lengths, control=True)
+        self.assertEqual(len(bench.short_targets(mixed)), 12)
+        self.assertFalse(bench.short_targets(sequential))
+        self.assertEqual([(s["spk"], s["text"]) for s in mixed], [(s["spk"], s["text"]) for s in sequential])
+        targets = bench.short_targets(mixed)
+        self.assertEqual([s["case_id"] for s in targets], list(range(1, 13)))
+        self.assertEqual({(s["scenario"], s["position"]) for s in targets},
+                         {(kind, pos) for kind in ("抢话", "短回复", "反对意见") for pos in ("句尾", "句中")})
+        for bad in ([], lengths[:-1], lengths[:-1] + [2501], lengths[:-1] + [0]):
+            with self.assertRaises(ValueError):
+                make_fixtures.short_plan(bad)
+        with patch.object(baseline, "FIXTURES", self.root), patch.object(baseline, "run_pipeline") as run:
+            with patch.object(sys, "argv", ["qa", "--only", "short", "--no-generate"]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertNotEqual(baseline.main(), 0)
+            wav = self.root / "short.wav"
+            wav.write_bytes(b"stale")
+            with self.assertRaises(ValueError):
+                baseline.ensure_fixtures(True, "short")
+            ref = self.root / "short.wav.ref.json"
+            ref.write_text(json.dumps(dict(speakers=mixed, control=False, voices=make_fixtures.SHORT_VOICES,
+                                           audio_sha256="wrong")), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "标注不匹配"):
+                baseline.read_short_fixture(False)
+            with patch.object(bench, "run_pipeline") as predict:
+                self.assertIn("指纹不一致", bench.evaluate_one(wav, ref)["error"])
+                predict.assert_not_called()
+            run.assert_not_called()
+
+    def test_short_overlap_requires_local_timing(self):
+        rows = make_fixtures.short_plan([4000, 4000] + [4000, 800] * 12)
+        detect = lambda spans: baseline.detected_short_overlaps(rows, spans)
+        def span(a, b):
+            return dict(start_ms=a, end_ms=b)
+
+        intervals = [span(s["start_ms"], min(s["end_ms"], rows[i-1]["end_ms"]))
+                     for i, s in enumerate(rows) if "case_id" in s]
+        self.assertEqual(detect(intervals), list(range(1, 13)))
+        self.assertEqual(detect([span(0, rows[-2]["end_ms"])]), [])
+        first = intervals[0]["start_ms"]
+        self.assertEqual(detect([span(first, first + 100)] * 3), [])
+        self.assertEqual(detect([span(first, first + 90), span(first + 90, first + 170)]), [1])
+        for bad in (span(-1, 100), span(0, 999999), span(20, 10), span(1.5, 4)):
+            with self.assertRaises(ValueError):
+                detect([bad])
+
+    def test_short_gate_rejects_swapped_misses(self):
+        rows = make_fixtures.short_plan([4000, 4000] + [4000, 800] * 12)
+        labels = {"speakers": rows, "audio_sha256": "a", "control": False}
+        payload = {"engine": "Qwen3-ASR-test", "_runtime": {"device": "cuda:0"}, "lines": rows}
+        perfect = baseline.score_short(labels, payload)
+        self.assertEqual(perfect["hits"], 12)
+        self.assertEqual(perfect["short_recall"], 1)
+        def miss(*ids):
+            hyp = [dict(r, text="") if r.get("case_id") in ids else r for r in rows]
+            return baseline.score_short(labels, dict(payload, lines=hyp))
+
+        def accepted(before, after):
+            with patch.object(baseline, "fails", []), contextlib.redirect_stdout(io.StringIO()):
+                baseline.check_short_scores(perfect, before, after, True)
+                return not baseline.fails
+
+        self.assertTrue(accepted(miss(1, 4, 7), perfect))
+        self.assertFalse(accepted(miss(1), miss(2)))
+        self.assertFalse(accepted(miss(3), miss(3)))
+        self.assertTrue(accepted(miss(1), miss(1)))
+        self.assertFalse(accepted(miss(3, 6, 9, 12), miss(3, 6, 9, 12)))
+        self.assertFalse(accepted(miss(1, 2, 3), miss(1, 2, 3)))
+        with self.assertRaises(ValueError):
+            baseline.score_short(labels, dict(payload, lines=[]))
+        with self.assertRaises(ValueError):
+            baseline.score_short(dict(labels, speakers=rows[:-1]), payload)
+
+    def test_strict_short_report_needs_a_denominator(self):
+        row = dict(verified=True, sha256="a", reference_sha256="b", cpwer=.1)
+        for count, recall, valid in ((0, None, True), (0, 1, False), (12, None, False),
+                                     (12, 0, True), (12, 1, True), (-1, 0, False)):
+            results = [dict(row, short_count=count, short_recall=recall)]
+            report = dict(results=results, summary=bench.aggregate(results))
+            self.assertEqual(bench.valid_strict_report(report), valid)
+
     def test_missed_detection(self):
         ref = [row(0, "明天发货"), row(1, "月底结算", 3000, 6000)]
         val, info = bench.der_from_segments(ref, ref[:1], 0)

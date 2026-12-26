@@ -288,6 +288,114 @@ try:
 finally:
     shutil.rmtree(_tmpd3, ignore_errors=True)
 
+print("[短插话] 时间、语言、双路复听和否定意见保护")
+from overlap_review import short_pairs, short_edit, separator_weights, resolve_conflicts, _transfer_candidate
+
+lead = dict(spk=0, start_ms=0, end_ms=4000, text="请把所有记录打印出来。", language="Chinese")
+reply = dict(spk=1, start_ms=1500, end_ms=2000, text="打印。", language="Chinese", confidence=.99)
+intervals = [(1500, 2000)]
+check("只复听短句", short_pairs([lead, reply], intervals) == [(1, 0, lead["text"])])
+check("空结果仍可复听", short_pairs([lead, dict(reply, text="", language=None)], intervals) == [(1, 0, lead["text"])])
+for label, update in (("同人", dict(spk=0)), ("静音", dict(silent=True)), ("非中文", dict(language="English")),
+                      ("已有校对", dict(review_text="已处理")), ("超过 8 字", dict(text="甲乙丙丁戊己庚辛壬")),
+                      ("超时长", dict(end_ms=4001)), ("极短噪声", dict(end_ms=1600))):
+    check(label + "不改", not short_pairs([lead, dict(reply, **update)], intervals))
+check("无重叠不改", not short_pairs([lead, reply], [(0, 1500)]))
+check("三人同时发言不改", not short_pairs([lead, reply, dict(lead, spk=2)], intervals))
+
+
+def retry(old, text, second=None, context=lead["text"], confidence=.999, original=.99):
+    def pinyin(s):
+        return [dict(火="huo", 货="huo", 再="zai", 在="zai").get(c, c) for c in s]
+    return short_edit(dict(reply, text=old, confidence=original), context,
+                      dict(transcription=text, confidence=confidence),
+                      dict(transcription=second or text, confidence=confidence), pinyin)
+
+
+check("确认串音后恢复短应答", retry("打印。", "收到。") == "收到。")
+check("同音串音", retry("在装。", "对。", context="请检查后再装箱。") == "对。")
+check("主讲人提问与回答共用单字", retry("安排好。", "能。", context="安排好以后能过来吗？") == "能。")
+check("有时间轴的空白段", retry("", "好。") == "好。")
+check("上文支持同音修正", retry("先别发火。", "先别发火。", "先别发货。", "这批货已准备好") == "先别发货。")
+check("两遍一致也可修正同音字", retry("先别发火。", "先别发货。", context="这批货已准备好") == "先别发货。")
+check("低置信错字且保留否定", retry("不谦。", "不行。", original=.82) == "不行。")
+for label, args in (
+        ("改成肯定", ("不同意。", "同意。", None, "大家都不同意。")),
+        ("改成否定", ("同意。", "不同意。", None, "我们同意。")),
+        ("抹掉反对", ("我反对。", "好。", None, "我反对。")),
+        ("抹掉否决", ("否决。", "收到。", None, "已经否决。")),
+        ("空白推断反对", ("", "我反对。")),
+        ("无上下文依据", ("先别发火。", "先别发火。", "先别发货。")),
+        ("改变非同音字", ("先别发火。", "先别发火。", "先别发车。", "车辆已齐")),
+        ("两次复听不同", ("打印。", "收到。", "走了。")),
+        ("主讲人原句", ("打印。", "记录。")),
+        ("已识别清晰", ("收到。", "知道。")),
+        ("无有效文字", ("打印。", "……"))):
+    check(label + "拒绝", retry(*args) is None)
+check("低置信度复听不改", retry("打印。", "好。", confidence=.7) is None)
+check("非有限置信度不改", retry("打印。", "好。", confidence=float("nan")) is None)
+try:
+    separator_weights(__file__)
+except ValueError:
+    check("无效权重拒绝", True)
+else:
+    check("无效权重拒绝", False)
+
+conflict = dict(reply, text="还可以。")
+vote = dict(transcription="不可以。", confidence=.999)
+alternatives = []
+check("两次复听的否定与肯定冲突时保留候选",
+      short_edit(conflict, lead["text"], vote, vote, list, alternatives) is None
+      and alternatives == ["不可以。"])
+
+
+def broken_confirmation(i):
+    raise RuntimeError("test failure")
+
+
+for label, confirm in (
+        ("未开启", None), ("异常", broken_confirmation),
+        ("结果不一致", lambda i: dict(text="可以", confidence=1)),
+        ("置信度不足", lambda i: dict(text="不可以", confidence=.4)),
+        ("独立证据吻合", lambda i: dict(text="不可以", confidence=.99))):
+    current, edits, stats = dict(conflict), {}, {}
+    resolve_conflicts([current], {0: alternatives[0]}, edits, stats, confirm)
+    if label == "独立证据吻合":
+        check("独立核对原声后恢复否定", edits == {0: "不可以。"} and stats["confirmed"] == 1
+              and "review_conflict" not in current)
+    else:
+        check(label + "时保留两种读法和时间戳", not edits and current["text"] == "还可以。"
+              and current["review_conflict"] == "不可以。" and stats["unresolved_ms"] == [1500])
+        if label == "异常":
+            check("独立复核异常留痕", stats.get("aed_fallback") == "RuntimeError")
+edits = {}
+resolve_conflicts([dict(reply, text="不同意。")], {0: "同意。"}, edits, {},
+                  lambda i: dict(text="同意", confidence=1))
+check("独立复核也不能把原反对意见改成同意", not edits)
+
+primary = dict(lead, text="今天先核对清单，我反对。原先准备的奖品全部退掉。")
+crosstalk = dict(reply, text="我原先准备的。")
+resp = dict(transcription="我反对。", confidence=.999)
+want = ("我反对。", "今天先核对清单，原先准备的奖品全部退掉。")
+check("只处理完整分句的错位", _transfer_candidate(crosstalk, primary, resp, resp) == want)
+for other in (dict(primary, text="今天我反对。原先准备的奖品全部退掉。"),
+              dict(primary, text="今天先核对清单，我反对。原先准备的奖品我反对。"),
+              dict(primary, text="今天先核对清单，我反对。其他奖品全部退掉。"),
+              dict(primary, review_text="已校对")):
+    check("边界、唯一性、串音或既有校对不符时不调换",
+          _transfer_candidate(crosstalk, other, resp, resp) is None)
+check("禁止覆盖明确异议", _transfer_candidate(dict(crosstalk, text="不退原先准备的。"),
+                                      primary, resp, resp) is None)
+for answer, body, okay in (("我反对", "今天先核对清单原先准备的奖品全部退掉", True),
+                           ("我反对", "今天先核对清单原先准备的奖品全退掉", False),
+                           ("我赞成", "今天先核对清单原先准备的奖品全部退掉", False)):
+    votes = [dict(text=t, confidence=.99) for t in (answer, body)]
+    changes, stats = {}, {}
+    resolve_conflicts([dict(primary), dict(crosstalk)], {1: want[0]}, changes, stats,
+                      lambda i, clips: votes, {1: (0, want[1], [])})
+    check("两路核对均吻合才同时更新归属", changes == ({1: want[0], 0: want[1]} if okay else {}))
+    check("核对不一致要保留复核位置", bool(stats.get("unresolved_ms")) != okay)
+
 print()
 if fails:
     print(f"FAILED: {len(fails)} 项 -> {fails}")
