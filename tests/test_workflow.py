@@ -296,6 +296,42 @@ class Workflow(unittest.TestCase):
         self.assertEqual(state.job_key({}), state.job_key({"extra": ["--max-line", "12"]}))
         self.assertNotEqual(state.alignment_key({}), state.alignment_key({"max_line": 12}))
 
+    def test_cloud_output_key(self):
+        """真实入口到出稿标记，换云端模型不能直接跳过旧的成稿。"""
+        state.workspace(self.src, self.out, "direct")
+        (self.folder / "人声.wav").touch()
+        selected = []
+
+        def render(folder, stem, force, meeting, opts, **kwargs):
+            extra = opts["extra"]
+            selected.append(extra[extra.index("--cloud-model") + 1])
+            self.md.write_text(selected[-1], encoding="utf-8")
+            self.md.with_suffix(".docx").write_text(selected[-1], encoding="utf-8")
+            return "done"
+
+        def run(*extra):
+            argv = ["av", str(self.src), "-o", str(self.out), "--no-separate", "--meeting", *extra]
+            with patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(pipe.main(), 0)
+            return json.loads((self.out / "manifest.json").read_text(encoding="utf-8"))
+
+        with patch.dict(os.environ, ASR_ENGINE="cloud"), \
+             patch.object(pipe, "pyannote_available", return_value=True) as probe, \
+             patch.object(pipe, "probe_audio_codec", return_value="wav"), \
+             patch.object(pipe, "handle_minutes_sidecars"), \
+             patch.object(pipe, "transcribe_and_write_article", side_effect=render):
+            self.assertEqual(run()["options"]["cloud_model"], "filetrans")
+            self.assertEqual(run("--cloud-model", "auto")["summary"]["skipped"], 1)
+            self.assertEqual(run("--cloud-model", "understanding")["summary"]["completed"], 1)
+            self.assertEqual(run("--asr-extra=--cloud-model=understanding")["summary"]["skipped"], 1)
+            self.assertEqual(run("--cloud-model", "omni")["summary"]["completed"], 1)
+            url = "https://example.invalid/a.wav?Signature=fixture-secret"
+            self.assertEqual(run("--cloud-url", url)["options"]["cloud_model"], "filetrans")
+            self.assertEqual(selected, ["filetrans", "understanding", "omni", "filetrans"])
+            probe.assert_called_once()  # 只有 Omni 需要本地分人
+            for path in self.out.rglob("*.json"):
+                self.assertNotIn(b"fixture-secret", path.read_bytes())
+
     def test_dict(self):
         path = self.root / "词典"
         path.write_text("# 注释\n么=>小\n么哒=>测试\n", encoding="utf-8-sig")

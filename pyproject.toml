@@ -1,6 +1,6 @@
 [project]
 name = "av-to-transcript-and-minutes"
-version = "2.21.4"
+version = "2.23.0"
 description = "音视频 → 转写文稿 / 会议纪要：拆轨、人声分离、说话人分离、转写、字幕、ITN、docx 一条命令"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -25,9 +25,8 @@ dependencies = [
 [project.optional-dependencies]
 # 专名纠错拼音模糊匹配（--fuzzy）
 fuzzy = ["pypinyin", "rapidfuzz"]
-# 云端识别通道（--asr-engine cloud 的 message / omni 子模型）
-# oss2：filetrans 只接受公网 URL，scripts/oss_upload_bridge.py 靠它上传并签名
-cloud = ["dashscope", "requests", "oss2"]
+# 云端识别通道（Filetrans / Understanding / Omni），本地录音用 oss2 临时上传
+cloud = ["requests", "oss2"]
 # MCP 工具服务（tools/mcp_server.py 依赖官方 Python SDK）
 # 1.x 的 FastMCP 与 2.x 的 MCPServer 都已适配（见 build_server 的兼容导入）。
 # 上限卡 3.0：若 3.x 再改一次类名，宁可装不上，也不要装上了却静默起不来。
