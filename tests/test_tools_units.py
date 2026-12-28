@@ -142,6 +142,13 @@ def test_job_key_idempotent():
                                       opts, [None, None], engine, None])[:16]
                 check_equal(f"MCP 切换默认模型只更新云端任务 {opts}", m.job_key(f, opts) != old,
                             engine == "cloud")
+            keys = {name: m.job_key(f, {"cloud_model": name})
+                    for name in ("auto", "filetrans", "understanding", "omni")}
+            check("MCP 云端默认与显式 Filetrans 同键", m.job_key(f, {}) == keys["auto"] == keys["filetrans"])
+            check_equal("MCP 三种云端模型各自独立", len(set(keys.values())), 3)
+            previous = m.state.digest([os.path.normcase(str(f.resolve())), m.content_hash(f), {},
+                                       [None, None], "cloud", "qwen-audio-3.1-understanding"])[:16]
+            check("MCP 不会复用原先的默认 Understanding 任务", previous != m.job_key(f, {}))
         # 内容变化必须换键，否则会把旧结果当新素材
         f.write_bytes(b"abd" * 1000)
         check("内容变化换键", m.job_key(f, {"meeting": True}) != k1)
@@ -149,15 +156,17 @@ def test_job_key_idempotent():
 
 def test_cloud_model_routing():
     import av_to_transcript_and_minutes as pipe
+    import contextlib
+    import io
+    import subprocess
     print("[3a] 云端模型选择与旧缓存隔离")
     url = "https://example.invalid/sample.wav"
     for args, expected in [
-        ([], "understanding"),
-        (["--cloud-model=auto"], "understanding"),
-        (["--cloud-chunked"], "message"),
+        ([], "filetrans"),
+        (["--cloud-model=auto"], "filetrans"),
         (["--cloud-url", url], "filetrans"),
-        (["--cloud-url=" + url, "--cloud-chunked"], "filetrans"),
-        (["--cloud-model", "message"], "message"),
+        (["--cloud-url=" + url, "--cloud-model", "auto"], "filetrans"),
+        (["--cloud-model", "understanding"], "understanding"),
         (["--cloud-model=omni"], "omni"),
     ]:
         extra, model = pipe.resolve_asr_extra("cloud", args)
@@ -168,8 +177,9 @@ def test_cloud_model_routing():
         wav = root / "sample.wav"
         wav.write_bytes(b"fixture")
         # 覆盖旧版的“分人整文件”和“不分人”两种默认缓存名。
-        for single in (False, True):
-            legacy = root / pipe.asr_cache_name(engine="cloud", single=single, cloud_whole=not single)
+        for name in ("转写结果_cloud_整文件v2.json", "转写结果_不分人_cloud.json",
+                     pipe.asr_cache_name(engine="cloud", extra=["--cloud-model", "message"])):
+            legacy = root / name
             pipe._write_json(legacy, {"text": "旧模型"})
         url_args = ["--cloud-url", url, "--cloud-model", "filetrans"]
         pipe._write_json(root / pipe.asr_cache_name(engine="cloud", extra=url_args),
@@ -185,18 +195,52 @@ def test_cloud_model_routing():
         def transcribe(**kwargs):
             return pipe.call_asr(wav, {"engine": "cloud", "verbose": True, **kwargs})
 
-        with patch.object(pipe, "run_child", side_effect=recognize) as child:
+        with patch.object(pipe, "run_child", side_effect=recognize) as child, \
+                patch.object(pipe, "asr_worker", side_effect=AssertionError("Filetrans 不走常驻进程")):
             for single in (False, True):
                 check_equal(f"新默认不复用历史结果 single={single}",
-                            transcribe(no_diarize=single)["text"], "understanding")
-            transcribe(extra=["--cloud-model", "understanding", "--max-line", "28"],
+                            transcribe(no_diarize=single, verbose=False)["text"], "filetrans")
+            transcribe(extra=["--cloud-model", "filetrans", "--max-line", "28"],
                        names="0=甲", vtt=True)
+            transcribe(extra=["--cloud-model=auto"])
             check_equal("显式同模型改名补字幕不重转", child.call_count, 2)
             check("新模型缓存字幕采用本次姓名", "[甲] 你好。" in wav.with_suffix(".vtt").read_text("utf8"))
-            check_equal("旧模型仍可显式调用", transcribe(extra=["--cloud-model=message"])["text"], "message")
+            for model in ("understanding", "omni"):
+                check_equal(f"显式选择 {model}", transcribe(extra=["--cloud-model=" + model])["text"], model)
+                check_equal("显式子模型能复用本模型缓存", transcribe(extra=["--cloud-model", model])["text"], model)
             check_equal("热词传入新模型并隔离缓存", transcribe(hotwords="示例")["hotwords"], "示例")
-            check_equal("仅模型和热词变化触发新识别", child.call_count, 4)
+            check_equal("仅模型和热词变化触发新识别", child.call_count, 5)
+            for flags in (["--cloud-model=message"], ["--cloud-chunked"], ["--cloud-url-env"],
+                          ["--cloud-model", "understanding", "--cloud-url", url],
+                          ["--cloud-model=message", "--cloud-model=filetrans"]):
+                try:
+                    transcribe(extra=flags)
+                    check("旧参数或冲突不得复用缓存", False, flags)
+                except pipe.argparse.ArgumentError:
+                    check("旧参数或冲突在读取缓存前拒绝", child.call_count == 5)
             check_equal("不复用旧版 Filetrans 缓存", transcribe(extra=url_args)["text"], "filetrans")
+            signed = url + "?Signature=fixture-secret"
+
+            def warn(cmd, **kwargs):
+                recognize(cmd, **kwargs)
+                return subprocess.CompletedProcess(cmd, 0, stderr="[warn] OSS 清理失败 " + signed)
+
+            child.side_effect = warn
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                transcribe(extra=["--cloud-url=" + signed], verbose=False)
+            command = child.call_args.args[0]
+            check("签名链接仅交给本次子进程，清理告警可见", "--cloud-url-env" in command
+                  and child.call_args.kwargs["env"].get("AV2M_CLOUD_URL") == signed
+                  and "清理失败" in err.getvalue() and "fixture-secret" not in str(command) + err.getvalue()
+                  and not any(b"fixture-secret" in f.read_bytes() for f in root.iterdir()))
+            before = child.call_count
+            child.side_effect = subprocess.CalledProcessError(1, command)
+            try:
+                transcribe(verbose=False, hotwords="失败模拟")
+                check("Filetrans 失败不自动切换", False)
+            except subprocess.CalledProcessError:
+                check("Filetrans 失败只提交一次，清理临时配置", child.call_count == before + 1
+                      and not (root / "_asr_job.json").exists())
 
 
 def test_index_parse():
@@ -536,6 +580,15 @@ def test_mcp_options_model():
     check("显式 True 产生参数", m.TranscribeOptions(meeting=True).to_cli() == {"meeting": True})
     check("显式 False 不产生参数", m.TranscribeOptions(meeting=False).to_cli() == {})
     check("带值参数保留", m.TranscribeOptions(num_speakers=2).to_cli() == {"num_speakers": 2})
+    cloud = m.TranscribeOptions(asr_engine="cloud", cloud_model="understanding")
+    command = m.build_cmd("a.wav", cloud.to_cli())
+    check_equal("MCP 显式指定 Understanding", command[command.index("--cloud-model") + 1], "understanding")
+    try:
+        m.TranscribeOptions(asr_engine="cloud", cloud_model="message")
+        check("已移除云端模型不可提交", False)
+    except ValidationError as exc:
+        check("已移除云端模型不可提交", any(e["type"] == "literal_error" and
+              e["loc"] == ("cloud_model",) for e in exc.errors()), exc)
     review = m.TranscribeOptions(meeting=True, asr_engine="qwen", reconcile_overlap=True)
     check("抢话校对开关透传", "--reconcile-overlap" in m.build_cmd("a.wav", review.to_cli()))
 
@@ -545,6 +598,7 @@ def test_mcp_options_model():
         ({"auto_separate": True, "no_separate": True}, "分离选项互斥"),
         ({"meeting": True, "no_diarize": True}, "meeting 与 no_diarize 互斥"),
         ({"reconcile_overlap": True}, "非会议拒绝抢话校对"),
+        ({"asr_engine": "qwen", "cloud_model": "omni"}, "本地引擎不接受云端模型"),
         ({"meeting": True, "reconcile_overlap": True, "asr_engine": "cloud"}, "云端拒绝抢话校对"),
         ({"meeting": True, "reconcile_overlap": True, "split_channels": True}, "分声道拒绝抢话校对"),
         ({"min_speakers": 5, "max_speakers": 2}, "min>max 被拒"),
@@ -637,7 +691,8 @@ def test_mcp_tool_contracts():
     opts = defs.get("TranscribeOptions") or {}
     props = opts.get("properties") or {}
     check("GPU 与自动分离可显式设置", {"require_gpu", "auto_separate"} <= set(props))
-    check("options 展开为具名字段", len(props) == 25 and props["reconcile_overlap"]["default"] is False,
+    check("options 展开为具名字段", len(props) == 26 and "cloud_model" in props
+          and props["reconcile_overlap"]["default"] is False,
           str(len(opts.get("properties") or {})))
     check("options 禁止额外字段", opts.get("additionalProperties") is False)
 
@@ -805,6 +860,16 @@ def test_cli_json_contract():
         sample.touch()
         r = run(str(sample), "--asr-engine", "cloud", "--asr-extra=--cloud-model", "--json")
         check("云端子模型缺值返回参数错误", r.returncode == av.EXIT_USAGE and json.loads(r.stdout)["error"])
+        r = run(missing, "--asr-engine", "cloud", "--asr-extra", "--cloud-model=understanding", "--json")
+        check("兼容独立传入的旧式等号参数", r.returncode == av.EXIT_INPUT_MISSING)
+        for flags in (["--cloud-chunked"], ["--cloud-model", "message"],
+                      ["--asr-extra=--cloud-model=message"], ["--asr-extra=--cloud-chunked"]):
+            r = run(str(sample), "--asr-engine", "cloud", *flags, "--json")
+            check("真实 CLI 拒绝已移除参数", r.returncode == av.EXIT_USAGE, flags)
+        r = run("--watch", td, "--asr-engine", "cloud", "--cloud-url",
+                "https://example.invalid/a?Signature=fixture-secret", "--json")
+        check("禁止监视模式重复使用签名链接且日志不泄露", r.returncode == av.EXIT_CONFLICT
+              and "fixture-secret" not in r.stdout + r.stderr)
 
     # --watch 模式下 --json 不该透传给子进程，否则每个子进程各自往 stdout 打 JSON。
     # 截获投递入口，检查实际参数，不进入常驻循环。

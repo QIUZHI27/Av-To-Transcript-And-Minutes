@@ -8,7 +8,15 @@
 - `skills/funasr-transcribe/scripts/qwen_asr.py`：转写引擎。四选一：`qwen`（本地 Qwen3-ASR）、`aed`（本地 FireRedASR2-AED）、`cloud`（阿里云百炼）、`auto`（按语言路由）。
 - 纪要提炼技能：**独立仓库** `github.com/QIUZHI27/meeting-notes-expert`，含六节常规纪要模板与 `validate_minutes.py` 结构校验器。本仓不携带副本，按 `MEETING_SKILL_DIR` → `~/.agents/skills` → `~/.claude/skills` 依次定位，未安装时降级。
 
-关键分层：**识别可上云，说话人分离始终在本地**。`--meeting` 或带说话人的转写依赖本地 funasr VAD + cam++ 声纹聚类；`--no-diarize` 单人场景才有纯云端轻量路径。
+**说话人分离取决于识别引擎。** 本地识别可用 CAM++ 或 pyannote。云端默认的 Filetrans 直接返回句级时间戳和可选的说话人标签。手动选择 Understanding 后，云端逐段区分说话人，本地 CAM++ 按声纹关联跨段编号。编号不能用来推算实际参会人数。
+
+### 云端转写（v2.23.0）
+
+主管线传入 `--asr-engine cloud`，配置 `DASHSCOPE_API_KEY`。`--cloud-model auto` 和 `--cloud-model filetrans` 均使用 `qwen-audio-3.1-asr-flash-filetrans`，整份录音只提交给指定模型。Filetrans 失败后不自动切换模型，重提任务前先核对原任务状态，避免重复计费。
+
+- **本地录音**　配置 `OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`、`OSS_ENDPOINT` 和 `OSS_BUCKET`。引擎将音频上传为 OSS 私有临时对象，生成签名链接供百炼读取，轮询异步任务并下载转写结果。任务结束后自动清理本次上传的对象。
+- **已有链接**　主管线追加 `--cloud-url "<音频链接>"`，由 Filetrans 直接读取 HTTP(S) 地址，跳过上传。仅用于单文件，不能同时监视目录或分声道。需要区分说话人时，链接须指向单声道录音。
+- **手动切换**　`--cloud-model understanding` 直接上传音频并自动分段，保留原有的 `--asr-extra "--cloud-model understanding"` 用法。`--cloud-model omni` 可选用纯文本转写。MCP 的 `transcribe_start` 可在 `options` 中指定 `asr_engine` 和 `cloud_model`。
 
 ## 目标
 
@@ -19,8 +27,8 @@
 | 模块 | 职责 | 云端依赖 |
 |---|---|---|
 | 拆轨 / 分离 | ffmpeg 拆音视频、demucs 分人声 | 全本地 |
-| 识别（cloud） | 百炼 message / omni / filetrans 三通道 | 需 DASHSCOPE_API_KEY |
-| 说话人分离 | fsmn-vad 切段 + cam++ 聚类 / pyannote | 全本地（torch+funasr） |
+| 识别（cloud） | 百炼 Filetrans、Understanding、Omni | 需 `DASHSCOPE_API_KEY`，Filetrans 转写本地文件还需 OSS |
+| 说话人分离 | 本地 CAM++ 或 pyannote，云端 Filetrans 或 Understanding | 取决于识别模式 |
 | 后处理 | 繁转简、专名纠错、ITN、字幕 | 全本地 |
 | 排版 | 内置 python-docx，Agent 按内容组织附稿 | 全本地 |
 | 纪要提炼 | meeting-notes-expert 模板 + 校验器 | 会话内 AI |
@@ -108,8 +116,8 @@ job 状态落 `~/.av2m/jobs/<job_id>/job.json`（可用 `AV2M_JOBS` 覆盖），
 - 同类项目与模型格局（第一轮，v2.5 前）：`docs/landscape-2026-11.md`
 - 优化路线与优先级（v2.6 依据）：`docs/optimization-roadmap-2026-11.md`
 - 第二轮复核（v2.6 后，含调研论断对账与新增否决项）：`docs/landscape-2026-11-r2.md`
-- 云端引擎接口细节：`skills/funasr-transcribe/scripts/qwen_asr.py` 头部注释（含三通道实测记录）
-- 说话人分离算法：同文件 `run_vad` / cam++ 聚类段
+- 云端引擎入口见 `skills/funasr-transcribe/scripts/qwen_asr.py` 中的 `CLOUD_MODELS` 和 `run_cloud_filetrans`。
+- 本地分人见同文件的 `run_vad` 和 CAM++ 聚类，Understanding 的跨段匹配见 `join_understanding_speakers`。
 - 纪要模板与校验规则：独立仓库 `github.com/QIUZHI27/meeting-notes-expert` 的 `SKILL.md` 与
   `references/minutes-schema.json`（用户级安装于 `~/.agents/skills/meeting-notes-expert`）
 - 第三轮调研（纪要质量闭环）：`docs/landscape-2026-11-r3.md`
@@ -118,15 +126,15 @@ job 状态落 `~/.av2m/jobs/<job_id>/job.json`（可用 `AV2M_JOBS` 覆盖），
 
 ## 参考资源
 
-- 阿里云百炼语音识别文档（message 走 WebSocket SDK，filetrans 走异步任务轮询）
-- README「1b 云端优先」章节：本机最小依赖清单与 ASR_ENGINE 用法
+- 阿里云百炼 [Filetrans 异步转写](https://help.aliyun.com/zh/model-studio/qwen-audio-asr-filetrans-http-api)和 [Understanding 音频理解](https://help.aliyun.com/zh/model-studio/audio-understanding)
+- README 的[云端识别](../README.md#可选的云端识别)说明依赖、临时文件和模型选择。
 
 ## 本机约定
 
-- 本机只走云端识别：环境变量 `ASR_ENGINE=cloud` + `DASHSCOPE_API_KEY`。
+- 设置 `ASR_ENGINE=cloud` 可默认使用云端，命令行显式传参优先。密钥和签名链接不得写入版本库。
 - 依赖装在项目内 `.venv`（Python 3.12，uv 管理），不入库。
 - 仓库代码默认值保持离线 `qwen`，不改公开默认行为。
-- 说话人分离本机走 campp：`--diarize-engine auto` 探测到未装 pyannote.audio 时自动回落并提示；装了 pyannote 则会议模式自动用 pyannote。
+- 本地会议转写的 `--diarize-engine auto` 优先使用 pyannote，未安装时回退到 CAM++ 并提示。
 - 本机未装 demucs：含背景音的素材需先 `pip install demucs`，纯人声素材加 `--no-separate` 绕开。
 - 本地推理走 GPU：`.venv` 装 torch 2.14.1+cu130，RTX 4060 8GB，`--device` 未显式指定时自动选 `cuda:0`。官方 CUDA 索引没有 2.15 版本，升级 torch 前先查 `download.pytorch.org/whl/cu130/torch/` 的实际可用版本。
 - AED 引擎已可用：FireRedASR2S 代码仓在 `~/.local/fire-red-asr2s`，模型在 `~/.cache/modelscope/models/xukaituo--FireRedASR2-AED`。其字级时间戳走 `torchaudio.functional.forced_align`，需要 CUDA 版 torchaudio（当前 2.11.0+cu130）；CPU 版 torchaudio 会让该算子报错并被裸 `except:` 吞掉，时间戳静默退化为 None。
@@ -169,11 +177,11 @@ torch.stack([torch.log_softmax(sc.float(), -1) for sc in gen.scores])   # 每个
 
 **可行的本地绕法**：`--asr-extra "--max-unit 20000"`，把单块上限压到 20 秒，steps 减半、峰值大幅下降。8 分钟样本验证通过两次，无 OOM。注意 `--max-unit` 不在主管线白名单，直接传会报 unrecognized arguments，必须走 `--asr-extra` 透传。代价是发言块被切得更碎，成稿可读性下降。
 
-**更实际的选择**：长素材（>500 块）直接走 `--asr-engine cloud`。message 通道整文件上传，本地不占显存；实测 837 块、689 秒跑完，无截断回退。音频会上传云端，涉密素材不适用。
+**长录音的云端选项**　仅在材料允许上传时使用 `--asr-engine cloud`。Filetrans 由云端整份识别并区分说话人，省去加载本地 ASR 大模型的显存开销。
 
 **已加自动防护（2026-12-05）**：`qwen_transcribe_oom_safe` 捕获 OOM 后把批拆半重试，深度上限 3 层；单块仍装不下时抛可读错误并给出两条建议（改云端 / 压 `--max-unit`）。与 AED 的差异在信号——AED 内部吞异常、OOM 表现为整批空文本，Qwen 直接抛异常，所以 Qwen 侧抓异常而非判空。非 OOM 的 `RuntimeError` 原样抛回，不被误判。
 
-**别把 pyannote 的占用当成泄漏**：云端识别时本机仍在跑 pyannote 分离，GPU 显存 2.3 GB、利用率 100% 是正常工作中，分离完成会自动 `gc_cuda()` 释放。此时终止等于让已完成的分块作废。
+**云端转写时的本地资源**　人声分离仍可能使用 GPU。Filetrans 的说话人标签由云端返回，无需本地 pyannote。Understanding 的跨段声纹匹配会使用本地 CAM++。
 
 ## torchcodec 冲突的规避方式
 

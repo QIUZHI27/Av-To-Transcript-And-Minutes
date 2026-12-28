@@ -106,7 +106,9 @@ if _PYDANTIC_OK:
         diarize_engine: Optional[Literal["campp", "pyannote", "auto"]] = Field(
             None, description="本地说话人分离引擎。auto=会议用 pyannote、其余用 campp")
         asr_engine: Optional[Literal["qwen", "aed", "auto", "cloud"]] = Field(
-            None, description="识别引擎。qwen/aed 本地，cloud 走百炼 qwen-audio-3.1-understanding，auto 按语言路由")
+            None, description="识别引擎。qwen/aed 本地，cloud 默认百炼 Filetrans，auto 按语言路由")
+        cloud_model: Optional[Literal["filetrans", "understanding", "omni", "auto"]] = Field(
+            None, description="仅云端使用。默认和 auto 经 OSS 调用 Filetrans，其他模型需手动指定")
         vad: Optional[Literal["auto", "fsmn", "firered"]] = Field(
             None, description="VAD 后端，auto 按素材自动选择")
         num_speakers: Optional[int] = Field(
@@ -143,6 +145,8 @@ if _PYDANTIC_OK:
                 raise ValueError("auto_separate 与 no_separate 互斥")
             if self.meeting and self.no_diarize:
                 raise ValueError("meeting 与 no_diarize 互斥：--meeting 需要说话人分离产出说话人标签")
+            if self.cloud_model and (self.asr_engine or os.getenv("ASR_ENGINE", "")).strip().lower() != "cloud":
+                raise ValueError("cloud_model 需要 asr_engine=cloud")
             if self.reconcile_overlap and (not self.meeting or self.split_channels
                                            or self.diarize_engine == "campp" or self.asr_engine == "cloud"):
                 raise ValueError("reconcile_overlap 仅支持本地会议、pyannote 和非分声道输入")
@@ -168,7 +172,7 @@ _BOOL_FLAGS = {
 _VALUE_FLAGS = {
     "diarize_engine": "--diarize-engine", "num_speakers": "--num-speakers",
     "min_speakers": "--min-speakers", "max_speakers": "--max-speakers",
-    "asr_engine": "--asr-engine", "language": "--language", "names": "--names",
+    "asr_engine": "--asr-engine", "cloud_model": "--cloud-model", "language": "--language", "names": "--names",
     "hotwords": "--hotwords", "replace": "--replace", "speaker_db": "--speaker-db",
     "vad": "--vad", "output": "--output",
 }
@@ -211,8 +215,12 @@ def job_key(path, options):
         words.append(ROOT / "hotwords.txt")
     defaults = [state.file_hash(p) if p.is_file() else None for p in words]
     engine = options.get("asr_engine") or os.getenv("ASR_ENGINE")
-    # 只让旧版 cloud 已完成任务失效。非云端沿用原有末位，避免重复计算。
-    model = "qwen-audio-3.1-understanding" if (engine or "").strip().lower() == "cloud" else None
+    # 同一模型的默认、auto 和显式选择共享任务。非云端沿用原有键。
+    model = None
+    if (engine or "").strip().lower() == "cloud":
+        options = dict(options)
+        selected = options.pop("cloud_model", None)
+        model = "filetrans" if selected in (None, "auto") else selected
     return state.digest([os.path.normcase(str(src)), content_hash(src), options, defaults,
                          engine, model])[:16]
 

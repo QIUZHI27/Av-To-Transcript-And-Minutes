@@ -24,7 +24,7 @@
 常用参数：
   --meeting               产出带说话人与时间戳的会议原文（正式纪要由会话内 AI 提炼）
   --no-diarize            单人素材跳过说话人分离
-  --asr-engine cloud      默认 qwen-audio-3.1-understanding，可用 --asr-extra "--cloud-model message" 切回旧模型
+  --asr-engine cloud      默认 qwen-audio-3.1-asr-flash-filetrans，可手动指定 --cloud-model understanding 或 omni
   --no-separate           纯人声素材跳过 Demucs 分离，直接转写（更快）
   --names "0=张三,1=李四"  固定说话人姓名（先听一段确认谁是谁）
   --srt                   额外产出字幕（Understanding 使用句级时间，事后补字幕不重转）
@@ -73,6 +73,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 SENTS_PER_PARA = 4  # 转写文稿分段：每几句拼一段
 # 管线自身保留的 qwen_asr 参数，禁止经 --asr-extra 二次传入（否则重复传参会破坏调用契约）
 RESERVED_ASR_ARGS = {"--job-config", "--diarize", "--audio"}
+CLOUD_MODEL_CHOICES = ("filetrans", "understanding", "omni", "auto")
 # 经任务配置 JSON 透传给 qwen_asr 的键（其余参数一律走命令行 extra，避免"未知项"报错）
 ASR_JOB_KEYS = ("threshold", "diarize_engine", "hotwords", "names", "srt", "vtt", "engine")
 
@@ -180,21 +181,23 @@ def split_asr_extra(text: str) -> list:
 def resolve_asr_extra(engine, extra):
     """在判定成稿和识别缓存前显式解析云端模型，确保两层缓存与子进程一致。"""
     extra = list(extra or [])
+    flags = [arg.partition("=")[0] for arg in extra if arg.startswith("--cloud-")]
+    if any(flag not in ("--cloud-model", "--cloud-url") for flag in flags):
+        raise argparse.ArgumentError(None, "不支持的云端参数，仅允许 --cloud-model 和 --cloud-url")
+    if len(flags) != len(set(flags)):
+        raise argparse.ArgumentError(None, "请勿重复指定云端模型或音频 URL")
     if engine != "cloud":
+        if flags:
+            raise argparse.ArgumentError(None, "云端参数需要 --asr-engine cloud")
         return extra, None
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
-    parser.add_argument("--cloud-model", default="auto")
+    parser.add_argument("--cloud-model", choices=CLOUD_MODEL_CHOICES, default="auto")
     parser.add_argument("--cloud-url")
     options, rest = parser.parse_known_args(extra)
-    model = options.cloud_model
-    if model == "auto":
-        if options.cloud_url:
-            model = "filetrans"
-        elif "--cloud-chunked" in rest:
-            model = "message"
-        else:
-            model = "understanding"
+    model = "filetrans" if options.cloud_model == "auto" else options.cloud_model
     if options.cloud_url is not None:
+        if model != "filetrans" or not options.cloud_url.startswith(("https://", "http://")):
+            raise argparse.ArgumentError(None, "--cloud-url 只接受 Filetrans 的 HTTP(S) 音频链接")
         rest += ["--cloud-url", options.cloud_url]
     return rest + ["--cloud-model", model], model
 
@@ -554,7 +557,7 @@ def probe_audio_codec(video: Path) -> str:
 
 def asr_cache_name(threshold=None, diarize_engine=None, hotwords=None, names=None,
                    srt=False, engine=None, extra=None, tag=None, single=False,
-                   dict_hash=None, loudnorm=False, cloud_whole=False) -> str:
+                   dict_hash=None, loudnorm=False) -> str:
     """转写缓存文件名：任一影响识别文本的配置不同 → 缓存不同。
 
     识别引擎（qwen/aed）输出的文本不同，是缓存键的必需维度——漏掉它会让人以为换了引擎、
@@ -592,13 +595,6 @@ def asr_cache_name(threshold=None, diarize_engine=None, hotwords=None, names=Non
         parts.append("词典" + dict_hash)
     if extra:
         parts.append("扩展" + state.digest(state.review_key(extra))[:16])
-    if cloud_whole:
-        # 云端整文件 vs 逐段是两条文本口径不同的路径（句子按词级时间戳重切到发言块），
-        # 必须分开缓存；否则升级后命中旧的逐段结果，让人以为整文件没生效。
-        # 后缀数字是「整文件产出口径」的版本：v1=块级 lines（2026-12-03 之前），
-        # v2=句级 lines（每条带 sentence、时间收紧到真实开口）。旧 v1 缓存不带后缀，
-        # 加 v2 后缀即可让它们自然失配，无需升全局 SCHEMA_VERSION 去连累本地引擎。
-        parts.append("整文件v2")
     return "转写结果" + ("_" + "_".join(parts) if parts else "") + ".json"
 
 
@@ -772,15 +768,12 @@ def call_asr(vocals: Path, opts: dict, force: bool = False, tag: str = None):
             i += 2
         else:
             i += 1
-    # 旧 Message 的整文件与逐段结果仍分开缓存。Understanding 自身有独立的模型参数。
-    cloud_whole = (cloud_model == "message" and not opts.get("no_diarize")
-                   and "--cloud-chunked" not in key_extra)
     cache_json = vocals.parent / asr_cache_name(
         opts.get("threshold"), opts.get("diarize_engine"), opts.get("hotwords"),
         opts.get("names"), bool(opts.get("srt")), _cache_engine(opts.get("engine"), cloud_model),
         key_extra, tag,
         single=bool(opts.get("no_diarize")), dict_hash=opts.get("dict_hash"),
-        loudnorm=bool(opts.get("loudnorm")), cloud_whole=cloud_whole)
+        loudnorm=bool(opts.get("loudnorm")))
     source_fp = audio_fingerprint(vocals)
 
     def _need_srt(payload):
@@ -855,10 +848,21 @@ def call_asr(vocals: Path, opts: dict, force: bool = False, tag: str = None):
     # cmd[3:] 是音频路径之后的参数；音频单独传，避免 worker 侧重复拼一个位置参数。
     res = None
     try:
-        if opts.get("_pipeline") or not opts.get("verbose"):
+        # Filetrans 的异步任务有独立轮询期限。不能因 worker 超时丢失 OSS 清理机会或重复提交。
+        if cloud_model != "filetrans" and (opts.get("_pipeline") or not opts.get("verbose")):
             res = asr_worker(asr_script()).run(vocals, cmd[3:])
         if res is None:
-            run_child(cmd, verbose=bool(opts.get("verbose")), env=child_env())
+            env = child_env()
+            if "--cloud-url" in cmd:
+                # 仅通过本次子进程的环境传递，避免签名出现在命令行和异常中。
+                index = cmd.index("--cloud-url")
+                env["AV2M_CLOUD_URL"] = cmd[index + 1]
+                cmd[index:index + 2] = ["--cloud-url-env"]
+            child = run_child(cmd, verbose=bool(opts.get("verbose")), env=env)
+            if cloud_model == "filetrans" and getattr(child, "stderr", None):
+                for line in child.stderr.splitlines():
+                    if "OSS" in line:
+                        print(re.sub(r"https?://\S+", "[链接已隐藏]", line), file=sys.stderr)
         elif not res[0]:
             raise RuntimeError(f"转写失败：{res[1]}")
     finally:
@@ -2000,10 +2004,12 @@ def _main():
                     default=env_default("ASR_ENGINE", ("qwen", "aed", "auto", "cloud"), "qwen"),
                     help="识别引擎：qwen=Qwen3-ASR-1.7B（默认，多语言）；aed=FireRedASR2-AED（中/英/粤更准）；"
                          "auto=按 --language 路由（中/英/粤走 aed，其余走 qwen）；"
-                         "cloud=阿里云百炼（需 DASHSCOPE_API_KEY，默认 qwen-audio-3.1-understanding，"
-                         "长录音自动分段，有 --cloud-url 时默认 filetrans；"
-                         "切换模型如 --asr-extra \"--cloud-model message\"，也支持 omni）；"
+                         "cloud=阿里云百炼（需 DASHSCOPE_API_KEY，默认 qwen-audio-3.1-asr-flash-filetrans）；"
                          "可用环境变量 ASR_ENGINE 改本机默认值")
+    ap.add_argument("--cloud-model", choices=CLOUD_MODEL_CHOICES,
+                    help="云端默认和 auto 均用 Filetrans，本地音频自动经 OSS 临时上传。"
+                         "可手动选择 understanding 或 omni，失败不会自动切换模型")
+    ap.add_argument("--cloud-url", help="Filetrans 已有的 HTTP(S) 音频链接，仅用于单文件")
     ap.add_argument("--itn", action="store_true",
                     help="中文逆文本正则化：三百二十万元->320万元、百分之八十->80%%，"
                          "二零二六年十月十五日->2026年10月15日（自写规则，零依赖）")
@@ -2036,8 +2042,6 @@ def _main():
     ap.add_argument("--asr-extra", default=None,
                     help="其余 qwen_asr 参数原样透传（如 '--fuzzy --min-seg 300'）；"
                          "变更后自动用新缓存重转")
-    ap.add_argument("--cloud-chunked", action="store_true",
-                    help="本地录音使用云端 Message 逐段识别（未指定子模型时自动选择 Message）")
     ap.add_argument("--low-conf-mark", type=float, default=0.6,
                     help="会议原文里置信度低于此值(0-1)的段落行尾加【待校对】标记（默认 0.6；"
                          "置信度仅 AED/Qwen 引擎产出，云端与旧缓存缺字段不标记）。"
@@ -2083,7 +2087,13 @@ def _main():
                     help="把运行结果打成单个 JSON 对象输出到 stdout（供 agent / 脚本消费）；"
                          "进度与日志仍走 stderr，人类可读输出默认不变。"
                          "退出码固定：0 成功 / 1 有素材失败 / 2 参数错误 / 20 输入不存在 / 30 参数冲突")
-    args = ap.parse_args()
+    # 这两项也支持主管线直接指定。旧调用 --asr-extra "--cloud-model=xxx"
+    # 的值会被 argparse 错当成另一个顶层选项，合成单个参数以保留原语义。
+    argv = sys.argv[1:]
+    for i in range(len(argv) - 2, -1, -1):
+        if argv[i] == "--asr-extra" and argv[i + 1].startswith(("--cloud-model=", "--cloud-url=")):
+            argv[i:i + 2] = ["--asr-extra=" + argv[i + 1]]
+    args = ap.parse_args(argv)
     if args.docx_only and (args.no_asr or args.srt or args.vtt or args.rttm or args.flat
                            or args.log or args.prune_cache or args.cache_max_age is not None
                            or args.cache_max_size):
@@ -2117,6 +2127,21 @@ def _main():
                                     or args.prune_cache or not args.input or not Path(args.input).is_file()):
         emit_error(args.json_out, EXIT_USAGE, "--include-transcript 需要 --json 和单文件转写")
         return EXIT_USAGE
+    # 监听、清缓存和查找历史任务前先校验，已移除的参数不能静默命中旧稿。
+    custom_extra = split_asr_extra(args.asr_extra) if args.asr_extra else []
+    if args.cloud_model is not None:
+        custom_extra += ["--cloud-model", args.cloud_model]
+    if args.cloud_url is not None:
+        custom_extra += ["--cloud-url", args.cloud_url]
+    try:
+        custom_extra, cloud_model = resolve_asr_extra(args.asr_engine, custom_extra)
+    except argparse.ArgumentError as exc:
+        emit_error(args.json_out, EXIT_USAGE, f"转写参数有误：{exc}")
+        return EXIT_USAGE
+    if "--cloud-url" in custom_extra and (args.watch or args.also_file or args.split_channels
+                                          or not args.input or Path(args.input).is_dir()):
+        emit_error(args.json_out, EXIT_CONFLICT, "--cloud-url 只适用于单文件且不能分声道")
+        return EXIT_CONFLICT
     if args.watch:
         # 监视模式下本进程只做投递：把本次除 input/--watch 外的全部参数原样透传给
         # 子进程，语义与用户手工跑一次完全一致，不复制任何管线逻辑。
@@ -2186,15 +2211,7 @@ def _main():
         emit_error(args.json_out, EXIT_INPUT_MISSING, "没找到视频/音频文件")
         return EXIT_INPUT_MISSING
 
-    # 先解析云端模型。只有需要本地分离的会议才探测 pyannote，缺失时回落 campp。
-    custom_extra = split_asr_extra(args.asr_extra) if args.asr_extra else []
-    if args.cloud_chunked:
-        custom_extra.insert(0, "--cloud-chunked")
-    try:
-        custom_extra, cloud_model = resolve_asr_extra(args.asr_engine, custom_extra)
-    except argparse.ArgumentError as exc:
-        emit_error(args.json_out, EXIT_USAGE, f"--asr-extra 参数有误：{exc}")
-        return EXIT_USAGE
+    # 只有需要本地分离的会议才探测 pyannote，缺失时回落 campp。
     if args.diarize_engine == "auto":
         if cloud_model in ("understanding", "filetrans"):
             diarize_engine = None
@@ -2244,7 +2261,7 @@ def _main():
             dict_hash = None
     # 普通确定性替换留在出稿层，--fuzzy / 写回词典保留引擎原有行为。
     rules = []
-    if not args.replace_save and not args.asr_extra:
+    if not args.replace_save and (not args.asr_extra or custom_extra == ["--cloud-model", cloud_model]):
         try:
             rules = state.corrections(replace_file_arg, args.replace)
         except (OSError, UnicodeError) as exc:

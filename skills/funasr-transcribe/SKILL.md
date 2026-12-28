@@ -1,6 +1,6 @@
 ---
 name: funasr-transcribe
-description: "音视频转文字，支持离线识别和阿里云百炼云端转写。录音/音频/视频转文字、会议访谈与会议录像转写、说话人分离（谁在何时说了什么）、字幕 SRT/VTT 生成、专名纠错、无标点文本恢复标点、录音情绪分析。本地主力 Qwen3-ASR-1.7B + FunASR VAD/声纹，备选 FireRedASR2-AED，云端本地文件默认使用 qwen-audio-3.1-understanding。Use whenever the user mentions transcribing a recording, speech-to-text, audio-to-text, video-to-text, meeting or interview transcription, subtitles/SRT/VTT from audio or video, speaker diarization, punctuation restoration, proper-noun correction, or emotion analysis of audio — even if they just drop an audio or video file and say 转一下 or 整理成文字."
+description: "音视频转文字，支持离线识别和阿里云百炼云端转写。录音/音频/视频转文字、会议访谈与会议录像转写、说话人分离（谁在何时说了什么）、字幕 SRT/VTT 生成、专名纠错、无标点文本恢复标点、录音情绪分析。本地主力 Qwen3-ASR-1.7B + FunASR VAD/声纹，备选 FireRedASR2-AED，云端默认使用 qwen-audio-3.1-asr-flash-filetrans。Use whenever the user mentions transcribing a recording, speech-to-text, audio-to-text, video-to-text, meeting or interview transcription, subtitles/SRT/VTT from audio or video, speaker diarization, punctuation restoration, proper-noun correction, or emotion analysis of audio — even if they just drop an audio or video file and say 转一下 or 整理成文字."
 ---
 
 # 本地与云端语音转写
@@ -11,7 +11,7 @@ description: "音视频转文字，支持离线识别和阿里云百炼云端转
 >
 > **选择识别引擎**　命令行优先采用 `--asr-engine`，其次读取 `ASR_ENGINE`，未指定时使用本地 Qwen。Windows 的 `会议转写.cmd` 固定使用本地 Qwen 和 CUDA。首次使用本地模型需要下载权重，模型就绪后可离线识别。
 >
-> 云端模式会把音频发给服务商。仅在材料允许上传且已配置 `DASHSCOPE_API_KEY` 时使用。需要确保在本地识别时，显式传入 `--asr-engine qwen`。
+> 云端模式会把音频和热词发给服务商。仅在材料允许上传且已配置 `DASHSCOPE_API_KEY` 时使用。默认 Filetrans 转写本地录音还需要 OSS 配置。需要离线识别时，显式传入 `--asr-engine qwen`。
 
 ## 快速决策（按需求选脚本）
 
@@ -21,7 +21,7 @@ description: "音视频转文字，支持离线识别和阿里云百炼云端转
 | 视频/会议要带时间戳与说话人标签的原文 | 上条加 `--meeting`（出会议原文底稿，正式总结再按 meeting-notes-expert 提炼；会议场景为会议纪要） |
 | **日常转写（首选）**：单人或不需要区分说话人 | `python <技能目录>/scripts/qwen_asr.py <音频文件>` |
 | 会议/访谈，要区分"谁说了什么" | `python .../qwen_asr.py <音频文件> --diarize` |
-| 要字幕文件（SRT，可带说话人标签） | 加 `--srt`。本地可用强制对齐，Understanding 使用句级时间戳。 |
+| 要字幕文件（SRT，可带说话人标签） | 加 `--srt`。本地可用强制对齐，Filetrans 和 Understanding 使用句级时间戳。 |
 | 专有名词/人名总听错 | 加 `--replace "错词=>对词"`（确定性替换） |
 | 录音嘈杂/带背景音乐 | 加 `--denoise`（ZipEnhancer 前处理，见约束 5） |
 | 可选云端识别 | `python scripts/qwen_asr.py <音频> --engine cloud`（在技能目录执行，服务可能收费，详见云端配置） |
@@ -77,37 +77,38 @@ python qwen_asr.py 长录音.m4a --hotwords "标准光源,试样单"   # 热词�
 
 仅处理已获准上传的材料。转写前确认音频和热词都可发送到百炼，配置环境变量 `DASHSCOPE_API_KEY`。管线用 `--asr-engine cloud`，引擎脚本用 `--engine cloud`。管线也可通过 `ASR_ENGINE=cloud` 设置默认值。计费方式、免费额度及有效期按模型和地域区分，见[百炼计费表](https://help.aliyun.com/zh/model-studio/model-pricing)及账户控制台。
 
-从项目根目录执行以下命令。日常转写选第一条即可，其他示例用于明确切换模型或输出字幕。
+v2.23.0 的云端默认模型是 Filetrans。转写本地文件还需在运行环境中配置 `OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`、`OSS_ENDPOINT` 和 `OSS_BUCKET`，用于私有临时对象的上传、签名和清理。不要把密钥或签名链接写入脚本、日志或版本库。
+
+从项目根目录执行。第一条是常规会议转写，第二条手动切换到 Understanding，后两条直接调用引擎。
 
 ```bash
 python av_to_transcript_and_minutes.py 会议录音.m4a --asr-engine cloud --meeting --docx-only
-python av_to_transcript_and_minutes.py 会议录音.m4a --asr-engine cloud --meeting --asr-extra "--cloud-model message"
+python av_to_transcript_and_minutes.py 会议录音.m4a --asr-engine cloud --meeting --cloud-model understanding
 python skills/funasr-transcribe/scripts/qwen_asr.py 会议录音.m4a --engine cloud --diarize --srt
-python skills/funasr-transcribe/scripts/qwen_asr.py 会议录音.m4a --engine cloud --diarize --cloud-chunked
 python skills/funasr-transcribe/scripts/qwen_asr.py 会议录音.m4a --engine cloud --diarize --cloud-url "https://example.com/meeting.wav"
 ```
 
 | `--cloud-model` | 模型 | 识别与时间戳 |
 | --- | --- | --- |
-| `understanding` | `qwen-audio-3.1-understanding` | 本地文件默认使用。云端分角色转写，返回句级时间。 |
-| `message` | `qwen-audio-3.1-asr-flash-message` | DashScope SDK 通过 WebSocket 直传，返回词级时间。分人时将识别结果按时间分配给本地发言块。 |
-| `filetrans` | `qwen-audio-3.1-asr-flash-filetrans` | 服务端异步读取 HTTP(S) 链接。可由云端分人，脚本按句保存时间和说话人。 |
+| `auto`、`filetrans` | `qwen-audio-3.1-asr-flash-filetrans` | 默认。整份录音异步转写，云端分人，按句保存时间和说话人。 |
+| `understanding` | `qwen-audio-3.1-understanding` | 仅手动选择。直接上传本地音频，无需 OSS。云端分角色转写，返回句级时间。 |
 | `omni` | `qwen3.8-omni-flash` | 通过 OpenAI 兼容接口分段转写，模型只返回文字。 |
 
-管线用 `--asr-extra "--cloud-model 子模型"` 显式选择。使用默认的 `auto` 时，给出 `--cloud-url` 就走 Filetrans。没有链接时，`--cloud-chunked` 会选择 Message 逐段识别，其余情况走 Understanding。管线的 `--no-diarize` 与 `--meeting` 互斥。可在运行清单或 `--json` 响应的 `options.cloud_model` 查看解析后的模型。
+主管线和引擎都可用 `--cloud-model` 选模型，主管线也兼容 `--asr-extra "--cloud-model understanding"`。MCP 的对应选项是 `cloud_model`。管线的 `--no-diarize` 与 `--meeting` 互斥。运行清单或 `--json` 响应的 `options.cloud_model` 记录最终使用的模型。
+
+#### Filetrans 的音频来源
+
+- **本地录音**　程序在 OSS 的 `av-transcribe/` 前缀下创建私有临时对象，用签名链接提交[异步转写任务](https://help.aliyun.com/zh/model-studio/qwen-audio-asr-filetrans-http-api)，轮询结果并提取句子及说话人。任务结束后自动删除本次上传的临时对象并核实删除结果。若进程被强制中止或清理报错，核对存储桶中的残留对象。
+- **已有链接**　主管线和引擎都可传 `--cloud-url "<音频链接>"`，服务端读取指定的 HTTP(S) 地址，跳过 OSS 上传和自动清理。主管线仅支持与链接内容相符的单个本地输入文件，不能同时监视目录或分声道。确保链接在任务期间可访问，需分人时提供单声道录音。
+- **失败处理**　Filetrans 失败时不会自动切换模型。先核对云端任务状态和失败原因，再决定是否手动重提，避免重复计费。
+- **热词**　Filetrans 使用即时热词表。Understanding 和 Omni 把热词作为提示词中的参考写法。已确认的错字可用 `--replace` 纠正，改写前核对上下文。
 
 #### Understanding 的长录音处理
 
 - **输入**　[官方音频理解接口](https://help.aliyun.com/zh/model-studio/audio-understanding)每次接收一条不超过 10 分钟的音频。脚本通过原生 HTTP 接口发送 Base64 编码的 16 kHz 单声道 PCM16 WAV。为兼容旧域名 16 MiB 的请求体限制，程序按 340 秒的目标时长估算段数并均分录音，在预定切点前后 8 秒内搜索低能量区。段与段连续，无需手动切音频。
 - **转写**　提示词要求逐句保留原话、数字与短应答，按 `[SPK|时间段]转录文本` 输出。各段时间会换算到同一条录音时间轴。长录音分人时，本地 CAM++ 按声纹匹配跨段编号。匹配把握不足时保留独立编号，切勿据此推算参会人数或真实姓名。
-- **字幕**　模型只给出句级时间。长句按 `--max-line` 拆成多条字幕时，句内切点按比例估算。需要精确字词边界时可选择 Message 的词级时间戳，或使用本地强制对齐。
+- **字幕**　模型只给出句级时间。长句按 `--max-line` 拆成多条字幕时，句内切点按比例估算。需要精确字词边界时可使用本地强制对齐。
 - **失败处理**　遇到特定的 HTTP 400 输出错误、格式不完整、时间越界或疑似截断时，只二分出错的片段重试。每个初始片段最多二分 8 次，短于 2 秒的片段不再拆分。若仍有片段失败，报告失败，不交付不完整的转写。
-- **热词**　Understanding 和 Omni 把热词作为提示词中的参考写法。Message 和 Filetrans 使用即时热词表。已确认的错字可用 `--replace` 纠正，改写前核对上下文。
-
-#### Message 与 Filetrans
-
-- **Message**　带 `--diarize` 的整文件模式先由本地模型划分发言块，再用云端词级时间戳确定归属，按云端句子边界生成 `lines`。最后一个词的结束时间早于录音总时长的 80% 或句子缺少词级时间戳时，自动回退到逐段识别。可用 `--cloud-chunked` 强制逐段。整文件模式遇到限流、服务端错误或网络异常时会退避重试。
-- **Filetrans**　直接调用引擎时，位置参数对应本地文件及输出位置，服务端实际读取 `--cloud-url` 中的音频。需分人时提供单声道文件。确认链接在任务处理期间可访问，并保护带签名的 URL。脚本使用 `input.file_urls` 提交任务，轮询成功后从结果中提取句子及说话人。详见[官方接口](https://help.aliyun.com/zh/model-studio/qwen-audio-asr-filetrans-http-api)。
 
 ### 本地 VAD 断句
 
@@ -136,7 +137,7 @@ python diarize.py 访谈录音.m4a --threshold 0.7
 4. **`--replace` 优于 `--hotwords`**：热词只是 prompt 偏置（ASR 对 prompt 服从度低，实测连繁简都改不动）；`--replace` 是识别后确定性替换，必中。同音异字用 `--fuzzy`（需 pypinyin + rapidfuzz；本机 rapidfuzz 已装、pypinyin 未装，用模糊匹配前先补装）。
 5. **`--denoise` 是条件性收益**：实测合成白噪声场景**无改善甚至更差**（「开放时间」→「派班时间」）；仅在真实含 BGM/强噪素材上试，干净素材不加任何前处理最好。
 6. GPU 上模型输出的 tensor 转 numpy 必须先 `.cpu()`；Windows 原生 Python 不认 Git Bash 的 `/tmp` 路径，临时文件用 `tempfile.gettempdir()`。
-7. 本地可用 fa-zh 强制对齐取得字级时间戳。Understanding 返回句级时间戳，长句内的字幕切点按比例估算。单条过长时调小 `--max-line`。
+7. 本地可用 fa-zh 强制对齐取得字级时间戳。Filetrans 和 Understanding 返回句级时间戳。单条过长时调小 `--max-line`。
 8. **`--vad firered` 有两道坎**（2026-10-01 修）：① fireredvad 断言输入必须 16kHz，而链路给进来的是 44.1kHz 立体声，必须先重采样；② 还**必须落成 PCM_16 文件**再喂——它的 fbank 按 int16 数值范围取特征，直接传 float32(-1..1) 会让特征幅度小三万倍左右，概率趋近 0 且**不报错**，表现为静默判成「全非语音」（实测 probs max 0.0031 对比正确路径 0.9998）。改完实测切出 2 个语音段。
 9. **ITN 用自写规则**：WeTextProcessing 依赖 pynini（Windows 只有源码包，需 MSVC Build Tools 编译，本机装不上），fun_text_processing 不在 PyPI，故由 `itn_zh.py` 自写零依赖规则；只转高置信模式，约数与非数量用法（一起 / 十分 / 三天打鱼 / 三五个）保持原样。单测：`python scripts/test_itn_zh.py`。
 10. **声道分轨必须跳过 Demucs**：Demucs 按立体声混音做人声分离，会打破左右声道独立性，而分轨的全部价值就在于两路各自干净——`--split-channels` 已自动跳过分离与声纹聚类。
@@ -144,7 +145,7 @@ python diarize.py 访谈录音.m4a --threshold 0.7
 12. **「素材是否本来就干净」无法用能量差判断**（对照实验证伪，勿再尝试）：纯人声 TTS 的人声与背景音差 15.1 dB，人声+440Hz 背景乐差 12.7 dB，只差 2.4 dB，判据区分不出有无背景。需要跳过分离时手动加 `--no-separate`。
 13. **emotion2vec 只做情绪识别，不做音频事件检测**：它输出 8 类情绪（开心/难过/厌恶/中立/生气/惊讶/害怕/兴奋）的整段打分；**笑声、掌声这类事件它识别不了**，需要另装事件检测模型（如 AudioSet 系分类器），别把它当事件标注用。
 14. **声纹库依赖本地 CAM++**　Understanding 开启分人时也可用 `--speaker-db`。pyannote 路径不产出声纹向量，会跳过声纹库并提示。裸写或 `--speaker-db auto` 使用音频同目录（链路场景为输出目录）的 `speaker_db.json`，有则复用无则建库，命中自动更新。显式路径建库仍用 `--speaker-db-save`。命中阈值默认 0.75。
-15. **云端密钥与本地资源**　从环境变量读取 `DASHSCOPE_API_KEY`，Windows 兼容注册表 `HKCU\Environment`。不要把密钥写入代码或配置文件。Message 需要 DashScope SDK。云端识别不加载本地 ASR 大模型，长录音的 CAM++ 声纹匹配、人声分离等仍可使用本地 GPU。
+15. **云端密钥与本地资源**　从环境变量读取 `DASHSCOPE_API_KEY`，Windows 兼容注册表 `HKCU\Environment`。云端识别不加载本地 ASR 大模型。Filetrans 直接使用云端分人结果，Understanding 的跨段声纹匹配、人声分离等仍可使用本地 GPU。
 
 ## 环境自检
 
@@ -227,7 +228,7 @@ python av_to_transcript_and_minutes.py 录像.mp4 --max-cps 9 --min-dur 800   # 
 
 管线通过「热词表 + 纠错词典」双机制维护专名准确率，两个文件都放**管线根目录固定位置**，**自动加载、无需任何参数**，且**平铺模式（--flat）不会删除它们**：
 
-- `hotwords.txt` 每行一个词，支持 # 注释。Message 和 Filetrans 的即时热词表取前 50 条，Understanding 通过提示词提供参考写法。热词只能提高识别概率，短插入句仍有漏识别的可能。
+- `hotwords.txt` 每行一个词，支持 # 注释。Filetrans 的即时热词表取前 50 条，Understanding 通过提示词提供参考写法。热词只能提高识别概率，短插入句仍有漏识别的可能。
 - `replace_dict.txt`：纠错词典，每行「错=>对」，识别后**确定性全文替换**（比热词可靠）。收词原则：确认为错写的专名；常用词组合慎收（全文替换会误伤）。
 - **维护方式**：纪要核稿确认的新专名写进热词表（提升识别）、确认的错写写进词典（事后兜底）。两个文件改动后**新转写自动生效**（内容进缓存指纹：词典哈希 + 热词哈希），已交付素材不追溯（需 `--force` 重跑）。
 - `--replace-save` 可把本次 `--replace` 条目合并回写词典。模板见仓库根 `*.example.txt`。

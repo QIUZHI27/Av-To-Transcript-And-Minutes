@@ -2,9 +2,8 @@
 """cloud 引擎离线单测：百炼三通道的纯逻辑与解析（全程 mock，零网络零 API 花费）。
 
 运行：python scripts/test_cloud_units.py
-覆盖：_cloud_hotword_vocab 即时词表 / cloud_post 退避重试 / _cloud_message_seg 解析与字级
-      时间戳展开 / _cloud_omni_seg 请求体与文本提取 / cloud_transcribe_batch 保序与后处理链 /
-      load_dashscope_key 取值优先级与无密钥友好退出 / 整文件词级归属与截断保护。
+覆盖：云端模型选择、Filetrans 即时词表与任务轮询、Understanding 分段和跨段声纹、
+      Omni 请求与逐段后处理、cloud_post 退避重试、密钥获取及音频边界。
 """
 import os
 import sys
@@ -16,10 +15,8 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import qwen_asr
-from qwen_asr import (_cloud_hotword_vocab, _cloud_message_seg, _cloud_omni_seg,
-                      cloud_transcribe_batch, load_dashscope_key,
-                      cloud_word_items, assign_words_to_units, whole_file_coverage_ok,
-                      cloud_transcribe_whole_file, drop_trailing_pseudo_stop)
+from qwen_asr import (_cloud_hotword_vocab, _cloud_omni_seg, cloud_transcribe_batch,
+                      load_dashscope_key, drop_trailing_pseudo_stop)
 
 fails = []
 
@@ -137,82 +134,45 @@ try:
 finally:
     _restore_requests(old)
 
-print("[3] _cloud_message_seg 解析与字级时间戳（mock dashscope SDK）")
+print("[3] 云端模型选择与参数冲突")
 
 
-class _RecRes:
-    def __init__(self, status_code=200, sents=None, message=""):
-        self.status_code = status_code
-        self._sents = sents or []
-        self.message = message
+def test_cloud_cli():
+    """用不存在的素材在参数解析后终止，不加载真实模型或凭据。"""
+    import io
+    from contextlib import redirect_stderr
+    from unittest.mock import Mock, patch
 
-    def get_sentence(self):
-        return self._sents
-
-
-def _install_fake_dashscope(res):
-    dash = types.ModuleType("dashscope")
-    dash.api_key = None
-    audio = types.ModuleType("dashscope.audio")
-    asr = types.ModuleType("dashscope.audio.asr")
-    captured = {}
-
-    class Recognition:
-        def __init__(self, **kw):
-            captured.update(kw)
-
-        def call(self, path):
-            captured["path"] = path
-            return res
-
-    asr.Recognition = Recognition
-    dash.audio = audio
-    audio.asr = asr
-    mods = {"dashscope": dash, "dashscope.audio": audio, "dashscope.audio.asr": asr}
-    saved = {k: sys.modules.get(k) for k in mods}
-    sys.modules.update(mods)
-    return captured, saved
-
-
-def _restore_saved(saved):
-    for k, v in saved.items():
-        if v is None:
-            sys.modules.pop(k, None)
-        else:
-            sys.modules[k] = v
+    with tempfile.TemporaryDirectory() as td, patch.dict(sys.modules, torch=Mock()):
+        argv = [str(Path(td) / "missing.wav"), "--engine", "cloud", "--device", "cuda:0", "--vad", "fsmn"]
+        cfg = Path(td) / "job.json"
+        cfg.write_text('{"cloud_model":"message"}', encoding="utf-8")
+        for name, extra, expected, error in [
+            ("本地文件默认使用 Filetrans", [], "filetrans", None),
+            ("显式 auto 使用 Filetrans", ["--cloud-model", "auto"], "filetrans", None),
+            ("可显式选择 Understanding", ["--cloud-model", "understanding"], "understanding", None),
+            ("可显式选择 Omni", ["--cloud-model", "omni"], "omni", None),
+            ("拒绝旧参数 message", ["--cloud-model", "message"], None, "message"),
+            ("拒绝已停用的分块参数", ["--cloud-chunked"], None, "--cloud-chunked"),
+            ("拒绝旧任务配置", ["--job-config", str(cfg)], None, "云端模型无效"),
+            ("拒绝 Understanding 与 URL 混用", ["--cloud-model", "understanding",
+                                             "--cloud-url", "https://example.org/a.wav"], None, "--cloud-url"),
+        ]:
+            log = io.StringIO()
+            with redirect_stderr(log):
+                try:
+                    qwen_asr.run_single(argv + extra)
+                except SystemExit as exc:
+                    if error:
+                        check(name, exc.code == 2 and error in log.getvalue(), str(exc))
+                    else:
+                        check(name, "音频文件不存在" in str(exc)
+                              and qwen_asr.CLOUD_MODELS[expected] in log.getvalue(), log.getvalue())
+                else:
+                    check(name + " 应在处理音频前退出", False)
 
 
-sents = [
-    {"text": "开放时间，",
-     "words": [{"text": "开放", "begin_time": 0, "end_time": 400},
-               {"text": "时间", "begin_time": 400, "end_time": 800}]},
-    {"text": "早上九点。",
-     "words": [{"text": "早上", "begin_time": 800, "end_time": 1200},
-               {"text": "九点", "begin_time": 1200, "end_time": 1600}]},
-]
-cap, saved = _install_fake_dashscope(_RecRes(sents=sents))
-try:
-    txt, ts = _cloud_message_seg("dummy.wav", {"key": "sk-x", "hotwords": "示例公司"})
-    check("SDK 收到指定音频", cap.get("path") == "dummy.wav", cap.get("path"))
-    check("文本拼接", txt == "开放时间，早上九点。", txt)
-    check("字级时间戳展开(8 字符)", len(ts) == 8, len(ts))
-    check("词内均分", ts[0] == [0, 200] and ts[1] == [200, 400], ts[:2])
-    check("末字符时间戳", ts[-1] == [1400, 1600], ts[-1])
-    check("热词进 vocabulary", cap.get("vocabulary") == {"示例公司": 4}, cap.get("vocabulary"))
-    check("model 走 message 通道", cap.get("model") == qwen_asr.CLOUD_MODELS["message"], cap.get("model"))
-    check("sample_rate=16000", cap.get("sample_rate") == 16000, cap.get("sample_rate"))
-finally:
-    _restore_saved(saved)
-
-cap, saved = _install_fake_dashscope(_RecRes(status_code=400, message="bad"))
-try:
-    try:
-        _cloud_message_seg("d.wav", {"key": "sk"})
-        check("非 200 退出", False)
-    except SystemExit as e:
-        check("非 200 退出", "message 通道失败" in str(e), str(e))
-finally:
-    _restore_saved(saved)
+test_cloud_cli()
 
 print("[4] _cloud_omni_seg 请求体与文本提取（mock cloud_post）")
 
@@ -274,7 +234,11 @@ def test_cloud_filetrans():
             qwen_asr.run_cloud_filetrans(args, path, None, None, None, None, {0: "甲"},
                                          logs.append, qwen_asr.time.time(), path.with_suffix(".wav"))
 
+        args.rttm = True
         run()
+        rows = path.with_suffix(".rttm").read_text(encoding="utf-8").splitlines()
+        check("Filetrans 引擎直出 RTTM", len(rows) == 2 and " 甲 " in rows[0] and " spk1 " in rows[1])
+        args.rttm = False
         request = fake.post.call_args.kwargs["json"]
         check("filetrans 单个文件列表与识别参数", request["input"] == {"file_urls": [args.cloud_url]}
               and request["parameters"] == {"vocabulary": {"示例": 4, "专名": 4},
@@ -293,9 +257,10 @@ def test_cloud_filetrans():
         fake.get.side_effect = [_Resp(200, {"output": {"task_status": "SUCCEEDED",
                                                        "transcription_url": url}}), result]
         run()
-        check("filetrans 空参数仍传对象，兼容直接下载链接",
-              fake.post.call_args.kwargs["json"]["parameters"] == {}
-              and json.loads(path.read_text(encoding="utf-8"))["text"] == "示例专名")
+        plain = json.loads(path.read_text(encoding="utf-8"))
+        check("filetrans 空参数仍传对象，不分人模式不保留说话人标签",
+              fake.post.call_args.kwargs["json"]["parameters"] == {} and plain["text"] == "示例专名"
+              and all(line["spk"] is None and not line["spk_name"] for line in plain["lines"]))
         path.unlink()
         for name, responses in [
             ("查询失败", [_Resp(403, text=url)]),
@@ -317,6 +282,98 @@ def test_cloud_filetrans():
 
 
 test_cloud_filetrans()
+
+
+def test_filetrans_oss():
+    """临时对象只在任务期间存在。模拟成功、失败、超时、冲突与清理异常。"""
+    from unittest.mock import Mock, patch
+    import json
+    import re
+
+    secret = "mock-private"
+    signed_url = f"https://example.org/a.wav?signature={secret}"
+    env = dict(OSS_ENDPOINT="oss.example.org", OSS_BUCKET="example",
+               OSS_ACCESS_KEY_ID="test-id", OSS_ACCESS_KEY_SECRET=secret)
+    sdk, logs = Mock(), []
+    bucket = sdk.Bucket.return_value
+    bucket.sign_url.return_value = signed_url
+    bucket.object_exists.return_value = False
+    args = types.SimpleNamespace(cloud_url=None, diarize=True, language=None, srt=False)
+    with patch.dict(os.environ, env), patch.dict(sys.modules, oss2=sdk), \
+            patch.object(qwen_asr, "load_dashscope_key", return_value=secret), \
+            patch.object(qwen_asr, "_filetrans_request") as request, tempfile.TemporaryDirectory() as td:
+        audio = Path(td) / "private-recording.wav"
+        audio.write_bytes(b"fixture")
+        path = audio.with_suffix(".json")
+
+        def run():
+            qwen_asr.run_cloud_filetrans(args, path, None, None, None, None, {},
+                                         logs.append, qwen_asr.time.time(), audio, local_wav=audio)
+
+        request.return_value = ({"sentences": [{"text": "测试", "end_time": 300}]}, {})
+        run()
+        key, wav = bucket.put_object_from_file.call_args.args
+        headers = bucket.put_object_from_file.call_args.kwargs["headers"]
+        check("私有上传、随机对象名、禁止覆盖", re.fullmatch(r"av-transcribe/[a-f0-9]{32}\.wav", key)
+              and wav == str(audio) and headers["x-oss-object-acl"] == "private"
+              and headers["x-oss-forbid-overwrite"] == "true" and sdk.Bucket.call_args.args[1].startswith("https://"))
+        check("仅提交一次，签名及删除对象一致", request.call_count == 1
+              and request.call_args.args[1] == signed_url and bucket.sign_url.call_args.args[:2] == ("GET", key)
+              and bucket.delete_object.call_args.args == (key,) and bucket.object_exists.call_args.args == (key,))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        check("产物与日志无签名", "url" not in data and data["engine"] == qwen_asr.CLOUD_MODELS["filetrans"]
+              and secret not in str(data) + "".join(logs))
+        path.unlink()
+        bucket.reset_mock()
+        request.side_effect = SystemExit("查询失败")
+        try:
+            run()
+        except SystemExit as exc:
+            check("识别异常仍删除临时对象", str(exc) == "查询失败" and bucket.delete_object.call_count == 1
+                  and not path.exists())
+        else:
+            check("识别失败不得静默成功", False)
+        request.reset_mock(side_effect=True)
+        for stage in ("签名", "超时", "冲突"):
+            bucket.reset_mock(side_effect=True)
+            if stage == "签名":
+                bucket.sign_url.side_effect = RuntimeError(signed_url)
+            else:
+                bucket.put_object_from_file.side_effect = TimeoutError(signed_url)
+                bucket.object_exists.side_effect = [True, False]
+                bucket.head_object.return_value.headers = {}
+                if stage == "超时":
+                    def recover_metadata(key):
+                        return types.SimpleNamespace(headers=bucket.put_object_from_file.call_args.kwargs["headers"])
+                    bucket.head_object.side_effect = recover_metadata
+            try:
+                run()
+            except SystemExit as exc:
+                check(f"OSS {stage}失败脱敏，按归属清理", not request.called and not path.exists()
+                      and bucket.delete_object.call_count == int(stage != "冲突")
+                      and secret not in str(exc) + "".join(logs))
+            else:
+                check(f"OSS {stage}失败不得继续提交", False)
+        bucket.reset_mock(side_effect=True)
+        bucket.delete_object.side_effect = RuntimeError(secret)
+        run()
+        check("清理失败告警且不丢失已付费结果", path.exists() and any("清理未确认" in line for line in logs)
+              and secret not in "".join(logs))
+        sdk.reset_mock()
+        with patch.dict(os.environ, OSS_BUCKET=""):
+            with qwen_asr.filetrans_source(signed_url, audio, logs.append) as source:
+                check("已有 URL 跳过 OSS", source == signed_url and not sdk.Bucket.called)
+            for url in (None, "", "file:///a.wav"):
+                try:
+                    with qwen_asr.filetrans_source(url, audio, logs.append):
+                        check("参数无效不得上传", False)
+                except SystemExit as exc:
+                    check("无配置或无效 URL 提前退出", not sdk.Bucket.called and
+                          ("understanding" if url is None else "HTTP") in str(exc))
+    check("OSS 测试临时目录已回收", not Path(td).exists())
+
+
+test_filetrans_oss()
 
 
 def test_understanding():
@@ -420,7 +477,7 @@ def test_understanding_speakers_and_subtitles():
     args = types.SimpleNamespace(max_line=8, min_dur=0, max_cps=0)
     first = row(0, 0)
     second = dict(row(300, 1), text="嗯。", end_ms=750)
-    subs = qwen_asr.understanding_subtitles([first, second], args)
+    subs = qwen_asr.cloud_sentence_subtitles([first, second], args)
     main = [s for s in subs if s["spk"] == 0]
     check("长句按比例切分，短插话不截短原发言", len(main) >= 2
           and "".join(s["text"] for s in main) == first["text"] and main[-1]["end_ms"] == 2000
@@ -432,7 +489,6 @@ test_understanding_speakers_and_subtitles()
 
 print("[5] cloud_transcribe_batch 保序与后处理（mock 段级函数）")
 
-saved_ms = qwen_asr._cloud_message_seg
 saved_om = qwen_asr._cloud_omni_seg
 
 
@@ -442,22 +498,16 @@ class _Matcher:
 
 
 try:
-    qwen_asr._cloud_message_seg = lambda p, ctx: (f"文{p}", [[0, 100]])
     qwen_asr._cloud_omni_seg = lambda p, ctx: f"全{p}"
+    ctx = {"model": "omni", "key": "k", "log": lambda m: None}
+    out = cloud_transcribe_batch(["c", "a", "b"], ctx)
+    check("Omni 保留输入次序", [o["transcription"] for o in out] == ["全c", "全a", "全b"], out)
+    check("Omni 无字级时间戳", all("cloud_words" not in o for o in out), out)
 
-    out = cloud_transcribe_batch(["c", "a", "b"], {"model": "message", "key": "k", "log": lambda m: None})
-    check("保留输入次序", [o["transcription"] for o in out] == ["文c", "文a", "文b"], out)
-    check("message 带 cloud_words", [o.get("cloud_words") for o in out] == [[[0, 100]]] * 3)
-
-    out2 = cloud_transcribe_batch(["a"], {"model": "omni", "key": "k", "log": lambda m: None})
-    check("omni 走独立通道且无 cloud_words", len(out2) == 1
-          and out2[0]["transcription"] == "全a" and "cloud_words" not in out2[0], out2)
-
-    out3 = cloud_transcribe_batch(["x"], {"model": "message", "key": "k", "log": lambda m: None},
-                                  t2s=lambda s: s + "T", itn=lambda s: s + "I", matcher=_Matcher())
-    check("后处理链 t2s→itn→replace", out3[0]["transcription"] == "文XTI", out3[0]["transcription"])
+    out = cloud_transcribe_batch(["x"], ctx, t2s=lambda s: s + "T",
+                                 itn=lambda s: s + "I", matcher=_Matcher())
+    check("后处理链 t2s→itn→replace", out[0]["transcription"] == "全XTI", out[0]["transcription"])
 finally:
-    qwen_asr._cloud_message_seg = saved_ms
     qwen_asr._cloud_omni_seg = saved_om
 
 print("[6] load_dashscope_key 优先级与无密钥友好退出")
@@ -493,141 +543,7 @@ finally:
     if _saved_env is not None:
         os.environ["DASHSCOPE_API_KEY"] = _saved_env
 
-print("[7] 整文件模式：词级归属 / 跨说话人切分 / 截断保护")
-
-# 业务规则 1：整文件上传后，云端句子边界与本地说话人边界无关，一个句子常横跨两人，
-# 必须降到词级按时间重新归块，否则一句话会被整段判给一个人。
-_items = cloud_word_items([
-    {"text": "甲乙丙丁",
-     "words": [{"text": "丙", "begin_time": 900, "end_time": 1400},
-               {"text": "甲", "begin_time": 0, "end_time": 500},
-               {"text": "乙", "begin_time": 500, "end_time": 900},
-               {"text": "丁", "begin_time": 1400, "end_time": 1800}]},
-])
-check("word_items 按时间排序", [it["text"] for it in _items] == ["甲", "乙", "丙", "丁"],
-      _items)
-# 说话人边界 1000ms：甲、乙归块0，丙、丁归块1
-_units = [{"start_ms": 0, "end_ms": 1000}, {"start_ms": 1000, "end_ms": 2000}]
-_slots = assign_words_to_units(_items, _units)
-check("跨说话人句子按词拆开", [_slots[0]["text"], _slots[1]["text"]] == ["甲乙", "丙丁"],
-      [_slots[0]["text"], _slots[1]["text"]])
-check("块内时间戳相对块起点",
-      _slots[1]["ts"] == [[-100, 400], [400, 800]],
-      _slots[1]["ts"])
-
-# 业务规则 2：标点单独存在 words.punctuation 里，拼文本时必须带上，否则整份稿子没有标点。
-_items2 = cloud_word_items([
-    {"text": "好的，走。",
-     "words": [{"text": "好的", "begin_time": 0, "end_time": 600, "punctuation": "，"},
-               {"text": "走", "begin_time": 600, "end_time": 900, "punctuation": "。"}]},
-])
-_slots2 = assign_words_to_units(_items2, [{"start_ms": 0, "end_ms": 1000}])
-check("标点拼回文本", _slots2[0]["text"] == "好的，走。", _slots2[0]["text"])
-check("标点不占时间戳", len(_slots2[0]["ts"]) == 3, len(_slots2[0]["ts"]))
-
-# 业务规则 3：词落在发言块的静音间隙里（与任何块都不重叠）不能丢，归给最近的块。
-_items3 = cloud_word_items([
-    {"text": "间隙词",
-     "words": [{"text": "间隙词", "begin_time": 1200, "end_time": 1600}]},
-])
-_units3 = [{"start_ms": 0, "end_ms": 1000}, {"start_ms": 2000, "end_ms": 3000}]
-_slots3 = assign_words_to_units(_items3, _units3)
-check("间隙词归最近块", _slots3[0]["text"] == "间隙词" and _slots3[1]["text"] == "",
-      [_slots3[0]["text"], _slots3[1]["text"]])
-# 块0 起点 0，词 1200–1600 均分给 3 个字符
-check("间隙词时间戳按块起点换算", _slots3[0]["ts"] == [[1200, 1333], [1333, 1466], [1466, 1600]],
-      _slots3[0]["ts"])
-
-# 业务规则 4：重叠时归给重叠量最大的块，一条词只记一次。
-_items4 = cloud_word_items([
-    {"text": "很长一段",
-     "words": [{"text": "很长一段", "begin_time": 800, "end_time": 1600}]},
-])
-_units4 = [{"start_ms": 0, "end_ms": 1000}, {"start_ms": 1000, "end_ms": 2000}]
-_slots4 = assign_words_to_units(_items4, _units4)
-check("重叠给重叠量大的块", _slots4[1]["text"] == "很长一段" and _slots4[0]["text"] == "",
-      [_slots4[0]["text"], _slots4[1]["text"]])
-
-# 业务规则 5：结果覆盖不到音频末尾 80% 判为截断，绝不交半份稿子。
-_long = cloud_word_items([
-    {"text": "前半",
-     "words": [{"text": "前半", "begin_time": 0, "end_time": 50000}]},
-])
-check("覆盖 50% 判截断", not whole_file_coverage_ok(_long, 100000), "should be False")
-check("覆盖 90% 判完整",
-      whole_file_coverage_ok(cloud_word_items([
-          {"text": "x", "words": [{"text": "x", "begin_time": 0, "end_time": 90000}]}]),
-          100000))
-check("空结果判不可用", not whole_file_coverage_ok([], 100000))
-check("时长为 0 判不可用", not whole_file_coverage_ok(_long, 0))
-
-# 业务规则 6：某句只回 text 不回 words 时整文件模式不可用——那句文本无处安放，
-# 宁可回退逐段上传，也不能静默丢句。
-_saved_sents = qwen_asr._cloud_message_sentences
-try:
-    qwen_asr._cloud_message_sentences = lambda p, c: [
-        {"text": "有效", "words": [{"text": "有效", "begin_time": 0, "end_time": 900}]},
-        {"text": "无词句", "words": []}]
-    r = cloud_transcribe_whole_file("x.wav", [{"start_ms": 0, "end_ms": 1000}],
-                                    {"key": "k", "model": "message", "log": lambda m: None},
-                                    duration_ms=1000)
-    check("缺 words 的句回退(None)", r is None, r)
-
-    qwen_asr._cloud_message_sentences = lambda p, c: [
-        {"text": "好", "words": [{"text": "好", "begin_time": 0, "end_time": 900}]}]
-    r = cloud_transcribe_whole_file("x.wav", [{"start_ms": 0, "end_ms": 1000}],
-                                    {"key": "k", "model": "message", "log": lambda m: None},
-                                    duration_ms=1000)
-    check("正常整文件返回 parsed", r and r[0]["transcription"] == "好", r)
-    check("整文件带 cloud_words", r and r[0].get("cloud_words") == [[0, 900]], r)
-
-    # 后处理链必须与逐段路径一致（热词已在上传层，这里验本地三层）
-    qwen_asr._cloud_message_sentences = lambda p, c: [
-        {"text": "x", "words": [{"text": "x", "begin_time": 0, "end_time": 900}]}]
-    r = cloud_transcribe_whole_file(
-        "x.wav", [{"start_ms": 0, "end_ms": 1000}],
-        {"key": "k", "model": "message", "log": lambda m: None},
-        t2s=lambda s: s + "T", itn=lambda s: s + "I", matcher=_Matcher(),
-        duration_ms=1000)
-    check("整文件后处理链 t2s→itn→replace", len(r) == 1 and r[0]["transcription"] == "XTI", r)
-finally:
-    qwen_asr._cloud_message_sentences = _saved_sents
-
-print("[8] 块内句子分割（云端 sentence_end 边界）")
-
-# 业务规则：同一人连说十几分钟时块会被 --max-unit 硬切、块内又不再分句，成稿糊成一片。
-# 句子层按云端 sentence_end 切，每条自带词的真实绝对时间。
-_sents_in = [
-    {"text": "第一句。", "sentence_end": True,
-     "words": [{"text": "第", "begin_time": 0, "end_time": 300},
-               {"text": "一句", "begin_time": 300, "end_time": 800, "punctuation": "。"}]},
-    {"text": "第二句。", "sentence_end": True,
-     "words": [{"text": "第二句", "begin_time": 2000, "end_time": 2800, "punctuation": "。"}]},
-]
-_items_s = cloud_word_items(_sents_in)
-check("sent_end 只标在末词", [it["sent_end"] for it in _items_s] == [False, True, True], _items_s)
-slots_s = assign_words_to_units(_items_s, [{"start_ms": 0, "end_ms": 3000}])
-check("块内切出两句", len(slots_s[0]["sents"]) == 2, slots_s[0]["sents"])
-check("句子各有自己的绝对时间",
-      [(s["start_ms"], s["end_ms"]) for s in slots_s[0]["sents"]] == [(0, 800), (2000, 2800)],
-      slots_s[0]["sents"])
-check("句子文本带标点",
-      [s["text"] for s in slots_s[0]["sents"]] == ["第一句。", "第二句。"], slots_s[0]["sents"])
-
-# 业务规则：说话人切换时，即使云端没给 sent_end 也不能把两人的话并成一句——由
-# assign_words_to_units 的块归属保证，跨块天然分开。
-_two = cloud_word_items([
-    {"text": "甲说", "sentence_end": False,
-     "words": [{"text": "甲说", "begin_time": 0, "end_time": 800}]},
-    {"text": "乙说。", "sentence_end": True,
-     "words": [{"text": "乙说", "begin_time": 1500, "end_time": 2300, "punctuation": "。"}]},
-])
-_sl = assign_words_to_units(_two, [{"start_ms": 0, "end_ms": 1000},
-                                   {"start_ms": 1000, "end_ms": 3000}])
-check("跨说话人不合并句子", len(_sl[0]["sents"]) == 1 and len(_sl[1]["sents"]) == 1,
-      [len(_sl[0]["sents"]), len(_sl[1]["sents"])])
-
-print("[9] 段边界伪标点防护（逐段上传专用）")
+print("[7] 段边界伪标点防护（逐段上传专用）")
 
 # 业务规则：逐段上传时每段是独立请求，模型看不到下文会把半句硬补「。」。
 # 只在「后面还有段 + 全段只有末尾一个句末标点」时摘掉。
@@ -642,11 +558,11 @@ check("英文句点不在 HARD_STOP 内，原样保留",
       drop_trailing_pseudo_stop("I was going to.", True) == "I was going to.")
 check("空串不崩", drop_trailing_pseudo_stop("", True) == "")
 
-print("[10] write_unit_wavs 边界钳制（越界段会让云端整批失败）")
+print("[8] write_unit_wavs 边界钳制（越界段会让云端整批失败）")
 
 # 业务规则：切给云端的每个 wav 都必须 ≥10ms 有效音频。pyannote 会给出越过音频末尾的
 # 回合（实测 614.9s 素材出现 614.956–614.973s 的段），越界切片写出 0 帧 wav，
-# message 报 NO_VALID_AUDIO_ERROR、omni 报 The audio is empty，一个坏段拖垮整份稿子。
+# Omni 报 The audio is empty，一个坏段拖垮整份稿子。
 try:
     import numpy as np
     import soundfile as sf
