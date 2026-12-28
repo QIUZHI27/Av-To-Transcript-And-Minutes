@@ -3170,7 +3170,7 @@ def run_single(argv=None):
     if not pipeline:
         audio = preloaded_audio if preloaded_audio is not None else librosa.load(src, sr=16000, mono=True)[0]
     overlaps = []
-    reviewed_overlaps = []
+    reviewed_overlaps, review_lines = [], []
     exclusive = [] if args.reconcile_overlap else None
     if args.diarize_engine == "pyannote":
         # pyannote 路径：分割模型原生给出「片段+说话人」，跳过 VAD/声纹聚类链
@@ -3532,9 +3532,12 @@ def run_single(argv=None):
                 def listen(batch):
                     return qwen_transcribe_oom_safe(batch, recognize_short, log)
 
-                edits, alternatives, transfers, additions = recover_short(
+                def neutral_listen(batch):
+                    return qwen_transcribe_oom_safe(batch, lambda jobs: recognize_short(jobs, neutral=True), log)
+
+                edits, alternatives, transfers, additions, added = recover_short(
                     lines, overlaps, audio, short_weights, args.device, listen, short_stats,
-                    confirm_voice if args.review_short_turns else None)
+                    confirm_voice if args.review_short_turns else None, neutral_listen)
                 resolve_conflicts(lines, alternatives, edits, short_stats,
                                   confirm_voice if args.short_confirm_aed else None, transfers)
                 if short_stats.get("aed_fallback"):
@@ -3546,14 +3549,13 @@ def run_single(argv=None):
                     lines[i]["review_text"] = text
                 stats["modified"] += len(edits)
                 if args.review_short_turns:
-                    from overlap_review import review_isolated, review_replies
+                    from overlap_review import review_isolated, review_replies, review_syllables
                     details = short_stats["isolated"] = {}
                     words, owners = review_isolated(
-                        lines, overlaps, audio, args.device, listen, confirm_voice,
+                        lines, overlaps, audio, args.device, neutral_listen, confirm_voice,
                         lambda spans: _turn_embeddings(audio, spans, args.device, details), details)
-                    def neutral_listen(batch):
-                        return qwen_transcribe_oom_safe(batch, lambda jobs: recognize_short(jobs, neutral=True), log)
-
+                    words.update(review_syllables(lines, overlaps, audio, args.device,
+                                                  neutral_listen, confirm_voice, details))
                     words.update(review_replies(lines, overlaps, audio, neutral_listen, confirm_voice, details))
                     details["text_edits"] = len(words)
                     if additions:
@@ -3562,7 +3564,8 @@ def run_single(argv=None):
                         lines[i]["review_text"] = text
                     for i, owner in owners.items():
                         lines[i]["review_spk"] = owner
-                    extra_edits = len(words.keys() | owners.keys())
+                    review_lines = added
+                    extra_edits = len(words.keys() | owners.keys()) + len(added)
                     short_stats["modified"] += extra_edits
                     stats["modified"] += extra_edits
             except (ImportError, RuntimeError, OSError, ValueError, TypeError, KeyError, MemoryError,
@@ -3587,6 +3590,8 @@ def run_single(argv=None):
         log(f"[5b] 重叠语音区间 {len(overlaps)} 处（已写入 overlaps 字段）")
     if reviewed_overlaps:
         payload["review_overlaps"] = [{"start_ms": a, "end_ms": b} for a, b in reviewed_overlaps]
+    if review_lines:
+        payload["review_lines"] = review_lines
     if emotions:
         payload["emotions"] = emotions
     if aligns is not None:

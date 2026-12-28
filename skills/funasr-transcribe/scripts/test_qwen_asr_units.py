@@ -605,6 +605,111 @@ for ts in (None, [], times[:-1], times[::-1], [("继", 0, float("nan")), *times[
 check("邻近时刻不能冒充同时发音",
       not _spoken_during_reply(dict(text="继续发言", timestamp=times), 2650, 3450))
 
+from overlap_review import review_isolated
+
+print("[短句] 近邻长句后整段错分的短答")
+anchors = [turn(i % 2, "明天请大家按时参加例会。", 4000*i, 4000*i + 3200) for i in range(6)]
+reply = turn(1, "我有建议。", 24000, 25000)
+sample = [*anchors, reply]
+check("连续同标签的独立短答保留完整与核心两种切面",
+      isolated_candidates(sample, [])[1] == [([6], (24000, 25000), (24100, 24900))])
+for rows, spans in [
+    (sample, [(22200, 22300)]), (sample, [(24900, 25100)]),
+    ([*anchors, dict(reply, spk=0)], []), ([*anchors, dict(reply, confidence=.94)], []),
+    ([*anchors, dict(reply, review_spk=0)], []), ([*anchors, dict(reply, start_ms=24750, end_ms=25800)], []),
+    ([*anchors, turn(1, "", 23600, 23640), reply], []), ([*sample, turn(2, "请讲。", 26000, 27000)], []),
+]:
+    check("交叠、弱证据、非近邻、不同人或已有复核不进入换人候选", not isolated_candidates(rows, spans)[1])
+
+
+def whole_turn_review(rows, qwen, aed, vectors):
+    stats = {}
+    texts, owners = review_isolated(
+        rows, [], np.zeros(25000 * 16, dtype=np.float32), "cuda:0",
+        lambda batch: [qwen] if len(batch) == 1 and batch[0][1] == "" else [],
+        lambda i, clips: [aed], lambda spans: vectors, stats)
+    return texts, owners, stats["speaker_edits"]
+
+
+same = heard("我有建议。")
+independent = dict(text="我有建议", confidence=.99)
+# 锚点按说话人 0 和 1 分组，末两行是短答的完整段和核心段。
+strong = np.array([[1., 0.]] * 3 + [[0., 1.]] * 3 + [[1., 0.]] * 2)
+uncertain = strong.copy()
+uncertain[-1] = [0., 1.]
+check("两种解码和两套声纹均核实后仅改归属",
+      whole_turn_review(sample, same, independent, [strong, strong]) == ({}, {6: 0}, 1))
+for rows, first, second, vectors in [
+    (sample, heard("我没有建议。"), independent, None),
+    (sample, same, dict(independent, confidence=.94), None),
+    (sample, same, dict(independent, text="我有意见"), None),
+    (sample[1:], same, independent, None),
+    (sample, same, independent, [strong, uncertain]),
+]:
+    check("任一解码冲突、证据弱、锚点不足或核心声纹有疑问均不换人",
+          whole_turn_review(rows, first, second, vectors) == ({}, {}, 0))
+
+print("[短句] 句中单音和首音复听")
+from overlap_review import (_interior_candidates, _interior_vote, _echo_onset,
+                            _syllable_groups, _single_vote)
+
+anchor = turn(0, "先检查明天的课程安排。", 0, 4000)
+speaker = turn(1, "我会通知各位同学。", 6000, 8500)
+weak = dict(turn(1, "", 1700, 1920), confidence=.75)
+two = [anchor, speaker]
+tiny = [anchor, weak, speaker]
+check("双人中文长句可查缺行", list(_interior_candidates(two, [(6300, 6600)])) == [(0, None, 1)])
+check("短空行原地校对", list(_interior_candidates(tiny, [(1700, 1920)])) == [(0, 1, 1)])
+for rows, spans in [
+    (two, []), (two, [(1000, 1200)]), ([anchor, dict(speaker, silent=True)], [(1000, 1200)]),
+    ([anchor, dict(weak, text="不"), speaker], [(1700, 1920)]),
+    ([anchor, dict(weak, text="yes", confidence=.92), speaker], [(1700, 1920)]),
+    (tiny, [(1400, 1950)]), (tiny + [turn(2, "发言。", 10000, 11000)], [(1700, 1920)]),
+    ([dict(anchor, confidence=.8), weak, speaker], [(1700, 1920)]),
+]:
+    check("无双人依据、多人、超界、低置信主讲与已有文字不增补",
+          not list(_interior_candidates(rows, spans)))
+
+yes = [heard("嗯。"), heard("嗯")]
+check("两种窗口及独立引擎支持同一字", _interior_vote(anchor["text"], yes, yes) == "嗯。")
+for primary, other in [(yes, []), (yes, [heard("噢"), heard("嗯")]), (yes, [heard("嗯", .1)]*2),
+                       ([heard("嗯"), heard("嗨")], yes), ([heard("嗯", .3)]*2, yes),
+                       *[([heard(s)]*2, [heard(s)]*2) for s in ("不", "六", "查", "同意", "", "oh")]]:
+    check("语义、串音、分歧与弱证据不得补录", _interior_vote(anchor["text"], primary, other) is None)
+
+weak_word = turn(1, "性。", 4900, 5160)
+split_word = [anchor, weak_word, turn(0, "", 5160, 5290), turn(1, "", 5290, 5400)]
+check("复听包含空碎段的完整单音", list(_syllable_groups(split_word, [])) == [(anchor, 1, 4900, 5400)])
+for rows, spans in [(split_word, [(4950, 5090)]), (split_word+[speaker, turn(2, "啊", 9600, 9970)], []),
+                    ([anchor, dict(weak_word, text="不"), *split_word[2:]], []),
+                    ([anchor, dict(weak_word, end_ms=5400, language="English", text="go")], [])]:
+    check("重叠、第三人、否定与可靠外语不改", not list(_syllable_groups(rows, spans)))
+joint = heard("先检查明天的课程安排行")
+plain = heard("行")
+check("原段与上下文同音字校对", _single_vote(anchor["text"], "性", [joint, plain, plain],
+                                      [joint, plain], sounds) == "行。")
+for old, primary, other in [("好", [joint, plain, plain], [joint, plain]),
+                            ("性", [joint, plain, plain], [joint, heard("停")]),
+                            ("性", [joint, plain, heard("在")], [joint, plain])]:
+    check("不同音、独立引擎不支持或提示改变答案不改",
+          _single_vote(anchor["text"], old, primary, other, sounds) is None)
+
+def onset(first, new, second, finals):
+    return _echo_onset(first, "继续。", [heard(new)]*2, second, lambda s: finals)
+
+
+retry_votes = [heard("点一下。")]*2
+check("两种裁剪的首音和韵调一致才修订",
+      onset("剪开吧。", "点开吧", [heard("点开吧")]*2, ["ian3"]*2) == "点开吧。")
+for first, new, second, finals in [
+    ("剪一下。", "点一下", retry_votes, ["ian3"]*2),
+    ("剪开吧。", "点开吧", [heard("点开吧")]*2, ["ian3", "ian4"]),
+    ("剪开吧。", "点开吧", [heard("剪开吧")]*2, ["ian3"]*2),
+    ("剪开吧。", "点开吧", [heard("点开吧", .3)]*2, ["ian3"]*2),
+    ("别开门。", "先开门", [heard("先开门")]*2, ["ie2"]*2),
+]:
+    check("数字、声调、独立片段冲突和表态保护", onset(first, new, second, finals) == first)
+
 print()
 if fails:
     print(f"FAILED: {len(fails)} 项 -> {fails}")

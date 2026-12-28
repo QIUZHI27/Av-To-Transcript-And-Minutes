@@ -367,6 +367,79 @@ class Benchmark(LocalCases):
                 self.assertEqual(reviewed.read_bytes(), raw.read_bytes())
                 self.assertEqual(reviewed.read_text(encoding="utf-8").splitlines()[-1].split()[7], expected)
 
+    def test_added_reply_only_in_readable_transcript(self):
+        lines = [dict(row(1, "开会。", 0, 800), spk_name="旧名"), row(0, "核对名单。", 2000, 6000),
+                 row(0, "随后发出。", 6200, 7500)]
+        reply = dict(spk=1, start_ms=4200, end_ms=4610, text="行。")
+        cache = dict(lines=lines, sentences=[dict(s) for s in lines], review_lines=[reply])
+        (self.root / "人声_转写用.wav").touch()
+        pipe._write_json(self.root / ".av-loudness.json", {"active": False})
+
+        def cached(wav, opts, force):
+            pipe.write_cached_subtitles(cache["sentences"], opts, wav.parent, wav.stem)
+            return cache
+
+        pipe.apply_name_overrides(cache, "0=甲,1=乙")
+        original = json.dumps(cache)
+        for raw in (False, True):
+            opts = dict(raw_transcript=raw, include_transcript=True, runtime={}, _output="sample",
+                        srt=True, vtt=True, rttm=True, docx_only=True)
+            with patch.object(pipe, "call_asr", cached), patch.object(pipe, "estimate_snr_db", return_value=None), \
+                    patch.object(pipe, "render_docx", lambda md, out: out.touch()):
+                self.assertEqual(pipe.transcribe_and_write_article(self.root, "sample", False, True, opts), "done")
+            self.assertEqual(json.dumps(cache), original)
+            delivered = opts["runtime"]["transcript"]["lines"]
+            md = (self.root / "sample.md").read_text(encoding="utf-8")
+            tracks = [(self.root / f"sample.{ext}").read_bytes() for ext in ("rttm", "srt", "vtt")]
+            if not raw:
+                self.assertEqual(delivered, lines[:2] + [dict(reply, spk_name="乙", language="Chinese",
+                                 review_added=True, unreviewed_text="")] + lines[2:])
+                self.assertIn("乙：行。", md)
+                self.assertNotIn("行。", pipe.meeting_md(dict(lines=delivered), "test", drop_noise=False))
+                self.assertEqual(len(tracks[0].splitlines()), len(lines))
+                self.assertTrue(all("行。".encode() not in track for track in tracks))
+                reviewed_tracks = tracks
+            else:
+                self.assertEqual(delivered, lines)
+                self.assertNotIn("行。", md)
+                self.assertEqual(tracks, reviewed_tracks)
+
+    def test_added_reply_validation(self):
+        lines = [row(0, "讨论中。", 0, 4000), row(1, "回答。", 5000, 6000)]
+        reply = dict(spk=1, start_ms=2000, end_ms=2400, text="好")
+        self.assertEqual(pipe._with_review_lines(lines, []), lines)
+        for extra in (None, {}, [None], [{}], [reply, reply], [reply, dict(reply, start_ms=2100)],
+                      [dict(reply, text="")], [dict(reply, text="行不行")], [dict(reply, text=None)],
+                      [dict(reply, start_ms=-1)], [dict(reply, end_ms=2000)], [dict(reply, end_ms=2200.5)],
+                      [dict(reply, spk=False)], [dict(reply, spk=3)], [dict(reply, spk=0)],
+                      [dict(reply, start_ms=3990, end_ms=4150)],
+                      [dict(reply, start_ms=4100, end_ms=4500)]):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                pipe._with_review_lines(lines, extra)
+        for source in ([], lines + [row(1, "", 2200, 2500)], [dict(lines[0], review_spk=1), lines[1]]):
+            with self.assertRaises(ValueError):
+                pipe._with_review_lines(source, [reply])
+        self.assertEqual(pipe._with_review_lines(lines, [reply])[1]["text"], "好")
+        self.assertEqual(len(lines), 2)
+
+    def test_added_reply_not_counted_in_original_score(self):
+        plan = make_fixtures.short_plan([4000, 4000] + [4000, 500] * 12)
+        ref = dict(speakers=plan, control=False, audio_sha256="fixture")
+        lines = [dict(s, spk=int(s["spk"] == "B")) for s in plan]
+        missing = next(s for s in lines if s.get("case_id") == 8)
+        lines.remove(missing)
+        added = {k: missing[k] for k in ("spk", "start_ms", "end_ms", "text")}
+        payload = dict(lines=pipe._with_review_lines(lines, [added]), engine="Qwen3-ASR-test",
+                       _runtime=dict(device="cuda:0"))
+        original = baseline.score_short(ref, dict(payload, lines=lines))
+        before = baseline.score_short(ref, payload, raw=True)
+        # 补录行以空串记录原始文本，原始分数和逐句命中状态必须一致。
+        self.assertEqual(before["cases"][7]["heard"], [""])
+        self.assertEqual([c["hit"] for c in before["cases"]], [c["hit"] for c in original["cases"]])
+        for key in ("cpwer", "hits", "duplicate_units", "short_recall", "mapping"):
+            self.assertEqual(before[key], original[key])
+        self.assertEqual((original["hits"], baseline.score_short(ref, payload)["hits"]), (11, 12))
+
     def test_turn_metrics_reject_missing_evidence(self):
         moved = dict(row(0, "我不同意。"), unreviewed_spk=1)
         stats = dict(modified=1, short_recovery=dict(aed_device="cuda:0", modified=1,
