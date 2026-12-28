@@ -104,6 +104,40 @@ class BatchTests(unittest.TestCase):
 
 @unittest.skipUnless(torch is not None and torch.cuda.is_available(), "需要 CUDA")
 class CudaTests(unittest.TestCase):
+    def test_interior_burst(self):
+        from overlap_review import _interior_burst
+
+        # 8 kHz，每帧 80 个采样点。两个频率各占整数个周期，振幅恒定、互不相关。
+        phase = torch.arange(80, device="cuda:0") * (2 * torch.pi / 80)
+        main = (.25 * torch.sin(2 * phase)).repeat(200, 1)
+        side = torch.zeros_like(main)
+        side[80:120] = .2 * torch.sin(5 * phase)
+        tracks = torch.stack((main, side)).flatten(1)
+        self.assertEqual(_interior_burst(tracks), (1, 80, 120))
+        self.assertEqual(_interior_burst(tracks.flip(0)), (0, 80, 120))
+
+        # 副轨不能仅是主轨的缩放副本，即使只在插话窗口出现且能量充足。
+        echo = torch.zeros_like(main)
+        echo[80:120] = main[80:120] * .8
+        paused = main.clone()
+        paused[80:120] = 0
+        double = torch.zeros_like(side)
+        double[45:65] = side[80:100]
+        double[135:155] = side[100:120]
+        for reason, primary, secondary in [
+            ("weak", main, side * .01), ("pause", paused, side),
+            ("copy", main, echo), ("inverted", main, -echo), ("two bursts", main, double),
+        ]:
+            with self.subTest(reason=reason):
+                self.assertIsNone(_interior_burst(torch.stack((primary, secondary)).flatten(1)))
+
+        self.assertIsNone(_interior_burst(tracks[:, :0]))
+        for channel, frame, value in [(0, 90, float("nan")), (1, 0, float("inf"))]:
+            with self.subTest(channel=channel, frame=frame):
+                invalid = tracks.clone()
+                invalid[channel, frame * 80] = value
+                self.assertIsNone(_interior_burst(invalid))
+
     def test_greedy_confidence(self):
         conf = q.GreedyConfidence()
         scores = torch.tensor([[[0., 2., 1.], [3., 1., 2.]],

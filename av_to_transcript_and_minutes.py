@@ -959,6 +959,8 @@ def write_rttm(lines, path: Path, uri: str) -> int:
     rows = []
     for l in lines or []:
         # 可读稿可换人，但日志必须能还原本次改名后的原始分离轨。
+        if l.get("review_added"):
+            continue
         spk = l.get("unreviewed_spk", l.get("spk"))
         if spk is None:
             continue
@@ -1157,6 +1159,8 @@ def build_turns(lines, merge_gap_ms: int = TURN_MERGE_GAP_MS,
     """
     items = []
     for index, l in enumerate(lines or []):
+        if not drop_noise and l.get("review_added"):
+            continue
         text = ((l.get("raw_text") if not drop_noise else None) or l.get("text") or "").strip()
         if not text:
             continue
@@ -1312,6 +1316,32 @@ def render_docx(md_path: Path, docx_path: Path):
     render_word(md_path, docx_path, transcript=True)
 
 
+def _with_review_lines(lines, additions):
+    """只在可读稿补入已确认的句中短答。原轨及缓存顺序不变，显示名取自本次改名。"""
+    if not isinstance(additions, list):
+        raise ValueError("短句补录结果必须是列表")
+    names = {s["spk"]: s.get("spk_name") for s in lines if type(s.get("spk")) is int}
+    merged = [dict(s) for s in lines]
+    for row in additions:
+        if not isinstance(row, dict):
+            raise ValueError("短句补录格式无效")
+        spk, text = row.get("spk"), row.get("text")
+        start, end = row.get("start_ms"), row.get("end_ms")
+        if (type(spk) is not int or spk not in names or type(start) is not int or type(end) is not int
+                or start < 0 or not 0 < end - start <= 2500 or not isinstance(text, str)
+                or not re.fullmatch(r"[\u3400-\u9fff][。！？]?", text)):
+            raise ValueError("短句补录的说话人、时间或文字无效")
+        active = [s for s in merged if s["start_ms"] < end and s["end_ms"] > start]
+        if (len(active) != 1 or active[0]["start_ms"] > start or active[0]["end_ms"] < end
+                or active[0].get("spk") not in names or spk in (active[0]["spk"], active[0].get("review_spk"))
+                or active[0].get("review_added")):
+            raise ValueError("短句补录没有对应的主讲段或与已有发言重复")
+        pos = next((i for i, s in enumerate(merged) if s["start_ms"] > start), len(merged))
+        merged.insert(pos, dict(spk=spk, spk_name=names[spk], start_ms=start, end_ms=end, text=text,
+                                language="Chinese", unreviewed_text="", review_added=True))
+    return merged
+
+
 def apply_transcript_reviews(lines, raw=False):
     """只在可读稿采用复核结果。按本次改名后的身份取名，保留原文和原说话人。"""
     names = {s.get("spk"): s.get("spk_name") for s in lines if "spk" in s}
@@ -1412,8 +1442,12 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
     if payload is None:
         payload = call_asr(vocals_asr, opts, force)
     # 缓存一直保留常规轨。只有可读稿和相应的逐段响应使用有证据的抢话校对。
-    apply_transcript_reviews(payload.get("lines") or [], opts.get("raw_transcript"))
-    apply_overlap_review(payload, opts.get("raw_transcript"))
+    raw = bool(opts.get("raw_transcript"))
+    if "review_lines" in payload:
+        additions = [] if raw else payload["review_lines"]
+        payload = dict(payload, lines=_with_review_lines(payload.get("lines") or [], additions))
+    apply_transcript_reviews(payload.get("lines") or [], raw)
+    apply_overlap_review(payload, raw)
     payload = state.correct(payload, opts.get("corrections"))
     if opts.get("include_transcript"):
         # 交付本次改名、纠错和声道合并后的内容，不让调用方猜识别缓存文件名。
@@ -1439,7 +1473,6 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
               "如需区分说话人，可加 --meeting 或 --diarize-engine pyannote 并用 --force 重跑",
               file=sys.stderr)
     use_labels = meeting or bool(opts.get("split_channels"))
-    raw = bool(opts.get("raw_transcript"))
     md_body = (meeting_md(payload, stem, opts.get("low_conf_mark"),
                           drop_noise=not raw, merge_gap_ms=0 if raw else TURN_MERGE_GAP_MS)
                if use_labels else transcript_md(payload, stem))

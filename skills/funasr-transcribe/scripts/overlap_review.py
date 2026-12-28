@@ -335,7 +335,16 @@ def _separate(audio, left, right, model, device):
     return tracks, gain
 
 
-def _separated_clip(audio, row, model, device, margin=800, lead=None):
+def _residual(audio, left, right, main, device):
+    """从 16 kHz 原音减去主讲声，保留分离器降采样丢失的高频辅音。"""
+    import torch
+    from torchaudio.functional import resample
+
+    original = torch.as_tensor(audio[left*16:right*16], device=device)
+    return original - resample(main, 8000, 16000)
+
+
+def _separated_clip(audio, row, model, device, margin=800, lead=None, residual=False):
     """按内外能量比选取只在插话期间活跃的一路，无法区分时放弃。"""
     import torch
     from torchaudio.functional import resample
@@ -355,8 +364,12 @@ def _separated_clip(audio, row, model, device, margin=800, lead=None):
     if (contrast[best] < 10 or contrast[best] < 10 * contrast[1-best]
             or energy.min() < 1e-7 or energy.min() * 32 < energy.max()):
         return None
-    clip = resample(tracks[best, a-800:b+800], 8000, 16000)
-    clip = clip * (.8 / clip.abs().max())
+    if residual:
+        main = tracks[1-best] * gain[1-best]
+        clip = _residual(audio, left, right, main, device)[2*(a-800):2*(b+800)]
+    else:
+        clip = resample(tracks[best, a-800:b+800], 8000, 16000)
+    clip = clip * (.8 / clip.abs().max().clamp_min(1e-6))
     if lead:
         other = resample(tracks[1-best], 8000, 16000)
         return clip, other * (.8 / other.abs().max())
@@ -441,7 +454,178 @@ def _verify_empty(audio, row, model, device, plain, infer):
         and _words(r["transcription"]) == _words(plain["transcription"]) for r in votes)
 
 
-def recover_short(lines, overlaps, audio, weights, device, infer, stats, confirm=None):
+def _interior_candidates(lines, overlaps):
+    """双人会话中，查找长句内部被分成极短空段或完全丢失的应答。"""
+    speakers = {r["spk"] for r in lines}
+    if len(speakers) != 2 or None in speakers or not overlaps:
+        return
+    established = {r["spk"] for r in lines if r.get("language") == "Chinese"
+                   and not r.get("silent") and r["end_ms"]-r["start_ms"] >= 2000
+                   and len(_words(r["text"])) >= 6}
+    if established != speakers:
+        return
+    for group in _isolated_groups(lines):
+        if len(group) > 2:
+            continue
+        i = group[0]
+        lead = lines[i]
+        a, b = lead["start_ms"], lead["end_ms"]
+        if (not 2700 <= b-a <= 9000 or lead.get("language") != "Chinese" or lead.get("silent")
+                or not .95 <= (lead.get("confidence") or 0) <= 1
+                or not re.fullmatch(r"[\u3400-\u9fff]{8,40}", _words(lead["text"]))
+                or {"raw_text", "review_text", "review_conflict"} & lead.keys()):
+            continue
+        nearby = [(x, y) for x, y in overlaps if x < b and a < y]
+        if len(group) == 1:
+            if not nearby:
+                other, = speakers - {lead["spk"]}
+                yield i, None, other
+            continue
+        j = group[1]
+        reply = lines[j]
+        start, end = reply["start_ms"], reply["end_ms"]
+        if (lead["spk"] == reply["spk"] or reply.get("silent") or not 60 <= end-start <= 250
+                or start-a < 600 or b-end < 200 or not nearby
+                or any(x < start-60 or y > end+60 for x, y in nearby)
+                or {"raw_text", "review_text", "review_conflict"} & reply.keys()):
+            continue
+        if not reply["text"] or (re.fullmatch(r"[A-Za-z]{1,3}[.!?]?", reply["text"])
+                                 and 0 < (reply.get("confidence") or 0) < .8):
+            yield i, j, reply["spk"]
+
+
+def _interior_burst(tracks):
+    """在标定后的 8 kHz 双轨上确认独立的单个短发声。时间单位为 10 ms。"""
+    import torch
+    if (tracks.ndim != 2 or tracks.shape[0] != 2 or tracks.shape[1] < 60*80
+            or not torch.isfinite(tracks).all()):
+        return None
+    levels = tracks.unfold(1, 80, 80).square().mean(-1).sqrt()
+    idx = int(levels.square().mean(-1).argmin())
+    side, main = levels[idx], levels[1-idx]
+    peak = int(side.argmax())
+    active = (side > side[peak] * .055).nonzero().flatten()
+    active = active[(active-peak).abs() < 43]
+    if active.numel() < 16:
+        return None
+    a, b = int(active[0]), int(active[-1])+1
+    if a < 20 or b+20 > len(side) or not 20 <= b-a <= 60:
+        return None
+    # 插话前后必须仍由主讲人说话；排除弱残响、主次轨交换及不同时发声的接话。
+    outside = torch.cat([side[:a-5], side[b+5:]])
+    power = side[a:b].square().mean()
+    lead = main[a:b].square().mean()
+    shared = (side[a:b] > side[peak]*.04) & (main[a:b] > main.max()*.04)
+    if (power < 1e-6 or not 1/16 <= power/lead.clamp_min(1e-12) <= 16
+            or power < 100*outside.square().mean() or outside.max() > .25*side[peak]
+            or min(main[max(0,a-40):a].square().mean(), main[b:b+40].square().mean()) < power/16
+            or int(shared.sum()) < max(12, (b-a)/2)):
+        return None
+    # 分离器有时在某个音节把同一人复制到两轨，反相信号也算串音。
+    pair = tracks[:, a*80:b*80]
+    if torch.nn.functional.cosine_similarity(pair[0], pair[1], dim=0).abs() > .75:
+        return None
+    return idx, a, b
+
+
+def _one_char(text):
+    word = _words(text)
+    return (re.fullmatch(r"[\u3400-\u9fff]", word)
+            and not re.search(_CUES + r"|[零〇一二两三四五六七八九十百千万亿]", word))
+
+
+def _interior_vote(context, votes, aed):
+    if len(votes) != 2 or len(aed) != 2:
+        return None
+    word = _words(votes[0]["transcription"])
+    if (not _one_char(word) or word in context or not all(
+            _words(v["transcription"]) == word and .97 <= (v.get("confidence") or 0) <= 1
+            for v in votes)):
+        return None
+    # 短音节沿用单音独立复核的门槛，两种边界都要得到同一个字。
+    if not all(_words(v["transcription"]) == word and .30 <= (v.get("confidence") or 0) <= 1
+               for v in aed):
+        return None
+    return word + "。"
+
+
+def _interior_reply(lead, fragment, audio, model, device, infer, confirm, i):
+    a, b = lead["start_ms"], lead["end_ms"]
+    if fragment:
+        mid = (fragment["start_ms"]+fragment["end_ms"])//2
+        windows = [(mid-1200, mid+800), (mid-900, mid+600)]
+    else:
+        # 缺失整段时，给分离器保留长句两侧的自然停顿，避免截掉主声首尾。
+        windows = [(a-150, b+150), (a-500, b+500)]
+    clips, spans = [], []
+    for (left, right), pad in zip(windows, (100, 60)):
+        if left < 0 or right*16 > len(audio):
+            return None
+        tracks, gain = _separate(audio, left, right, model, device)
+        scaled = tracks*gain[:, None]
+        burst = _interior_burst(scaled)
+        if burst is None:
+            return None
+        idx, x, y = burst
+        start, end = left+x*10, left+y*10
+        if start < a+200 or end > b-200:
+            return None
+        spans.append((start, end))
+        x, y = x*10-pad, y*10+pad
+        residual = _residual(audio, left, right, scaled[1-idx], device)[x*16:y*16]
+        clips.append((residual * (.8/residual.abs().max().clamp_min(1e-6))).cpu().numpy())
+    start, end = max(x for x, _ in spans), min(y for _, y in spans)
+    if (end-start < .65*max(y-x for x, y in spans)
+            or fragment and not start <= mid <= end):
+        return None
+    votes = infer([(clip, "") for clip in clips])
+    if len(votes) != 2 or not _one_char(votes[0]["transcription"]):
+        return None
+    word = _interior_vote(lead["text"], votes, _aed_votes(confirm, i, clips))
+    if word:
+        return start, end, word
+
+
+def _echo_onset(first, context, votes, aed, finals):
+    """仅在短句整段串音后复核首辅音。保留数字、表态、声调和其余各字。"""
+    old = _words(first)
+    if len(votes) != 2 or len(aed) != 2:
+        return first
+    new = _words(votes[0]["transcription"])
+    if (not re.fullmatch(r"[\u3400-\u9fff]{3,8}", new) or new in _words(context)
+            or new == old or new[1:] != old[1:]
+            or re.search(_CUES + r"|[零〇一二两三四五六七八九十百千万亿]", old + new)
+            or not _verified_pair(votes, (new, new), "transcription")
+            or not _verified_pair(aed, (new, new), "transcription")):
+        return first
+    sounds = finals(old[0]+new[0])
+    if len(sounds) == 2 and sounds[0] == sounds[1] and re.fullmatch(r"[a-z]+[1-4]", sounds[0]):
+        return new + first[len(old):]
+    return first
+
+
+def _review_echo(i, row, lead, text, context, audio, model, device, neutral, confirm):
+    """对明确来自主讲的串音，以不同上下文分离复听，避免丢失词首。"""
+    from pypinyin import Style, lazy_pinyin
+
+    original = _words(row["text"])
+    if (len(original) < 2 or original not in _words(context) or row["end_ms"] > lead["end_ms"]
+            or not re.fullmatch(r"[\u3400-\u9fff]{3,8}", _words(text)) or re.search(_CUES, text)):
+        return text
+    probes = []
+    for margin in (800, 1200):
+        clip = _separated_clip(audio, row, model, device, margin=margin, residual=True)
+        if clip is None:
+            return text
+        probes.append(clip.cpu().numpy())
+    votes = neutral([(p, "") for p in probes])
+    if len(votes) != 2 or _words(votes[0]["transcription"]) == _words(text):
+        return text
+    return _echo_onset(text, context, votes, _aed_votes(confirm, i, probes),
+                       lambda s: lazy_pinyin(s, style=Style.FINALS_TONE3))
+
+
+def recover_short(lines, overlaps, audio, weights, device, infer, stats, confirm=None, neutral=None):
     """在 CUDA 上分离人声。用不同的静音边界及上下文交叉核对，整轮成功才采用。"""
     import io
     import torch
@@ -450,11 +634,13 @@ def recover_short(lines, overlaps, audio, weights, device, infer, stats, confirm
 
     pairs = short_pairs(lines, overlaps)
     centers = _handoffs(lines, overlaps) if confirm is not None else []
+    interior = list(_interior_candidates(lines, overlaps)) if confirm and neutral else []
+    recovered = []
     stats.update(candidates=len(pairs), separated=0, modified=0)
     if confirm is not None:
-        stats.update(handoffs=len(centers), overlap_edits=0)
-    if not pairs and not centers:
-        return {}, {}, {}, []
+        stats.update(handoffs=len(centers)+len(interior), interior_candidates=len(interior), overlap_edits=0)
+    if not pairs and not centers and not interior:
+        return {}, {}, {}, [], []
     model = torchaudio.models.conv_tasnet_base(num_sources=2)
     model.load_state_dict(torch.load(io.BytesIO(weights), map_location="cpu", weights_only=True))
     model.to(device).eval()
@@ -464,6 +650,19 @@ def recover_short(lines, overlaps, audio, weights, device, infer, stats, confirm
     edits, alternatives, transfers = {}, {}, {}
     with torch.inference_mode():
         additions = _review_handoffs(centers, overlaps, audio, model, device)
+        for i, j, speaker in interior:
+            reply = _interior_reply(lines[i], None if j is None else lines[j], audio, model,
+                                    device, neutral, confirm, i)
+            if reply:
+                start, end, text = reply
+                additions.append((start, end))
+                if j is None:
+                    recovered.append(dict(start_ms=start, end_ms=end, spk=speaker, text=text))
+                else:
+                    edits[j] = text
+                stats["interior_edits"] = stats.get("interior_edits", 0) + 1
+        # 200–250 ms 的空段也可能出现在普通候选中，不能覆盖已独立确认的字。
+        pairs = [candidate for candidate in pairs if candidate[0] not in edits]
         for offset in range(0, len(pairs), 4):
             selected, batch = [], []
             for i, lead_idx, context in pairs[offset:offset+4]:
@@ -489,6 +688,12 @@ def recover_short(lines, overlaps, audio, weights, device, infer, stats, confirm
                 conflicts = []
                 text = short_edit(lines[i], context, results[2*j], results[2*j+1], lazy_pinyin, conflicts)
                 if text:
+                    if confirm and neutral:
+                        corrected = _review_echo(i, lines[i], lines[lead_idx], text, context,
+                                                 audio, model, device, neutral, confirm)
+                        if text != corrected:
+                            stats["onsets"] = stats.get("onsets", 0) + 1
+                            text = corrected
                     edits[i] = text
                 elif conflicts:
                     alternatives[i] = conflicts[0]
@@ -529,7 +734,7 @@ def recover_short(lines, overlaps, audio, weights, device, infer, stats, confirm
                             stats["duplicates"] = stats.get("duplicates", 0) + 1
     if additions:
         stats["overlap_edits"] = len(additions)
-    return edits, alternatives, transfers, additions
+    return edits, alternatives, transfers, additions, recovered
 
 
 def _isolated_groups(lines):
@@ -673,10 +878,12 @@ def _review_handoffs(centers, overlaps, audio, model, device):
 
 
 def isolated_candidates(lines, overlaps):
-    """按原始时间轴筛出疑似误拆的双字词、分人碎段，以及独立的长句声纹样本。"""
+    """按原始时间轴筛选误拆词、错分短句与独立的长句声纹样本。"""
     words, turns, anchors = [], [], defaultdict(list)
     speakers = {s["spk"] for s in lines}
+    previous_anchor = None
     for group in _isolated_groups(lines):
+        lead, previous_anchor = previous_anchor, None
         if len(group) > 5:
             continue
         rows = [lines[i] for i in group]
@@ -694,6 +901,16 @@ def isolated_candidates(lines, overlaps):
             row = rows[0]
             if 2800 <= b-a <= 10000 and len(text) > 8:
                 anchors[row["spk"]].append((a, b))
+                if "review_spk" not in row and .95 <= (row.get("confidence") or 0) <= 1:
+                    previous_anchor = row
+            elif (lead is not None and len(speakers) == 2 and row["spk"] == lead["spk"]
+                  and 400 <= a-lead["end_ms"] <= 1500 and 750 <= b-a <= 2500
+                  and "review_spk" not in row and .95 <= (row.get("confidence") or 0) <= 1
+                  and re.fullmatch(r"[\u3400-\u9fff]{2,8}[。！？]?", row["text"])):
+                # 短答可能整段沿用了上一长句的身份。原段与去掉两端的核心段
+                # 都须通过两套声纹比对；文字仍由两个引擎在原段上独立核对。
+                trim = min(100, (b-a)//10)
+                turns.append((voiced, (a, b), (a+trim, b-trim)))
             elif (350 <= b-a <= 700 and re.fullmatch(r"[\u3400-\u9fff]{2}", text)
                   and not re.search(_CUES, text)):
                 words.append(group[0])
@@ -871,14 +1088,102 @@ def review_replies(lines, overlaps, audio, infer, confirm, stats):
     return edits
 
 
-def review_isolated(lines, overlaps, audio, device, infer, confirm, embeddings, stats):
-    """独立短句的可选复核。没有足够证据时保留原始文字和归属。"""
+def _syllable_groups(lines, overlaps):
+    """中文长句后的弱外语单音或误切成微段的单音，只复听完整发声。"""
+    if len({s["spk"] for s in lines}) != 2:
+        return
+    groups = list(_isolated_groups(lines))
+    for left, group in zip(groups, groups[1:]):
+        if len(left) != 1 or len(group) > 3:
+            continue
+        lead, reply = lines[left[0]], lines[group[0]]
+        a, b = _span(lines, group)
+        if (not 300 <= b-a <= 700 or not 400 <= a-lead["end_ms"] <= 1500
+                or not 2700 <= lead["end_ms"]-lead["start_ms"] <= 9000
+                or lead["spk"] == reply["spk"] or lead.get("language") != "Chinese"
+                or not .95 <= (lead.get("confidence") or 0) <= 1
+                or any(s.get("silent") or s["spk"] is None or s["end_ms"] <= s["start_ms"]
+                       or {"review_text", "review_spk", "review_conflict", "raw_text"} & s.keys()
+                       for s in [lead, *(lines[k] for k in group)])
+                or any(x < b and y > lead["start_ms"] for x, y in overlaps)):
+            continue
+        if len(group) == 1:
+            if (reply.get("language") in (None, "Chinese") or not 0 < (reply.get("confidence") or 0) < .9
+                    or not re.fullmatch(r"[A-Za-z]{1,3}[.!?]?", reply["text"])):
+                continue
+        elif (reply.get("language") != "Chinese" or not _one_char(reply["text"])
+              or reply["end_ms"]-a < 200 or lines[group[-1]]["spk"] != reply["spk"]
+              or any(not 0 <= lines[v]["start_ms"]-lines[u]["end_ms"] <= 40
+                     or lines[v]["end_ms"]-lines[v]["start_ms"] > 180
+                     or (lines[v]["text"] and not _one_char(lines[v]["text"]))
+                     for u, v in zip(group, group[1:]))):
+            continue
+        yield lead, group[0], a, b
+
+
+def _single_vote(lead, old, votes, independent, pinyin):
+    if len(votes) != 3 or len(independent) != 2:
+        return None
+    word = _words(votes[1]["transcription"])
+    joint = _words(lead) + word
+    if (not _one_char(word) or word == _words(old) or word in _words(lead)
+            or not all(_words(v["transcription"]) == target and .95 <= (v.get("confidence") or 0) <= 1
+                       for v, target in zip(votes, (joint, word, word)))):
+        return None
+    full, short = independent
+    if _one_char(old):
+        if (pinyin(_words(old)) != pinyin(word) or full["transcription"] != joint
+                or not .95 <= (full.get("confidence") or 0) <= 1):
+            return None
+    elif (full["transcription"] not in (joint, _words(lead)) or not .95 <= (full.get("confidence") or 0) <= 1
+          or not .30 <= (short.get("confidence") or 0) <= 1):
+        return None
+    if short["transcription"] == word:
+        return word + "。"
+
+
+def review_syllables(lines, overlaps, audio, device, infer, confirm, stats):
     import torch
     from pypinyin import lazy_pinyin
 
+    result = {}
+    for lead, i, a, b in _syllable_groups(lines, overlaps):
+        joint = audio[lead["start_ms"]*16:b*16]
+        signal = torch.as_tensor(audio[a*16:b*16], dtype=torch.float32, device=device)
+        if not signal.is_cuda:
+            raise RuntimeError("单音复听需要 CUDA")
+        peak = signal.abs().max()
+        if not .001 <= peak <= 1:
+            continue
+        signal = signal * (.8 / peak)
+        rms = signal.unfold(0, 160, 160).square().mean(1).sqrt()
+        active = (rms > .08*rms.max()).nonzero().flatten()
+        if not len(active) or not 20 <= int(active[-1]-active[0])+1 <= 55:
+            continue
+        clip = signal.cpu().numpy()
+        cropped = clip[int(active[0])*160:(int(active[-1])+1)*160]
+        # 短外语误判常伴随首尾截断。只给单独解码的片段留静音，联听保留原声。
+        if lines[i].get("language") != "Chinese":
+            clip = torch.nn.functional.pad(signal, (1920, 1920)).cpu().numpy()
+        votes = infer([(joint, ""), (clip, ""), (clip, lead["text"])])
+        if len(votes) == 3 and _one_char(votes[1]["transcription"]):
+            text = _single_vote(lead["text"], lines[i]["text"], votes,
+                                _aed_votes(confirm, i, [joint, cropped]), lazy_pinyin)
+            if text:
+                result[i] = text
+    stats["syllable_edits"] = len(result)
+    return result
+
+
+def review_isolated(lines, overlaps, audio, device, infer, confirm, embeddings, stats):
+    """独立短句的可选复核。没有足够证据时保留原始文字和归属。"""
     words, turns, anchors = isolated_candidates(lines, overlaps)
     stats.update(word_candidates=len(words), speaker_candidates=len(turns))
     texts, speakers, pending = {}, {}, []
+    if words:
+        import torch
+        from pypinyin import lazy_pinyin
+
     for i in words:
         old = _words(lines[i]["text"])
         sounds = lazy_pinyin(old)
@@ -905,7 +1210,8 @@ def review_isolated(lines, overlaps, audio, device, infer, confirm, embeddings, 
             texts[i] = votes[0]["transcription"]
     for ids, whole, spoken in turns:
         current = lines[ids[0]]["spk"]
-        if len(anchors) != 2 or current not in anchors or min(map(len, anchors.values())) < 3:
+        if (confirm is None or len(anchors) != 2 or current not in anchors
+                or min(map(len, anchors.values())) < 3):
             continue
         a, b = whole
         clip = audio[16*a:16*b]
