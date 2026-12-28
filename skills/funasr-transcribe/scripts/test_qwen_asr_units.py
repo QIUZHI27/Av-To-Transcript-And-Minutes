@@ -525,6 +525,58 @@ for proposed, second in (
         (votes, dict(aed, timestamp=stamps[:-1]+[["货", 1., 1.1]]))):
     check("真反例、语义冲突、弱票和错误时戳保留原字", _reply_vote(lead, reply, "货", proposed, second) is None)
 
+from overlap_review import _ending_candidates, _glide_conflict, _glide_vote, _particle_vote
+
+
+def ending_sounds(text):
+    return [{"一": "yi", "也": "ye", "夜": "ye", "耶": "ye", "好": "hao", "熬": "ao",
+             "来": "lai", "拉": "la", "了": "le"}.get(c, c) for c in text]
+
+
+brief = turn(1, "听清了。", 2700, 3600)
+check("短答首音可重叠，尾音必须独立",
+      list(_ending_candidates([brief, lead], [(2700, 3060)])) == [(0, 360)])
+for rows, spans in (
+        ([lead, brief], [(3200, 3500)]), ([lead, dict(brief, spk=0)], []),
+        ([lead, dict(brief, review_text="已核过")], []), ([dict(lead, review_spk=1), brief], []),
+        ([lead, dict(brief, raw_text="清洗前。")], []), ([lead, dict(brief, confidence=float("nan"))], []),
+        ([lead, dict(brief, text="不发了。")], []), ([lead, dict(brief, text="同意了。")], []),
+        ([lead, brief, turn(0, "补充。", 3800, 4600)], []),
+        ([lead, brief, turn(2, "再等。", 4500, 5300)], []),
+        ([turn(0, "旧句。", -500, 2800), lead, brief], [])):
+    check("尾音重叠、连读、已编辑、否定和归属不清时跳过", not list(_ending_candidates(rows, spans)))
+
+check("等候类滑音与逗号后韵尾重读须有独立分歧",
+      _glide_conflict("请等一", "请等也", ending_sounds)
+      and _glide_conflict("听好，熬夜", "听好耶", ending_sounds))
+for original, alternative in (
+        ("星期一", "星期也"), ("再加一", "再加耶"), ("先减一", "先减也"), ("请拨一", "请拨也"),
+        ("请等一", "请等一"), ("请等一", "先等也"), ("听好，明夜", "听好耶"),
+        ("听好，熬夜", "听好亿"), ("不要也", "不要耶"), ("请等一", "")):
+    check("不删除有效数词、否定、不同主干或独立发声", not _glide_conflict(original, alternative, ending_sounds))
+
+core = heard("请等。")
+joint_votes = [heard("请等也。"), core, core]
+check("整段及两个切点交叉验证", _glide_vote("请等一", "请等也", joint_votes, [core, core]))
+for first, second in ((joint_votes[:2], [core, core]), (joint_votes, [core]),
+                      ([heard("请等一。"), core, core], [core, core]),
+                      ([heard("请等亿。"), core, core], [core, core]),
+                      (joint_votes, [core, heard("请等。", .8)]),
+                      (joint_votes, [heard("请等一。"), core])):
+    check("整句稳定、第三种解释或边界不稳时不删", not _glide_vote("请等一", "请等也", first, second))
+
+syllables = [heard("啦啦啦！"), heard("啦啦啦。"), heard("啊。"), heard("啊啊啊。")]
+single = [heard("来", .9), heard("来", .78), heard("啊", .4), heard("啊啊啊", .8)]
+check("单次声韵与重复听辨都通过", _particle_vote(syllables, single, ending_sounds))
+for first, second in (
+        (syllables, [heard("了", .5), heard("了", .22), *single[2:]]),
+        (syllables, [heard("了"), heard("了"), *single[2:]]),
+        (syllables, [heard("拉"), *single[1:]]), (syllables, [heard("来", .55), *single[1:]]),
+        (syllables, [*single[:2], heard("呃"), single[-1]]),
+        ([heard("了了了。"), *syllables[1:]], single),
+        (syllables[:3], single), (syllables, [])):
+    check("重复片段不能推翻单次听辨的反证", not _particle_vote(first, second, ending_sounds))
+
 touch = turn(1, "知道。", 3000, 3700)
 check("紧接与微交叠可复核", _handoffs([lead, touch], []) == [3000]
       and _handoffs([lead, dict(touch, start_ms=2900)], [(2900, 3000)]) == [2950])

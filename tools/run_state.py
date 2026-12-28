@@ -68,7 +68,7 @@ def workspace(media, root, mode):
 
 def review_key(extra):
     """只让启用了新版短答复核的识别缓存和出稿记录失效。"""
-    return ["short-turns-v3", extra] if "--review-short-turns" in extra else extra
+    return ["short-turns-v4", extra] if "--review-short-turns" in extra else extra
 
 
 def job_key(opts):

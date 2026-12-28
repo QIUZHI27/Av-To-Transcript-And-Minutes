@@ -104,6 +104,35 @@ class BatchTests(unittest.TestCase):
 
 @unittest.skipUnless(torch is not None and torch.cuda.is_available(), "需要 CUDA")
 class CudaTests(unittest.TestCase):
+    def test_fading_tail(self):
+        from overlap_review import _fading_tail
+
+        # 16 kHz，主体 500 ms，待核尾音 200 ms，末尾留 80 ms 静音。
+        opts = dict(device="cuda:0", dtype=torch.float32)
+        onset, end = 8000, 11200
+        phase = torch.arange(end, **opts) * (2 * torch.pi * 200 / 16000)
+        body = .8 * torch.sin(phase[:onset])
+        silence = torch.zeros(1280, **opts)
+        tone = torch.sin(phase[onset:])
+        fade = torch.linspace(.36, .05, end - onset, **opts)
+        signal = torch.cat((body, tone * fade, silence))
+        self.assertIs(_fading_tail(signal, onset, end), True)
+
+        # 保持首尾振幅不变，中途重新起音，不应仅凭末端变弱就删字。
+        rebound = torch.cat((torch.linspace(.36, .03, 1280, **opts),
+                             torch.linspace(.03, .36, 640, **opts),
+                             torch.linspace(.36, .05, 1280, **opts)))
+        for reason, tail in [
+            ("high frequency", torch.sin(phase[onset:] * 12) * fade),
+            ("steady", tone * .25),
+            ("second onset", tone * rebound),
+        ]:
+            with self.subTest(reason=reason):
+                self.assertIs(_fading_tail(torch.cat((body, tail, silence)), onset, end), False)
+        self.assertIs(_fading_tail(signal[:0], 0, 0), False)
+        self.assertIs(_fading_tail(signal, onset, onset), False)
+        self.assertIs(_fading_tail(signal, onset, onset + 160), False)
+
     def test_interior_burst(self):
         from overlap_review import _interior_burst
 
