@@ -1088,6 +1088,165 @@ def review_replies(lines, overlaps, audio, infer, confirm, stats):
     return edits
 
 
+def _ending_candidates(lines, overlaps):
+    """只复听两人交接时尾音独立、其后留有停顿的短答。"""
+    speakers = {s["spk"] for s in lines}
+    if len(speakers) != 2 or None in speakers:
+        return
+    order = sorted(range(len(lines)), key=lambda k: lines[k]["start_ms"])
+    prior_end = 0
+    for k, i in enumerate(order[1:], 1):
+        if k > 1:
+            prior_end = max(prior_end, lines[order[k-2]]["end_ms"])
+        lead, row = lines[order[k-1]], lines[i]
+        a, b = row["start_ms"], row["end_ms"]
+        if (lead["spk"] == row["spk"] or not 550 <= b-a <= 1250
+                or not 2500 <= lead["end_ms"]-lead["start_ms"] <= 9000
+                or not -450 <= a-lead["end_ms"] <= 1500
+                or any(s.get("language") != "Chinese" or s.get("silent")
+                       or not .90 <= (s.get("confidence") or 0) <= 1
+                       or {"review_text", "review_spk", "review_conflict", "raw_text"} & s.keys()
+                       for s in (lead, row))
+                or (k+1 < len(order) and lines[order[k+1]]["start_ms"] < b+400)
+                or prior_end > a
+                or not re.fullmatch(r"[\u3400-\u9fff]{2,4}(?:[了也耶一]|，[\u3400-\u9fff]{1,2})[。！]?", row["text"])
+                or re.search(_CUES, row["text"])):
+            continue
+        alone = max([a, lead["end_ms"]] + [y for x, y in overlaps if x < b and y > a])
+        if b-alone >= 400:
+            yield i, alone-a
+
+
+def _fading_tail(signal, onset, end):
+    """16 kHz 波形。末端须是连续衰减的低频拖音，有独立起声或持续亮音时保留。"""
+    import torch
+
+    if not 0 < onset < end <= len(signal) or not 1600 <= end-onset <= 4000:
+        return False
+    tail = signal[onset:end]
+    rms = tail.unfold(0, 160, 160).square().mean(1).sqrt()
+    peak = signal.unfold(0, 160, 160).square().mean(1).sqrt().max()
+    if not (peak > 0 and rms.max() < .65*peak and rms.min() > .06*peak
+            and rms[-3:].mean() < .60*rms[:3].mean()
+            and (rms - rms.cummin(0).values).max() < .2*peak):
+        return False
+    frames = tail.unfold(0, 640, 160) * torch.hann_window(640, device=signal.device)
+    power = torch.fft.rfft(frames).abs().square()
+    low = power[:, :20].sum(1) / power.sum(1).clamp_min(1e-9)  # 40 ms 窗，500 Hz 以下
+    return bool(low.min() > .8 and low.mean() > .9)
+
+
+def _glide_conflict(text, other, pinyin):
+    """两引擎在句尾滑音上分歧。逗号后的首音若并非前一字的韵尾，不删。"""
+    prefix = other[:-1]
+    if not (2 <= len(prefix) <= 4 and text.startswith(prefix) and other[-1] in "一也耶"):
+        return False
+    extra = text[len(prefix):]
+    if not extra or _words(text) == other or pinyin(extra[-1]) not in (["yi"], ["ye"]):
+        return False
+    if re.search(_CUES + r"|[零〇两二三四五六七八九十百千万亿]", text+other):
+        return False
+    if "一" in text+other:
+        # 日期、序号、金额等不能因尾音弱而删数词。只接受语气助词与孤立滑音的争议。
+        if (not re.fullmatch(r"[稍暂略请先再][等候缓停]", prefix)
+                or {extra, other[-1]} not in ({"一", "也"}, {"一", "耶"})):
+            return False
+    if extra.startswith("，") and len(extra) == 3:
+        before, after = pinyin(prefix[-1]+extra[1])
+        return len(after) >= 2 and before.endswith(after) and before != after
+    return extra in ("一", "也", "耶")
+
+
+def _glide_vote(text, other, votes, independent):
+    """整句加静音后的歧义必须仍局限在词尾。两个切点的四次识别均须支持同一前缀。"""
+    if len(votes) != 3 or len(independent) != 2:
+        return False
+    prefix = other[:-1]
+    full = _words(votes[0].get("transcription", ""))
+    return (bool(prefix) and bool(text) and full != _words(text) and full[:-1] == prefix
+            and full[-1] in (text[-1], other[-1]) and .65 <= (votes[0].get("confidence") or 0) <= 1
+            and all(_words(v.get("transcription", "")) == prefix and .95 <= (v.get("confidence") or 0) <= 1
+                    for v in [*votes[1:], *independent]))
+
+
+def _particle_vote(votes, independent, pinyin):
+    """单次原音须有稳定的 l 声母和 a 韵腹。重复解码只作辅证，不能单独决定改字。"""
+    if len(votes) != 4 or len(independent) != 4:
+        return False
+    first, second = independent[:2]
+    syllable = first.get("transcription", "")
+    if (not _one_char(syllable) or syllable != second.get("transcription")
+            or pinyin(syllable) not in (["la"], ["lai"])
+            or not all(.70 <= (v.get("confidence") or 0) <= 1 for v in (first, second))):
+        return False
+    expected = ("啦"*3, "啦"*3, "啊", "啊"*3, "啊", "啊"*3)
+    minimum = (.85, .85, .95, .95, .30, .70)
+    return all(_words(v.get("transcription", "")) == word and low <= (v.get("confidence") or 0) <= 1
+               for v, word, low in zip([*votes, *independent[2:]], expected, minimum))
+
+
+def review_endings(lines, overlaps, audio, device, infer, confirm, stats):
+    """独立检查短答的末音。切片与重复只用于复听，绝不拼回原声或改变时间轴。"""
+    import torch
+    from pypinyin import lazy_pinyin
+
+    edits = {}
+    for i, alone in _ending_candidates(lines, overlaps):
+        row = lines[i]
+        raw = audio[row["start_ms"]*16:row["end_ms"]*16]
+        signal = torch.as_tensor(raw, dtype=torch.float32, device=device)
+        if not signal.is_cuda:
+            raise RuntimeError("尾音复听需要 CUDA")
+        if len(signal) != (row["end_ms"]-row["start_ms"])*16 or not .001 <= signal.abs().max() <= 1:
+            continue
+        heard, = _aed_votes(confirm, i, [raw])
+        stamps = heard.get("timestamp") or []
+        other = heard["text"]
+        if (not re.fullmatch(r"[\u3400-\u9fff]{3,5}", other) or len(stamps) != len(other)
+                or not .60 <= (heard.get("confidence") or 0) <= 1
+                or not _spoken_during_reply(heard, 0, len(signal)/16)
+                or stamps[-1][2]*16000 > len(signal)):
+            continue
+        onset = round(stamps[-1][1]*16000)
+        if onset < (alone+60)*16 or (stamps[-2][1]+stamps[-2][2])*500 < alone:
+            continue
+        signal = signal * (.8 / signal.abs().max())
+        rms = signal.unfold(0, 160, 160).square().mean(1).sqrt()
+        active = (rms > .10*rms.max()).nonzero().flatten()
+        end = (int(active[-1])+1)*160
+        if end > len(signal)-480 or onset >= end or stamps[-1][2]*16000 < end-480:
+            continue
+        text = row["text"].rstrip("。！")
+        mark = row["text"][len(text):]
+
+        def padded(clip):
+            return torch.nn.functional.pad(clip, (1920, 1920)).cpu().numpy()
+
+        if text.endswith("了") and "，" not in text and text == other:
+            if not 240*16 <= end-onset <= 320*16 or end-260*16 < alone*16:
+                continue
+            # 去掉词组上下文，重复播放同一小段，另用单次和三次元音核对韵母。
+            tails = [signal[end-ms*16:] for ms in (260, 220)]
+            clips = [padded(t.repeat(3)) for t in tails]
+            vowel = signal[end-180*16:]
+            clips.extend([padded(vowel), padded(vowel.repeat(3))])
+            votes = infer([(clip, "") for clip in clips])
+            independent = _aed_votes(confirm, i, [padded(t) for t in tails] + clips[2:])
+            if _particle_vote(votes, independent, lazy_pinyin):
+                edits[i] = text[:-1] + "啦" + mark
+        elif (_glide_conflict(text, other, lazy_pinyin) and heard["confidence"] < .85
+              and _fading_tail(signal, onset, end)):
+            # 完整音频加留白后也应只在尾部摇摆。两个裁剪点须由两引擎独立确认。
+            clips = [padded(signal[:onset+dt*16]) for dt in (0, 30)]
+            votes = infer([(clip, "") for clip in [padded(signal), *clips]])
+            if len(votes) != 3:
+                raise ValueError("尾音复听结果不完整")
+            if _glide_vote(text, other, votes, _aed_votes(confirm, i, clips)):
+                edits[i] = other[:-1] + mark
+    stats["ending_edits"] = len(edits)
+    return edits
+
+
 def _syllable_groups(lines, overlaps):
     """中文长句后的弱外语单音或误切成微段的单音，只复听完整发声。"""
     if len({s["spk"] for s in lines}) != 2:

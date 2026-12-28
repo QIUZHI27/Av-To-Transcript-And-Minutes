@@ -3549,7 +3549,7 @@ def run_single(argv=None):
                     lines[i]["review_text"] = text
                 stats["modified"] += len(edits)
                 if args.review_short_turns:
-                    from overlap_review import review_isolated, review_replies, review_syllables
+                    from overlap_review import review_endings, review_isolated, review_replies, review_syllables
                     details = short_stats["isolated"] = {}
                     words, owners = review_isolated(
                         lines, overlaps, audio, args.device, neutral_listen, confirm_voice,
@@ -3568,6 +3568,14 @@ def run_single(argv=None):
                     extra_edits = len(words.keys() | owners.keys()) + len(added)
                     short_stats["modified"] += extra_edits
                     stats["modified"] += extra_edits
+                    # 最后核对未改动的句尾。后续复听失败时，已确认的文字与归属仍然有效。
+                    endings = review_endings(lines, reviewed_overlaps or overlaps, audio, args.device,
+                                             neutral_listen, confirm_voice, details)
+                    for i, text in endings.items():
+                        lines[i]["review_text"] = text
+                    details["text_edits"] += len(endings)
+                    short_stats["modified"] += len(endings)
+                    stats["modified"] += len(endings)
             except (ImportError, RuntimeError, OSError, ValueError, TypeError, KeyError, MemoryError,
                     AttributeError, StopIteration, AssertionError) as exc:
                 short_stats["fallback"] = type(exc).__name__
