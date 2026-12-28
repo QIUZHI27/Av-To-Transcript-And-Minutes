@@ -104,9 +104,9 @@ if _PYDANTIC_OK:
 
         # —— 带值参数 ——
         diarize_engine: Optional[Literal["campp", "pyannote", "auto"]] = Field(
-            None, description="说话人分离引擎。auto=会议用 pyannote、其余用 campp")
+            None, description="本地说话人分离引擎。auto=会议用 pyannote、其余用 campp")
         asr_engine: Optional[Literal["qwen", "aed", "auto", "cloud"]] = Field(
-            None, description="识别引擎。qwen/aed 本地，cloud 走百炼云端，auto 按语言路由")
+            None, description="识别引擎。qwen/aed 本地，cloud 走百炼 qwen-audio-3.1-understanding，auto 按语言路由")
         vad: Optional[Literal["auto", "fsmn", "firered"]] = Field(
             None, description="VAD 后端，auto 按素材自动选择")
         num_speakers: Optional[int] = Field(
@@ -210,9 +210,11 @@ def job_key(path, options):
     if not options.get("hotwords"):
         words.append(ROOT / "hotwords.txt")
     defaults = [state.file_hash(p) if p.is_file() else None for p in words]
+    engine = options.get("asr_engine") or os.getenv("ASR_ENGINE")
+    # 只让旧版 cloud 已完成任务失效。非云端沿用原有末位，避免重复计算。
+    model = "qwen-audio-3.1-understanding" if (engine or "").strip().lower() == "cloud" else None
     return state.digest([os.path.normcase(str(src)), content_hash(src), options, defaults,
-                         options.get("asr_engine") or os.getenv("ASR_ENGINE"),
-                         None])[:16]  # 保留旧版默认键位
+                         engine, model])[:16]
 
 
 def job_dir(job_id):

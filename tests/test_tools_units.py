@@ -134,9 +134,69 @@ def test_job_key_idempotent():
         k3 = m.job_key(f, {"srt": True})
         check("同内容同参数同键", k1 == k2)
         check("参数不同键不同", k1 != k3)
+        # 旧版任务最后一位为 None。改云端默认模型只应使旧 cloud 结果失效。
+        with patch.object(m, "ROOT", Path(td)), patch.dict(os.environ, ASR_ENGINE="cloud"):
+            for opts, engine in (({}, "cloud"), ({"asr_engine": "cloud"}, "cloud"),
+                                 ({"asr_engine": "qwen"}, "qwen")):
+                old = m.state.digest([os.path.normcase(str(f.resolve())), m.content_hash(f),
+                                      opts, [None, None], engine, None])[:16]
+                check_equal(f"MCP 切换默认模型只更新云端任务 {opts}", m.job_key(f, opts) != old,
+                            engine == "cloud")
         # 内容变化必须换键，否则会把旧结果当新素材
         f.write_bytes(b"abd" * 1000)
         check("内容变化换键", m.job_key(f, {"meeting": True}) != k1)
+
+
+def test_cloud_model_routing():
+    import av_to_transcript_and_minutes as pipe
+    print("[3a] 云端模型选择与旧缓存隔离")
+    url = "https://example.invalid/sample.wav"
+    for args, expected in [
+        ([], "understanding"),
+        (["--cloud-model=auto"], "understanding"),
+        (["--cloud-chunked"], "message"),
+        (["--cloud-url", url], "filetrans"),
+        (["--cloud-url=" + url, "--cloud-chunked"], "filetrans"),
+        (["--cloud-model", "message"], "message"),
+        (["--cloud-model=omni"], "omni"),
+    ]:
+        extra, model = pipe.resolve_asr_extra("cloud", args)
+        check_equal(f"解析模型 {args}", (model, extra[-2:]), (expected, ["--cloud-model", expected]))
+    check_equal("本地引擎不追加云端参数", pipe.resolve_asr_extra("aed", []), ([], None))
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        wav = root / "sample.wav"
+        wav.write_bytes(b"fixture")
+        # 覆盖旧版的“分人整文件”和“不分人”两种默认缓存名。
+        for single in (False, True):
+            legacy = root / pipe.asr_cache_name(engine="cloud", single=single, cloud_whole=not single)
+            pipe._write_json(legacy, {"text": "旧模型"})
+        url_args = ["--cloud-url", url, "--cloud-model", "filetrans"]
+        pipe._write_json(root / pipe.asr_cache_name(engine="cloud", extra=url_args),
+                         {"segments": [{"text": "旧结果没有分人信息"}]})
+        sent = {"start_ms": 10, "end_ms": 700, "text": "你好。", "spk": 0}
+
+        def recognize(cmd, **kwargs):
+            cfg = json.loads(Path(cmd[cmd.index("--job-config") + 1]).read_text(encoding="utf-8"))
+            model = cmd[cmd.index("--cloud-model") + 1]
+            pipe._write_json(wav.with_suffix(".json"), {"text": model, "hotwords": cfg.get("hotwords"),
+                                                        "lines": [sent], "sentences": [sent]})
+
+        def transcribe(**kwargs):
+            return pipe.call_asr(wav, {"engine": "cloud", "verbose": True, **kwargs})
+
+        with patch.object(pipe, "run_child", side_effect=recognize) as child:
+            for single in (False, True):
+                check_equal(f"新默认不复用历史结果 single={single}",
+                            transcribe(no_diarize=single)["text"], "understanding")
+            transcribe(extra=["--cloud-model", "understanding", "--max-line", "28"],
+                       names="0=甲", vtt=True)
+            check_equal("显式同模型改名补字幕不重转", child.call_count, 2)
+            check("新模型缓存字幕采用本次姓名", "[甲] 你好。" in wav.with_suffix(".vtt").read_text("utf8"))
+            check_equal("旧模型仍可显式调用", transcribe(extra=["--cloud-model=message"])["text"], "message")
+            check_equal("热词传入新模型并隔离缓存", transcribe(hotwords="示例")["hotwords"], "示例")
+            check_equal("仅模型和热词变化触发新识别", child.call_count, 4)
+            check_equal("不复用旧版 Filetrans 缓存", transcribe(extra=url_args)["text"], "filetrans")
 
 
 def test_index_parse():
@@ -741,6 +801,11 @@ def test_cli_json_contract():
         check("默认模式不进 JSON", r4.returncode == 20 and r4.stdout.strip() == "", r4.stdout[:80])
         check("默认模式错误在 stderr", "不存在" in r4.stderr, r4.stderr[:80])
 
+        sample = Path(td) / "sample.wav"
+        sample.touch()
+        r = run(str(sample), "--asr-engine", "cloud", "--asr-extra=--cloud-model", "--json")
+        check("云端子模型缺值返回参数错误", r.returncode == av.EXIT_USAGE and json.loads(r.stdout)["error"])
+
     # --watch 模式下 --json 不该透传给子进程，否则每个子进程各自往 stdout 打 JSON。
     # 截获投递入口，检查实际参数，不进入常驻循环。
     with patch.object(sys, "argv", [entry, "--watch", str(ROOT), "--json", "--meeting"]), \
@@ -1235,6 +1300,7 @@ def main():
     test_manifest_item()
     test_mcp_params()
     test_job_key_idempotent()
+    test_cloud_model_routing()
     test_index_parse()
     test_index_search_cn()
     test_timeline_render()

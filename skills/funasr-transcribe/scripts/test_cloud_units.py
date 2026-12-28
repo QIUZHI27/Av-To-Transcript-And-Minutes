@@ -245,6 +245,191 @@ try:
 finally:
     shutil.rmtree(tmpd, ignore_errors=True)
 
+def test_cloud_filetrans():
+    """只模拟 HTTP 边界，核对实际请求、存盘内容与失败时的脱敏。"""
+    import json
+    from unittest.mock import Mock, patch
+
+    args = types.SimpleNamespace(cloud_url="https://example.org/a.wav?sig=mock-secret",
+                                 hotwords="示例,专名", diarize=True, language="zh", srt=False)
+    url = "https://example.org/result.json?sig=mock-secret"
+    submitted = _Resp(200, {"output": {"task_id": "fixture"}})
+    done = {"task_status": "SUCCEEDED", "results": [
+        {"subtask_status": "SUCCEEDED", "transcription_url": url}]}
+    usage = {"input_tokens": 34, "output_tokens": 10, "duration": 2}
+    result = _Resp(200, {"transcripts": [{"sentences": [
+        {"text": "示例", "speaker_id": 0, "begin_time": 50, "end_time": 700},
+        {"text": "专名", "speaker_id": "1", "begin_time": 750, "end_time": 1900}]}]})
+    logs = []
+    fake = _ReqModule([])
+    fake.post = Mock(return_value=submitted)
+    fake.get = Mock(side_effect=[_Resp(200, {"output": {"task_status": "RUNNING"}}),
+                                 _Resp(200, {"output": done, "usage": dict(usage, url=url)}), result])
+    with tempfile.TemporaryDirectory() as td, patch.dict(sys.modules, requests=fake), \
+            patch.object(qwen_asr, "load_dashscope_key", return_value="mock-secret"), \
+            patch.object(qwen_asr.time, "sleep", return_value=None):
+        path = Path(td) / "test.json"
+
+        def run():
+            qwen_asr.run_cloud_filetrans(args, path, None, None, None, None, {0: "甲"},
+                                         logs.append, qwen_asr.time.time(), path.with_suffix(".wav"))
+
+        run()
+        request = fake.post.call_args.kwargs["json"]
+        check("filetrans 单个文件列表与识别参数", request["input"] == {"file_urls": [args.cloud_url]}
+              and request["parameters"] == {"vocabulary": {"示例": 4, "专名": 4},
+                                             "language_hints": ["zh"], "diarization_enabled": True})
+        check("filetrans 只提交一次，下载不发送凭据", fake.post.call_count == 1
+              and fake.get.call_count == 3 and fake.get.call_args.args == (url,)
+              and "headers" not in fake.get.call_args.kwargs)
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        check("filetrans 逐句标签、显示名、毫秒时间", data["text"] == "示例专名"
+              and [(s["spk"], s["spk_name"], s["start_ms"], s["end_ms"], s["sentence"])
+                   for s in data["lines"]] == [(0, "甲", 50, 700, True), (1, None, 750, 1900, True)])
+        check("filetrans 仅保存数值用量，无签名", data["usage"] == usage and "mock-secret" not in raw)
+        path.unlink()
+        args.hotwords, args.diarize, args.language = None, False, None
+        fake.get.side_effect = [_Resp(200, {"output": {"task_status": "SUCCEEDED",
+                                                       "transcription_url": url}}), result]
+        run()
+        check("filetrans 空参数仍传对象，兼容直接下载链接",
+              fake.post.call_args.kwargs["json"]["parameters"] == {}
+              and json.loads(path.read_text(encoding="utf-8"))["text"] == "示例专名")
+        path.unlink()
+        for name, responses in [
+            ("查询失败", [_Resp(403, text=url)]),
+            ("异常状态", [_Resp(200, {"output": {"task_status": "UNKNOWN", "message": url}})]),
+            ("子任务失败", [_Resp(200, {"output": dict(done, results=[{"subtask_status": "FAILED",
+                                                                       "transcription_url": url}])})]),
+            ("下载异常", [_Resp(200, {"output": done}), NetErr(url)]),
+            ("缺失转写内容", [_Resp(200, {"output": done}), _Resp(200, {"message": url})]),
+        ]:
+            fake.get.side_effect = responses
+            try:
+                run()
+            except SystemExit as exc:
+                check("filetrans " + name + "退出且脱敏", not path.exists() and
+                      "mock-secret" not in str(exc) + "".join(logs))
+            else:
+                check("filetrans " + name + "必须退出", False)
+    check("filetrans 测试临时目录已回收", not Path(td).exists())
+
+
+test_cloud_filetrans()
+
+
+def test_understanding():
+    """使用样本索引代替音频，模拟分段、编码和 HTTP，不加载推理设备。"""
+    from unittest.mock import Mock, patch
+
+    def response(text, reason="stop"):
+        choice = {"finish_reason": reason, "message": {"content": [{"text": text}]}}
+        return {"output": {"choices": [choice]}, "usage": {"input_tokens": 7, "output_tokens": 4}}
+
+    parse = qwen_asr.parse_understanding
+    parsed = parse(response("[SPK 2|1.25–2.3]好\n[SPK0|0.5-1.5]开会"), 48000, 80000)
+    check("Understanding 毫秒偏移、重叠排序、轻微越界钳制", parsed == [
+        dict(start_ms=3500, end_ms=4500, spk=0, text="开会", sentence=True),
+        dict(start_ms=4250, end_ms=5000, spk=2, text="好", sentence=True)])
+    check("Understanding 明确静音", parse(response("[静音]"), 0, 16000) == [])
+    for name, payload in [
+        ("空结果", response("")), ("缺字段", {}), ("截断", response("[SPK1|0-1]好", "length")),
+        ("混入无时间段的文本", response("[SPK0|0-1]好\n未标记")),
+        ("两条粘连", response("[SPK0|0-1]好[SPK1|0-1]是")),
+        ("结束越界", response("[SPK1|0-2.1]好")), ("起点越界", response("[SPK1|1-1.5]好")),
+        ("起止颠倒", response("[SPK1|0.9-0.1]好")),
+    ]:
+        try:
+            parse(payload, 0, 16000)
+        except qwen_asr.UnderstandingOutputError:
+            check("Understanding 拒绝" + name, True)
+        else:
+            check("Understanding 拒绝" + name, False)
+
+    args = types.SimpleNamespace(device="cuda:0", hotwords="样词", language="zh")
+    # 让真正的请求构造、响应解析和错误分类贯穿同一条测试路径。
+    sf = types.SimpleNamespace(write=Mock(side_effect=lambda buf, *a, **kw: buf.write(b"RIFF")))
+    fake = _ReqModule([])
+    special = _Resp(400, text="Something went wrong with the output")
+    ok = _Resp(200, response("[SPK0|0-2]示例"))
+    with patch.dict(sys.modules, requests=fake, soundfile=sf), \
+            patch.object(qwen_asr, "load_dashscope_key", return_value="fixture"), \
+            patch.object(qwen_asr, "understanding_windows") as windows:
+        usage = {}
+        audio = range(96000)
+        windows.return_value = [(0, 32000), (32000, 96000)]
+        fake.post = Mock(side_effect=[ok, special, ok, ok])
+        blocks = list(qwen_asr.understanding_blocks(audio, args, lambda _: None, usage))
+        call = fake.post.call_args_list[0]
+        body = call.kwargs["json"]
+        msg, = body["input"]["messages"]
+        prompt, media = msg["content"]
+        check("Understanding 原生模型、接口与参数", body["model"] == "qwen-audio-3.1-understanding"
+              and call.args[0].endswith("/api/v1/services/aigc/multimodal-generation/generation")
+              and call.kwargs["headers"]["Authorization"] == "Bearer fixture"
+              and body["parameters"] == {"sample_rate": 16000, "incremental_output": False})
+        check("Understanding 语言、热词与单段 WAV", msg["role"] == "user" and prompt["type"] == "text"
+              and "样词" in prompt["text"] and "zh" in prompt["text"]
+              and media == {"type": "input_audio", "input_audio": {
+                  "format": "wav", "data": "data:audio/wav;base64,UklGRg=="}})
+        slices = [(c.args[1].start, c.args[1].stop) for c in sf.write.call_args_list]
+        check("Understanding 指定 400 仅拆失败段，无重发或漏段",
+              slices == [(0, 32000), (32000, 96000), (32000, 64000), (64000, 96000)]
+              and [rows[0]["start_ms"] for rows in blocks] == [0, 2000, 4000]
+              and usage == {"input_tokens": 21, "output_tokens": 12})
+
+        # 连续拆 8 次后先成功两个最小片，下一次在可继续拆的片段上失败，验证次数而非时长限制。
+        silent = _Resp(200, response("[静音]"))
+        for name, seconds, replies in [
+            ("普通参数错误", 10, [_Resp(400, text="invalid audio")]),
+            ("鉴权失败", 10, [_Resp(401)]), ("网络失败", 10, [NetErr("offline")]),
+            ("最短片段", 1, [special]),
+            ("八次拆分上限", 320, [special] * 8 + [silent, silent, special]),
+        ]:
+            windows.return_value = [(0, seconds * 16000)]
+            fake.post = Mock(side_effect=replies)
+            try:
+                list(qwen_asr.understanding_blocks(range(seconds * 16000), args, lambda _: None, {}))
+            except SystemExit:
+                check("Understanding " + name + "终止，不多发请求", fake.post.call_count == len(replies))
+            else:
+                check("Understanding " + name + "必须退出", False)
+
+
+test_understanding()
+
+
+def test_understanding_speakers_and_subtitles():
+    from unittest.mock import patch, Mock
+    import numpy as np
+
+    model = Mock()
+    model.model.parameters.return_value = iter([types.SimpleNamespace(device="test")])
+    fake = types.SimpleNamespace(AutoModel=lambda **kw: model)
+    def row(start, spk):
+        return dict(start_ms=start, end_ms=start + 2000, spk=spk, text="第一句，第二句。第三句。")
+
+    blocks = [[row(0, 0), row(2000, 1)], [row(4000, 0), row(6000, 1), row(8000, 2)]]
+    # 第二段局部编号对调，且多一位说话人。新编号只给未匹配者。
+    vectors = [(np.eye(3)[:2], [0, 1]), (np.eye(3)[[1, 0, 2]], [0, 1, 2])]
+    with patch.dict(sys.modules, {"funasr": fake}), patch.object(
+            qwen_asr, "extract_segment_embeddings", side_effect=vectors):
+        qwen_asr.join_understanding_speakers(blocks, None, "test", lambda _: None)
+    check("跨段按声纹拼合，不能沿用分段内编号", [r["spk"] for r in blocks[1]] == [1, 0, 2])
+    args = types.SimpleNamespace(max_line=8, min_dur=0, max_cps=0)
+    first = row(0, 0)
+    second = dict(row(300, 1), text="嗯。", end_ms=750)
+    subs = qwen_asr.understanding_subtitles([first, second], args)
+    main = [s for s in subs if s["spk"] == 0]
+    check("长句按比例切分，短插话不截短原发言", len(main) >= 2
+          and "".join(s["text"] for s in main) == first["text"] and main[-1]["end_ms"] == 2000
+          and main[0]["end_ms"] > 300 and subs[1]["text"] == "嗯。"
+          and all(s["start_ms"] < s["end_ms"] and len(s["text"]) <= 8 for s in subs))
+
+
+test_understanding_speakers_and_subtitles()
+
 print("[5] cloud_transcribe_batch 保序与后处理（mock 段级函数）")
 
 saved_ms = qwen_asr._cloud_message_seg

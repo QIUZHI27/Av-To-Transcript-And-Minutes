@@ -2,7 +2,7 @@
 
 把录音和视频转成带时间戳、说话人标签的 Word 原文。支持批量转写、断点续跑、SRT / VTT 字幕、跨会议检索和 MCP 工具调用。
 
-**v2.21.4** · Python 3.10+ · FFmpeg · [MIT 许可](LICENSE) · [转写技能](skills/funasr-transcribe/SKILL.md) · [纪要技能](https://github.com/QIUZHI27/meeting-notes-expert)
+**v2.22.0** · Python 3.10+ · FFmpeg · [MIT 许可](LICENSE) · [转写技能](skills/funasr-transcribe/SKILL.md) · [纪要技能](https://github.com/QIUZHI27/meeting-notes-expert)
 
 [快速开始](#快速开始) · [从原文到纪要](#从原文到纪要) · [常用参数](#常用参数) · [输出文件](#输出文件) · [工具与检索](#工具与检索) · [接入 MCP 客户端](#接入-mcp-客户端) · [验证与质量基线](#验证与质量基线)
 
@@ -12,7 +12,7 @@
 | 保留底稿，后续改名、校对或补字幕 | 使用 `--meeting`，按需加 `--srt`、`--vtt` 或 `--rttm` | Markdown、Word、转写缓存、运行清单和所选附加文件 |
 | 会议纪要或总结 | 将原文交给 AI 助手，用 [meeting-notes-expert](https://github.com/QIUZHI27/meeting-notes-expert) 提炼并审阅 | 六节会议纪要和待办表，或按主题整理的总结稿 |
 
-**本版更新**　v2.21.4 增加双人短答的尾音复核，区分轻声助词，检查拖音是否被多识成字。[短插话音频回归](#短插话音频回归)分别记录文字和位置在复核前后的命中情况。
+**本版更新**　v2.22.0 将[云端识别](#可选的云端识别)的本地文件默认模型切换为 `qwen-audio-3.1-understanding`，支持按说话人转写和长录音自动分段。仍可显式选择 Message。本地离线识别和 Windows 双击入口的默认引擎不变。
 
 v2.20.0 接入 `meeting-notes-expert` v1.29.0 的办公规范第二版。常规纪要和「格式 2」使用同一版式。技能查找优先使用 `MEETING_SKILL_DIR`，默认使用 `~/.agents/skills/`。已有原文或纪要底稿时，可直接[生成 Word 并校验](#从原文到纪要)，无需重新识别。
 
@@ -158,27 +158,37 @@ python tools/word_layout.py "纪要-样品试制-20261216.md" -o "交付"
 
 ### 可选的云端识别
 
-云端模式会上传音频。先安装 `cloud` 可选依赖，并在运行环境中配置 `DASHSCOPE_API_KEY`。避免把密钥写进脚本、命令示例或版本库。以下命令只为这次调用选择云端。
+云端模式会上传音频及指定的热词。确认材料允许上传后，安装 `cloud` 可选依赖，并在运行环境中配置 `DASHSCOPE_API_KEY`。避免把密钥或签名链接写进脚本、日志或版本库。以下命令只为这次调用选择云端。
 
 ```bash
 python av_to_transcript_and_minutes.py "会议录音.m4a" --meeting --asr-engine cloud
 ```
 
-本地文件通常走 `message`，整段上传后将云端时间戳对应到本地说话人分段。整段结果疑似截断时会回退到分段识别，也可用 `--cloud-chunked` 指定分段。云端识别仍可能需要本地的人声分离和说话人分离。
+本地文件默认使用 [Qwen Audio 3.1 Understanding](https://help.aliyun.com/zh/model-studio/audio-understanding)。程序通过百炼原生 HTTP 接口直接发送 Base64 编码的 16 kHz 单声道 WAV，无需配置对象存储。服务限制每次请求的录音时长不超过 10 分钟。为兼容旧域名的 16 MiB 请求体限制，程序按每段约 340 秒规划分段，在预定切点附近选择音量较低的位置切开。
 
-要指定子模型，使用 `--asr-extra "--cloud-model omni"` 等参数。`filetrans` 要求可访问的 URL，[OSS 辅助工具](scripts/oss_upload_bridge.py) 可上传并生成签名 URL。选择该路径前请确认材料的上传和访问权限。
+- **说话人和时间戳**　云端逐句返回说话人和起止时间。长录音用本地 CAM++ 匹配不同段落的声纹，无法可靠匹配时保留独立编号。因此编号总数可能超过实际人数。字幕以句级时间为准，长句拆分后的时间按比例估算，不能作为精确的字级时间戳。
+- **失败处理**　遇到特定的 HTTP 400 输出错误、格式不完整或疑似截断时，程序只拆分出错的片段重试。每个初始片段最多二分 8 次。若仍未完成全部片段，整份录音记为失败，不交付残稿。
+- **费用和缓存**　实际价格与可用额度请查[百炼计费表](https://help.aliyun.com/zh/model-studio/model-pricing)及账户控制台。更换子模型时单独缓存结果。可在 `manifest.json` 或 `--json` 响应中查看 `options.cloud_model`。
+
+| 选择方式 | 适用情况 |
+| --- | --- |
+| `--asr-engine cloud` | 本地文件默认使用 `understanding`。 |
+| 加 `--asr-extra "--cloud-model message"` | 使用 Message 获取云端词级时间戳，分人时由本地模型确定发言边界。整文件结果疑似截断时自动回退到逐段上传。 |
+| 加 `--cloud-chunked` | 将本地录音交给 Message 逐段识别。Understanding 的长录音分段无需此开关。 |
+| 加 `--asr-extra "--cloud-url <音频链接>"` | 默认由 Filetrans 异步读取链接中的音频。需提供服务端可访问的 HTTP(S) 链接。可通过 [OSS 辅助工具](scripts/oss_upload_bridge.py) 生成临时签名链接。 |
+| 加 `--asr-extra "--cloud-model omni"` | 使用 Omni 逐段转写，模型本身不提供时间戳。 |
 
 ### 说话人、人声与字幕
 
-- **说话人分离**　会议模式下，`--diarize-engine auto` 优先探测 pyannote，未安装时回退到 CAM++。已知人数可用 `--num-speakers`，只知道范围时用 `--min-speakers` 和 `--max-speakers`。长录音默认每 900 秒分块，相邻块重叠 30 秒，通过声纹合并标签。
+- **本地说话人分离**　需要本地分人时，会议模式的 `--diarize-engine auto` 优先探测 pyannote，未安装时回退到 CAM++。使用 pyannote 时，已知人数可用 `--num-speakers`，只知道范围时用 `--min-speakers` 和 `--max-speakers`。pyannote 默认每 900 秒分块，相邻块重叠 30 秒，通过声纹合并标签。
 - **身份与声道**　`--names "0=张三,1=李四"` 修改显示名。`--speaker-db` 可跨文件复用声纹。双人分声道录音可用 `--split-channels` 按声道分轨。编号可能随识别变化，改名之前先抽听确认。
 - **人声分离**　纯人声可以用 `--no-separate`。`--auto-separate` 对音频按电平差估算，达到 35 dB 时跳过 Demucs，视频仍做分离。该方法无法可靠区分音乐和人声，含背景音乐时可保留默认分离。
-- **字幕**　SRT 和 WebVTT 共用一次对齐，RTTM 单独记录说话人时间区间。`--align-engine` 可以选择 `auto`、`fa-zh` 或 `native`。多语言对齐依赖模型和运行库，回退到中文对齐器时需抽查外语时间戳。`--min-dur` 默认 700 毫秒，`--max-cps` 默认每秒 12 字，`--max-line` 最小为 8。
+- **字幕**　SRT 和 WebVTT 共用时间轴，RTTM 单独记录说话人时间区间。Understanding 和 Filetrans 直接使用云端句级时间。需要本地对齐时，`--align-engine` 可以选择 `auto`、`fa-zh` 或 `native`。多语言对齐依赖模型和运行库，回退到中文对齐器时需抽查外语时间戳。`--min-dur` 默认 700 毫秒，`--max-cps` 默认每秒 12 字，`--max-line` 最小为 8。
 - **转写细节**　`--raw-transcript` 保留逐句粒度。`--low-conf-mark` 默认阈值为 0.6，低置信度段落标注「待校对」。`--itn` 支持中文数字规范化，`--denoise` 用于强噪声录音，`--emotion` 可选输出情绪打分。
 
 ### 热词和纠错
 
-参考 [hotwords.example.txt](hotwords.example.txt) 和 [replace_dict.example.txt](replace_dict.example.txt)。根目录的 `hotwords.txt` 每行一个热词，影响识别。`replace_dict.txt` 每行一条 `错词=>正确词`，用于识别后替换。实际词表只保存在本地。
+参考 [hotwords.example.txt](hotwords.example.txt) 和 [replace_dict.example.txt](replace_dict.example.txt)。根目录的 `hotwords.txt` 每行一个热词，影响识别。`replace_dict.txt` 每行一条 `错词=>正确词`，用于识别后替换。实际词表文件只保存在本地，云端识别会随请求发送热词内容。
 
 临时使用 `--replace "色差单=>色卡单"`，需要写回词典时再加 `--replace-save`。安装 `fuzzy` 可选依赖后，可通过 `--asr-extra=--fuzzy` 启用拼音模糊匹配。长词跨越字幕边界时应复核。
 
@@ -198,11 +208,11 @@ python av_to_transcript_and_minutes.py "会议录音.m4a" --meeting --asr-engine
 | `--asr-engine qwen\|aed\|auto\|cloud` | 识别引擎 |
 | `--asr-extra "--batch-size 8 --no-shared-frames"` | Qwen 以原顺序固定每批 8 段，同时关闭 pyannote 声纹帧共享，供复核 |
 | `--asr-extra=--no-pyannote-batch` | 仅关闭 v2.12 的 pyannote GPU 批处理，保留 v2.11 的声纹帧共享与 Qwen 自动批量 |
-| `--diarize-engine auto\|pyannote\|campp` | 说话人分离引擎 |
+| `--diarize-engine auto\|pyannote\|campp` | 本地说话人分离引擎 |
 | `--num-speakers` / `--min-speakers` / `--max-speakers` | 人数约束（pyannote） |
 | `--pyannote-chunk-s` / `--pyannote-overlap-s` | 分块时长与块间重叠，默认 900 / 30 秒 |
 | `--srt` / `--vtt` / `--rttm` | 字幕与说话人日志（SRT 和 VTT 共用一次对齐） |
-| `--align-engine auto\|fa-zh\|native` | 字幕对齐后端 |
+| `--align-engine auto\|fa-zh\|native` | 本地字幕对齐后端 |
 | `--min-dur` / `--max-cps` / `--max-line` / `--merge-gap` | 字幕最短时长、阅读速度、单条字数、合并间隔 |
 | `--names "0=张三,1=李四"` | 说话人真名映射，不触发重转 |
 | `--hotwords` | 热词偏置，未指定时自动加载根目录 `hotwords.txt` |

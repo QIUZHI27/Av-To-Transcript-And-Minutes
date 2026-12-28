@@ -2,10 +2,10 @@
 # -*- coding: utf-8 -*-
 """音视频 → 转写文稿 / 结构化总结 全自动批量工具（拆轨 + Demucs 人声分离 + 说话人分离转写 + 规范 docx 排版）
 
-流程（视频与音频通用；转写恒走说话人分离）：
+流程（视频与音频通用；默认区分说话人）：
   视频 → 无声视频 + 完整音轨（均无损 copy）；音频输入跳过本环（源即完整音频）
   音频/完整音轨 → 人声.wav + 背景音.wav（Demucs 分离）
-  人声 → 文字（qwen_asr 恒走 --diarize：VAD 切段 + 声纹聚类说话人）
+  人声 → 文字（默认 --diarize，由云端模型或本地声纹聚类区分说话人）
   文字 → 转写文稿（默认，每4句一段）或 会议原文（--meeting，按时间戳完整转写）
          → 内置 Word 排版；结构化总结由会话内 AI 从会议原文提炼
 
@@ -23,11 +23,11 @@
 
 常用参数：
   --meeting               产出带说话人与时间戳的会议原文（正式纪要由会话内 AI 提炼）
-  --no-diarize            单人素材跳过说话人分离直接整段转写（更快;云端 message 走整文件一次调用）
-  --asr-engine cloud      换云端引擎 qwen-audio-3.1-asr-message（免显存;换子模型加 --asr-extra "--cloud-model omni|filetrans"）
+  --no-diarize            单人素材跳过说话人分离
+  --asr-engine cloud      默认 qwen-audio-3.1-understanding，可用 --asr-extra "--cloud-model message" 切回旧模型
   --no-separate           纯人声素材跳过 Demucs 分离，直接转写（更快）
   --names "0=张三,1=李四"  固定说话人姓名（先听一段确认谁是谁）
-  --srt                   额外产出字级时间戳字幕（事后加不重转，只补对齐）
+  --srt                   额外产出字幕（Understanding 使用句级时间，事后补字幕不重转）
   --align-engine native   多语言字幕对齐（Qwen3-ForcedAligner，需下载）；auto/fa-zh 见 --help
   --num-speakers N        已知说话人数（pyannote 引擎，最准的人数控法）
   --pyannote-chunk-s N    pyannote 分块时长（长素材降内存峰值，默认 900，0 关闭）
@@ -175,6 +175,33 @@ def split_asr_extra(text: str) -> list:
     if buf:
         tokens.append("".join(buf))
     return tokens
+
+
+def resolve_asr_extra(engine, extra):
+    """在判定成稿和识别缓存前显式解析云端模型，确保两层缓存与子进程一致。"""
+    extra = list(extra or [])
+    if engine != "cloud":
+        return extra, None
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    parser.add_argument("--cloud-model", default="auto")
+    parser.add_argument("--cloud-url")
+    options, rest = parser.parse_known_args(extra)
+    model = options.cloud_model
+    if model == "auto":
+        if options.cloud_url:
+            model = "filetrans"
+        elif "--cloud-chunked" in rest:
+            model = "message"
+        else:
+            model = "understanding"
+    if options.cloud_url is not None:
+        rest += ["--cloud-url", options.cloud_url]
+    return rest + ["--cloud-model", model], model
+
+
+def _cache_engine(engine, cloud_model):
+    # 旧 Filetrans 缓存只有 segments，没有会议原文和 RTTM 依赖的云端分人 lines。
+    return "cloud-filetrans-v2" if cloud_model == "filetrans" else engine
 
 
 class AudioTrackMissing(RuntimeError):
@@ -660,7 +687,7 @@ def _align_srt_only(vocals: Path, cache_json: Path, opts: dict):
             cmd += ["--" + key.replace("_", "-"), str(opts[key])]
     result_path = vocals.with_suffix(".json")
     result_path.unlink(missing_ok=True)
-    print(f"[补字幕] {vocals.name}：缓存已有转写，只跑对齐不重转", file=sys.stderr)
+    print(f"[补字幕] {vocals.name}：复用缓存转写，按需对齐", file=sys.stderr)
     try:
         run_child(cmd, verbose=bool(opts.get("verbose")), env=child_env())
     except subprocess.CalledProcessError:
@@ -724,7 +751,7 @@ def call_asr(vocals: Path, opts: dict, force: bool = False, tag: str = None):
 
     缓存读失败（写缓存时被杀、磁盘满留下半截 json）按未命中处理并重转，不让一份
     坏缓存把这份素材永久卡死；写缓存一律先写 .tmp 再 os.replace，避免留下半截文件。"""
-    extra = list(opts.get("extra") or [])
+    extra, cloud_model = resolve_asr_extra(opts.get("engine"), opts.get("extra"))
     # 纯字幕参数不进缓存键：它们只影响 sentences/.srt，不影响 lines 的文本。
     # 计入键会让"换对齐后端"或"调字幕字数"变成整套重转；正确做法是命中缓存后补对齐通道。
     SUBTITLE_ONLY_ARGS = {"--align-engine", "--max-line", "--min-dur", "--max-cps"}
@@ -745,23 +772,13 @@ def call_asr(vocals: Path, opts: dict, force: bool = False, tag: str = None):
             i += 2
         else:
             i += 1
-    # 云端整文件路径判定，必须与 qwen_asr 侧的分支条件一致，否则缓存键会与真实路径不符：
-    # 只对「cloud + 带说话人分离 + message 子模型 + 没显式要求逐段」生效。
-    # 主管线默认不传 --cloud-model，取 qwen_asr 的默认 auto；auto 在无 --cloud-url 时
-    # 就是 message（filetrans 只收公网 URL），故 auto 与 message 同等对待。
-    cloud_model = "auto"
-    if "--cloud-model" in key_extra:
-        idx = key_extra.index("--cloud-model")
-        if idx + 1 < len(key_extra):
-            cloud_model = key_extra[idx + 1]
-    if cloud_model == "auto":
-        cloud_model = "filetrans" if "--cloud-url" in key_extra else "message"        # 与 qwen_asr 的 auto 解析规则一致
-    cloud_whole = (opts.get("engine") == "cloud" and not opts.get("no_diarize")
-                   and cloud_model == "message"
+    # 旧 Message 的整文件与逐段结果仍分开缓存。Understanding 自身有独立的模型参数。
+    cloud_whole = (cloud_model == "message" and not opts.get("no_diarize")
                    and "--cloud-chunked" not in key_extra)
     cache_json = vocals.parent / asr_cache_name(
         opts.get("threshold"), opts.get("diarize_engine"), opts.get("hotwords"),
-        opts.get("names"), bool(opts.get("srt")), opts.get("engine"), key_extra, tag,
+        opts.get("names"), bool(opts.get("srt")), _cache_engine(opts.get("engine"), cloud_model),
+        key_extra, tag,
         single=bool(opts.get("no_diarize")), dict_hash=opts.get("dict_hash"),
         loudnorm=bool(opts.get("loudnorm")), cloud_whole=cloud_whole)
     source_fp = audio_fingerprint(vocals)
@@ -1468,6 +1485,7 @@ def transcribe_and_write_article(stem_dir: Path, stem: str, force: bool,
     # 这时给出可执行的下一步，而不是让用户拿着错误的单一说话人继续用
     spk_ids = {l.get("spk") for l in (payload.get("lines") or [])}
     if (len(spk_ids) <= 1 and not meeting and not opts.get("no_diarize")
+            and opts.get("engine") != "cloud"
             and opts.get("diarize_engine") != "pyannote" and not opts.get("names")):
         print("[提示] 本次只输出 1 个说话人：campp 声纹聚类在语音段不足时会跳过聚类。"
               "如需区分说话人，可加 --meeting 或 --diarize-engine pyannote 并用 --force 重跑",
@@ -1652,7 +1670,9 @@ def separate_one(media: Path, out_dir: Path, force: bool, do_asr: bool = True,
                            opts.get("topic"))
     stamp = stem_dir / (".av-job-" + state.digest(out_stem)[:20] + ".json")
     previous = state.read_state(stamp)
-    job = state.job_key(dict(opts, meeting=meeting))
+    resolved_extra, cloud_model = resolve_asr_extra(opts.get("engine"), opts.get("extra"))
+    job = state.job_key(dict(opts, meeting=meeting, extra=resolved_extra,
+                             engine=_cache_engine(opts.get("engine"), cloud_model)))
     opts["_output"] = out_stem
     opts["_refresh"] = previous.get("job") != job
     requested = ["." + key for key in ("srt", "vtt", "rttm") if opts.get(key)]
@@ -1934,10 +1954,10 @@ def _main():
                          "默认会把同一人连续发言合并成块、内联极短插话、丢弃纯语气块，"
                          "版面可读性显著更好；需要逐句回查原始识别结果时加本参数")
     ap.add_argument("--no-diarize", action="store_true",
-                    help="单人素材跳过说话人分离直接整段转写（更快；云端 message 引擎将走整文件一次调用）；"
-                         "与 --meeting 互斥")
+                    help="单人素材跳过说话人分离，与 --meeting 互斥")
     ap.add_argument("--diarize-engine", choices=["campp", "pyannote", "auto"], default="auto",
-                    help="说话人分离引擎：auto=会议自动用 pyannote（重叠语音更准），其余用 campp；"
+                    help="本地说话人分离引擎（Understanding 和 Filetrans 由云端分人）："
+                         "auto=会议自动用 pyannote（重叠语音更准），其余用 campp；"
                          "campp=轻量声纹聚类；pyannote=分割模型（需已装）")
     ap.add_argument("--num-speakers", type=int, default=None,
                     help="已知说话人数（pyannote 引擎）：精确人数最准，如两人对谈就填 2")
@@ -1965,7 +1985,7 @@ def _main():
     ap.add_argument("--names", default=None,
                     help="说话人改名（如 '0=赵总,1=张会计'）——会议原文的说话人标签将显示真实姓名")
     ap.add_argument("--srt", action="store_true",
-                    help="额外产出 .srt 字幕（同名，含字级时间戳；加载 fa-zh 对齐模型）")
+                    help="额外产出 .srt 字幕（Understanding 使用句级时间戳）")
     ap.add_argument("--vtt", action="store_true",
                     help="额外产出 .vtt 字幕（WebVTT，HTML5 video 的 track 与视频平台直接可用）；"
                          "与 --srt 共用一次对齐，可同时开")
@@ -1980,8 +2000,9 @@ def _main():
                     default=env_default("ASR_ENGINE", ("qwen", "aed", "auto", "cloud"), "qwen"),
                     help="识别引擎：qwen=Qwen3-ASR-1.7B（默认，多语言）；aed=FireRedASR2-AED（中/英/粤更准）；"
                          "auto=按 --language 路由（中/英/粤走 aed，其余走 qwen）；"
-                         "cloud=阿里云百炼（默认 qwen-audio-3.1-asr-message，需 DASHSCOPE_API_KEY，免显存；"
-                         "换子模型加 --asr-extra \"--cloud-model omni|filetrans\"）；"
+                         "cloud=阿里云百炼（需 DASHSCOPE_API_KEY，默认 qwen-audio-3.1-understanding，"
+                         "长录音自动分段，有 --cloud-url 时默认 filetrans；"
+                         "切换模型如 --asr-extra \"--cloud-model message\"，也支持 omni）；"
                          "可用环境变量 ASR_ENGINE 改本机默认值")
     ap.add_argument("--itn", action="store_true",
                     help="中文逆文本正则化：三百二十万元->320万元、百分之八十->80%%，"
@@ -2016,8 +2037,7 @@ def _main():
                     help="其余 qwen_asr 参数原样透传（如 '--fuzzy --min-seg 300'）；"
                          "变更后自动用新缓存重转")
     ap.add_argument("--cloud-chunked", action="store_true",
-                    help="云端识别改回逐段上传（默认仅上传一次整段音频，本地分离只定说话人边界）；"
-                         "整文件结果疑似截断时程序会自动回退，本开关用于强制逐段")
+                    help="本地录音使用云端 Message 逐段识别（未指定子模型时自动选择 Message）")
     ap.add_argument("--low-conf-mark", type=float, default=0.6,
                     help="会议原文里置信度低于此值(0-1)的段落行尾加【待校对】标记（默认 0.6；"
                          "置信度仅 AED/Qwen 引擎产出，云端与旧缓存缺字段不标记）。"
@@ -2166,11 +2186,19 @@ def _main():
         emit_error(args.json_out, EXIT_INPUT_MISSING, "没找到视频/音频文件")
         return EXIT_INPUT_MISSING
 
-    # auto：会议模式走 pyannote（重叠语音更准），其余走 campp（轻量）。
-    # pyannote 未安装时回落 campp 并提示——否则 --meeting 会在子进程里
-    # ModuleNotFoundError 崩掉，整批素材失败，看起来像转写本身出问题。
+    # 先解析云端模型。只有需要本地分离的会议才探测 pyannote，缺失时回落 campp。
+    custom_extra = split_asr_extra(args.asr_extra) if args.asr_extra else []
+    if args.cloud_chunked:
+        custom_extra.insert(0, "--cloud-chunked")
+    try:
+        custom_extra, cloud_model = resolve_asr_extra(args.asr_engine, custom_extra)
+    except argparse.ArgumentError as exc:
+        emit_error(args.json_out, EXIT_USAGE, f"--asr-extra 参数有误：{exc}")
+        return EXIT_USAGE
     if args.diarize_engine == "auto":
-        if args.meeting and pyannote_available():
+        if cloud_model in ("understanding", "filetrans"):
+            diarize_engine = None
+        elif args.meeting and pyannote_available():
             diarize_engine = "pyannote"
         elif args.meeting:
             diarize_engine = "campp"
@@ -2259,11 +2287,7 @@ def _main():
     if args.align_engine and args.align_engine != "auto":
         # 对齐后端只影响字幕，不进缓存键（否则换后端要重转），但补字幕通道要用
         extra += ["--align-engine", args.align_engine]
-    if args.cloud_chunked:
-        # 不进 SUBTITLE_ONLY_ARGS，自然进缓存键：逐段与整文件的文本口径不同，不能混用缓存
-        extra.append("--cloud-chunked")
-    if args.asr_extra:
-        extra += split_asr_extra(args.asr_extra)
+    extra += custom_extra
     for bad in RESERVED_ASR_ARGS:
         if bad in extra:
             emit_error(args.json_out, EXIT_USAGE,
@@ -2466,6 +2490,8 @@ def _main():
         }
         out_dir.mkdir(parents=True, exist_ok=True)
         manifest["options"]["engine"] = args.asr_engine
+        if cloud_model is not None:
+            manifest["options"]["cloud_model"] = cloud_model
         if not args.docx_only:
             _write_json(out_dir / "manifest.json", manifest)
             print(f"[清单] 已写入 {out_dir / 'manifest.json'}")
