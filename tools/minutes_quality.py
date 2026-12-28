@@ -38,7 +38,6 @@ def _skill_dir() -> Path | None:
     env = os.environ.get("MEETING_SKILL_DIR")
     home = Path.home()
     cands = ([Path(env)] if env else []) + [
-        home / ".codex/skills/meeting-notes-expert",
         home / ".agents/skills/meeting-notes-expert",
         home / ".claude/skills/meeting-notes-expert",
     ]
