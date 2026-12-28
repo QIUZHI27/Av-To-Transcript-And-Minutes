@@ -246,7 +246,7 @@ python av_to_transcript_and_minutes.py 录像.mp4 --max-cps 9 --min-dur 800   # 
 
 ## 脚本真源说明
 
-转写项目 `av-to-transcript-and-minutes` 的管线入口为仓库根目录的 `av_to_transcript_and_minutes.py`。纪要排版、校验与导出优先使用 `MEETING_SKILL_DIR`，默认读取 `~/.codex/skills/meeting-notes-expert/`。已有底稿可直接生成附稿，无需重新转写。
+转写项目 `av-to-transcript-and-minutes` 的管线入口为仓库根目录的 `av_to_transcript_and_minutes.py`。纪要排版、校验与导出优先使用 `MEETING_SKILL_DIR`，默认读取 `~/.agents/skills/meeting-notes-expert/`。已有底稿可直接生成附稿，无需重新转写。
 单元自测：`python skills/funasr-transcribe/scripts/test_qwen_asr_units.py`、`.../test_itn_zh.py`；
 链路回归：`python test_pipeline_e2e.py`（自动合成 TTS 视频跑全链路，17 项断言，期望 ALL PASS）。
 

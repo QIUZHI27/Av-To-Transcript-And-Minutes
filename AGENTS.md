@@ -46,7 +46,7 @@
 
 ### 技能副本同步（仅当改的是纪要技能）
 
-权威源是**独立仓库** `meeting-notes-expert`，实际安装由 `MEETING_SKILL_DIR` 或用户级目录确定，依次检查 `~/.codex/skills`、`~/.agents/skills`、`~/.claude/skills`。
+权威源是**独立仓库** `meeting-notes-expert`。优先使用 `MEETING_SKILL_DIR` 指定的技能目录，默认从 `~/.agents/skills` 查找，另兼容 `~/.claude/skills`。
 只改用户级副本会导致下次重装丢失改动；只改本仓而不同步，本机行为不变。
 
 下列命令都在 **av-to-transcript-and-minutes** 仓里跑（它持有这两个检查脚本）：
@@ -76,7 +76,7 @@ python scripts/check_shared_rules.py --fix    # 用技能仓版覆盖管线仓�
 | 主管线脚本 | `av_to_transcript_and_minutes.py` | 音视频 → 转写文稿 / 会议纪要，一条命令全流程 |
 | 质量基准 | `benchmark_quality.py` | 转写质量对比（DER / CER / 重叠检测），已入库，支持 `--selftest` |
 | 识别技能 | `skills/funasr-transcribe/` | 识别引擎技能，随本仓分发 |
-| 纪要技能 | **独立仓库** `github.com/QIUZHI27/meeting-notes-expert` | 模板、校验器、排版脚本。**本仓不携带副本**，需单独安装到 `~/.codex/skills/`；本仓代码按环境变量与用户级目录自动定位，找不到则降级 |
+| 纪要技能 | **独立仓库** `github.com/QIUZHI27/meeting-notes-expert` | 模板、校验器、排版脚本。**本仓不携带副本**，需单独安装到 `~/.agents/skills/`；本仓代码按环境变量与用户级目录自动定位，找不到则降级 |
 | 端到端测试 | `test_pipeline_e2e.py` | 管线冒烟 |
 | 项目档案 | `docs/project-info.md` | 架构、模块表、依赖与环境分层 |
 

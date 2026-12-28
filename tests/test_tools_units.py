@@ -236,13 +236,15 @@ def test_minutes_quality():
             patch.dict(os.environ, {"MEETING_SKILL_DIR": ""}):
         check("未安装时不使用仓库副本", mq._skill_dir() is None)
         agents = Path(root) / ".agents/skills/meeting-notes-expert"
-        codex = Path(root) / ".codex/skills/meeting-notes-expert"
-        for path in (agents, codex):
+        legacy = Path(root) / ".codex" / "skills" / agents.name
+        claude = Path(root) / ".claude/skills/meeting-notes-expert"
+        custom = Path(root) / "custom"
+        for path, expected in ((legacy, None), (claude, claude), (agents, agents), (custom, agents)):
             (path / "scripts").mkdir(parents=True)
             (path / "scripts/validate_minutes.py").touch()
-            check(f"可定位 {path.parts[-3]} 安装", mq._skill_dir() == path)
-        os.environ["MEETING_SKILL_DIR"] = str(agents)
-        check("明确指定目录优先", mq._skill_dir() == agents)
+            check(f"增加 {path.relative_to(root)} 后定位到预期副本", mq._skill_dir() == expected)
+        os.environ["MEETING_SKILL_DIR"] = str(custom)
+        check("明确指定目录优先", mq._skill_dir() == custom)
     if mq._skill_dir() is None or importlib.util.find_spec("docx") is None:
         skip("纪要导出与校验需要独立纪要技能和 python-docx")
         return

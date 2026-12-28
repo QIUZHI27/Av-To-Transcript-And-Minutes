@@ -14,7 +14,7 @@
 
 **本版更新**　v2.21.4 增加双人短答的尾音复核，区分轻声助词，检查拖音是否被多识成字。[短插话音频回归](#短插话音频回归)分别记录文字和位置在复核前后的命中情况。
 
-v2.20.0 接入 `meeting-notes-expert` v1.29.0 的办公规范第二版。常规纪要和「格式 2」使用同一版式。技能查找优先读取 `MEETING_SKILL_DIR` 和 Codex 用户目录。已有原文或纪要底稿时，可直接[生成 Word 并校验](#从原文到纪要)，无需重新识别。
+v2.20.0 接入 `meeting-notes-expert` v1.29.0 的办公规范第二版。常规纪要和「格式 2」使用同一版式。技能查找优先使用 `MEETING_SKILL_DIR`，默认使用 `~/.agents/skills/`。已有原文或纪要底稿时，可直接[生成 Word 并校验](#从原文到纪要)，无需重新识别。
 
 ## 快速开始
 
@@ -71,21 +71,21 @@ python av_to_transcript_and_minutes.py "课程.mp4" --asr-engine qwen --require-
 
 ### 安装独立纪要技能
 
-基础转写和原文 Word 排版随本仓提供。使用新版纪要版式、结构化导出和原文核对时，另装 [meeting-notes-expert](https://github.com/QIUZHI27/meeting-notes-expert) v1.29.0 或更高版本。以下示例将它装到 Codex 用户目录，适用于 PowerShell 和 Bash。已安装时跳过克隆步骤。
+基础转写和原文 Word 排版随本仓提供。使用新版纪要版式、结构化导出和原文核对时，另装 [meeting-notes-expert](https://github.com/QIUZHI27/meeting-notes-expert) v1.29.0 或更高版本。以下示例将它装到共享用户技能目录，适用于 PowerShell 和 Bash。已安装时跳过克隆步骤。
 
 ```bash
-git clone https://github.com/QIUZHI27/meeting-notes-expert.git "$HOME/.codex/skills/meeting-notes-expert"
-python "$HOME/.codex/skills/meeting-notes-expert/scripts/validate_minutes.py" --selftest
+git clone https://github.com/QIUZHI27/meeting-notes-expert.git "$HOME/.agents/skills/meeting-notes-expert"
+python "$HOME/.agents/skills/meeting-notes-expert/scripts/validate_minutes.py" --selftest
 ```
 
-工具依次检查 `MEETING_SKILL_DIR` 指向的技能目录、`~/.codex/skills/meeting-notes-expert`、`~/.agents/skills/meeting-notes-expert` 和 `~/.claude/skills/meeting-notes-expert`。自定义目录应包含 `scripts/validate_minutes.py`。未找到技能时仍可转写和使用基础排版，完整纪要校验与导出需要安装该技能。
+工具依次检查 `MEETING_SKILL_DIR` 指向的技能目录、`~/.agents/skills/meeting-notes-expert` 和 `~/.claude/skills/meeting-notes-expert`。自定义目录应包含 `scripts/validate_minutes.py`。未找到技能时仍可转写和使用基础排版，完整纪要校验与导出需要安装该技能。
 
 ### 用示例验证 Word 和 JSON
 
 无需录音或识别模型。安装好项目依赖和纪要技能后，在转写项目根目录执行以下两条命令。示例取自虚构会议[样品试制与交付安排](https://github.com/QIUZHI27/meeting-notes-expert/blob/main/references/agenda-example.md)。
 
 ```bash
-python tools/word_layout.py "$HOME/.codex/skills/meeting-notes-expert/references/agenda-example.md" -o demo
+python tools/word_layout.py "$HOME/.agents/skills/meeting-notes-expert/references/agenda-example.md" -o demo
 python tools/minutes_quality.py demo/agenda-example.docx --check --export --out demo/agenda-example.json
 ```
 
@@ -354,7 +354,7 @@ python tools/meeting_index.py search "标准光源" --speaker 陈雨 --db demo/m
 **查询待办**　用纪要技能附带的 Markdown 示例即可验证。两条查询都能在示例中找到陈雨负责的「核对色差」，完成时限为 12 月 21 日。
 
 ```bash
-python tools/meeting_index.py add "$HOME/.codex/skills/meeting-notes-expert/references/agenda-example.md" --db demo/meetings.db
+python tools/meeting_index.py add "$HOME/.agents/skills/meeting-notes-expert/references/agenda-example.md" --db demo/meetings.db
 python tools/meeting_index.py open --owner 陈雨 --db demo/meetings.db
 python tools/meeting_index.py open --topic 核对色差 --since 2026-12-01 --db demo/meetings.db
 ```
